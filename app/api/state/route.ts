@@ -15,6 +15,9 @@ import { discardPreparedLocationPhoto, parseLocationPhotos, prepareLocationPhoto
 
 import { parseLocationDetails } from "@/lib/location-details";
 import { isScreenType } from "@/lib/screen-type";
+import { resolveSharedScreenLocation } from "@/lib/screen-geography";
+import { isSharedPlaceId } from "@/lib/shared-geography";
+import { selectionAfterPlaceMove } from "@/lib/screens";
 
 export const runtime = "nodejs";
 const groupMembershipBodyLimit = 1024 * 1024;
@@ -65,6 +68,11 @@ async function POSTHandler(request: NextRequest) {
     : locationUpload ? await readLocationMutation(request) : await readScreenMutation(request);
   const body = parsed.body;
   if (bulkGroupSave && body.action !== "group-members") return bad("Choose a valid group membership change.");
+  const sharedLocationId = body.sharedLocationId;
+  if (sharedLocationId !== undefined && (
+    body.action !== "create" || body.type !== "screen" || body.parentId != null ||
+    !isSharedPlaceId(sharedLocationId)
+  )) return bad("Choose a valid shared location for the new screen.");
   const file = locationUpload ? null : (parsed as Awaited<ReturnType<typeof readScreenMutation>>).file;
   const locationFiles = locationUpload ? (parsed as Awaited<ReturnType<typeof readLocationMutation>>).files : new Map<number, File>();
   if (!canMutate(user.role, body.action)) return bad("You do not have permission for this action.", 403);
@@ -115,6 +123,12 @@ async function POSTHandler(request: NextRequest) {
     const state = await readState(db, false, writer.role === "admin");
     const entity = (id: unknown) => state.entities.find((item) => item.id === id);
     const now = new Date().toISOString();
+    async function updateInventorySelection(selection: Selection) {
+      if (JSON.stringify(selection) !== JSON.stringify(state.display.selection)) {
+        await db.prepare(`UPDATE display_state SET selection = ?, updated_at = ? WHERE client_id='${activeClientId()}' AND id = 'main'`)
+          .bind(serializeDisplaySelection(selection), now).run();
+      }
+    }
     let audit: { action: string; type: string | null; id: string | null; name: string | null } | null = null;
     let duplicatedGroupId: string | undefined;
     if (body.action === "create" || body.action === "update") {
@@ -132,8 +146,8 @@ async function POSTHandler(request: NextRequest) {
       if (shortName && type !== "country") return bad("Only countries can have abbreviations.");
       if (shortName && state.entities.some(item => item.type === "country" && item.shortName?.toLowerCase() === shortName.toLowerCase() && (body.action === "create" || item.id !== body.id))) return bad("A country with this abbreviation already exists.");
       if (body.parentId !== undefined && body.parentId !== null && typeof body.parentId !== "string") return bad("Choose a valid parent.");
-      const parentId = typeof body.parentId === "string" && body.parentId ? body.parentId : null;
-      if (parentType[type] && entity(parentId)?.type !== parentType[type]) return bad(`Select a ${parentType[type]} first.`);
+      let parentId = typeof body.parentId === "string" && body.parentId ? body.parentId : null;
+      if (!sharedLocationId && parentType[type] && entity(parentId)?.type !== parentType[type]) return bad(`Select a ${parentType[type]} first.`);
       if (!parentType[type] && parentId) return bad("This item cannot have a parent.");
       const liveUrl = typeof body.liveUrl === "string" && body.liveUrl.trim() ? body.liveUrl.trim() : null;
       if (body.liveUrl !== undefined && body.liveUrl !== null && typeof body.liveUrl !== "string" || liveUrl && liveUrl.length > 8192) return bad("Enter a valid live link.");
@@ -146,8 +160,8 @@ async function POSTHandler(request: NextRequest) {
       const onsignPlayerId = body.onsignPlayerId === undefined ? existing?.onsignPlayerId || null : body.onsignPlayerId || null;
       if (onsignPlayerId !== null && (!validOnSignPlayerId(onsignPlayerId) || type !== "screen")) return bad("Choose a valid OnSign player for this screen.");
       if (onsignPlayerId && onsignPlayerId !== existing?.onsignPlayerId && onsignPlayerId !== verifiedPlayerId) return bad("The player link changed. Please try saving again.", 409);
-      const duplicate = state.entities.some((item) => item.type === type && item.parentId === parentId && item.name.toLowerCase() === name.toLowerCase() && (body.action === "create" || item.id !== body.id));
-      if (duplicate) return bad("An item with this name already exists here.");
+      const duplicateName = () => state.entities.some((item) => item.type === type && item.parentId === parentId && item.name.toLowerCase() === name.toLowerCase() && (body.action === "create" || item.id !== body.id));
+      if (!sharedLocationId && duplicateName()) return bad("An item with this name already exists here.");
       if (photoAction !== "keep" && body.photoExpectedKey !== (existing?.photoKey || null)) return bad("This screen photo changed. Reopen Edit screen and try again.", 409);
       const currentLocationPhotos = type === "store" && existing ? state.locationPhotos.filter(photo => photo.locationId === existing.id) : [];
       if (locationPhotos) {
@@ -158,6 +172,10 @@ async function POSTHandler(request: NextRequest) {
       const photoKey = photoAction === "replace" ? preparedPhoto : photoAction === "remove" ? null : existing?.photoKey || null;
       let savedId: string;
       if (body.action === "create") {
+        if (typeof sharedLocationId === "string") {
+          parentId = await resolveSharedScreenLocation(db, sharedLocationId, now);
+          if (duplicateName()) throw new RequestError("An item with this name already exists here.", 409);
+        }
         const id = crypto.randomUUID();
         await db.prepare("INSERT INTO entities (id, type, name, short_name, parent_id, live_url, onsign_player_id, photo_key, screen_type, is_demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)")
           .bind(id, type, name, shortName, parentId, liveUrl, onsignPlayerId, photoKey, screenType, now).run();
@@ -167,6 +185,10 @@ async function POSTHandler(request: NextRequest) {
         if (!existing || existing.type !== type) return bad("Item not found.", 404);
         await db.prepare("UPDATE entities SET name = ?, short_name = ?, parent_id = ?, live_url = ?, onsign_player_id = ?, photo_key = ?, screen_type = ?, is_demo = 0 WHERE id = ?")
           .bind(name, shortName, parentId, liveUrl, onsignPlayerId, photoKey, screenType, existing.id).run();
+        const newParent = parentId !== existing.parentId ? entity(parentId) : undefined;
+        if (newParent) {
+          await updateInventorySelection(selectionAfterPlaceMove(state.display.selection, existing, newParent, state.entities));
+        }
         if (existing.photoKey && existing.photoKey !== photoKey) obsoletePhotos.push(existing.photoKey);
         audit = { action: "updated", type, id: existing.id, name };
         savedId = existing.id;
@@ -227,9 +249,7 @@ async function POSTHandler(request: NextRequest) {
         const remaining = selection.screenIds.filter((id) => !ids.has(id) && entity(id)?.type === "screen");
         selection.screenIds = remaining.length ? remaining : null;
       }
-      if (JSON.stringify(selection) !== JSON.stringify(state.display.selection)) {
-        await db.prepare(`UPDATE display_state SET selection = ?, updated_at = ? WHERE client_id='${activeClientId()}' AND id = 'main'`).bind(serializeDisplaySelection(selection), now).run();
-      }
+      await updateInventorySelection(selection);
       audit = { action: "deleted", type: existing.type, id: existing.id, name: existing.name };
     } else if (body.action === "member") {
       if (entity(body.groupId)?.type !== "group" || entity(body.screenId)?.type !== "screen") return bad("Choose a valid group and screen.");

@@ -1,0 +1,58 @@
+.geography-tabs {
+  min-height: 44px;
+  margin-bottom: 12px;
+}
+
+.geography-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 20px 24px;
+}
+
+.geography-filters > * {
+  flex: 1 1 180px;
+  max-width: 300px;
+}
+
+.geography-table td {
+  overflow-wrap: anywhere;
+}
+
+.geography-row-actions {
+  min-width: max-content;
+}
+
+@media (max-width: 480px) {
+  .geography-filters {
+    padding: 16px;
+  }
+
+  .geography-filters > * {
+    max-width: none;
+  }
+
+  .geography-table {
+    min-width: 0;
+  }
+
+  .geography-table th,
+  .geography-table td {
+    padding: 12px 8px;
+  }
+
+  .geography-table th {
+    white-space: normal;
+  }
+
+  .geography-row-actions {
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  .geography-row-actions button {
+    min-height: 36px;
+    padding-inline: 8px;
+  }
+}

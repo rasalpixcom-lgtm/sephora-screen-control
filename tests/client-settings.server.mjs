@@ -20,8 +20,9 @@ const singletons=["display_state","monitor_access","email_alert_settings","whats
 const key="a".repeat(64),foreignKey="b".repeat(64);
 const hash=s=>crypto.createHash("sha256").update(s).digest("hex");
 const rows=async(t,where="",previousSchema=false)=>{
- const row=previousSchema&&t==="auth_user"?"to_jsonb(t) - 'controller_client_ids'":"to_jsonb(t)";
- return (await pool.query(`SELECT ${row} AS row FROM "${t}" t ${where}`)).rows.map(r=>JSON.stringify(r.row)).sort();
+ const addedColumns={auth_user:["controller_client_ids"],email_alert_queue:["pending_recipients","accepted_recipients"]};
+ const ignored=previousSchema?addedColumns[t]??[]:[];
+ return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${t}" t ${where}`,[ignored])).rows.map(r=>JSON.stringify(r.row)).sort();
 };
 try{
  await admin.query(`CREATE DATABASE "${name}"`);created=true;

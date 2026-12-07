@@ -26,7 +26,7 @@ const lib=createRequire(import.meta.url)(fileURLToPath(output));
 let checks=0,server,logs="";
 const check=(value,message)=>{assert.ok(value,message);checks++;console.log("PASS "+message);};
 const base=Date.now(),at=minutes=>new Date(base+minutes*60000);
-const sent=[];const send=async mail=>{sent.push(mail);return {partial:false};};
+const sent=[];const send=async mail=>{sent.push(mail);return {accepted:mail.recipients,rejected:[]};};
 const smtpMessages=[],connections=new Set();let smtpMode="accept";
 const smtp=net.createServer(socket=>{
   connections.add(socket);socket.on("close",()=>connections.delete(socket));socket.on("error",()=>{});
@@ -44,7 +44,10 @@ const smtp=net.createServer(socket=>{
       }
       if(/^EHLO/i.test(line))socket.write("250-localhost\r\n250 8BITMIME\r\n");
       else if(/^MAIL FROM:/i.test(line)){recipients=[];socket.write("250 sender accepted\r\n");}
-      else if(/^RCPT TO:/i.test(line)){recipients.push(line);socket.write("250 recipient accepted\r\n");}
+      else if(/^RCPT TO:/i.test(line)){
+        if(smtpMode==="partial"&&line.includes("two@example.test"))socket.write("450 temporarily rejected\r\n");
+        else{recipients.push(line);socket.write("250 recipient accepted\r\n");}
+      }
       else if(/^DATA/i.test(line)){data=true;socket.write("354 send data\r\n");}
       else if(/^QUIT/i.test(line))socket.end("221 bye\r\n");
       else socket.write("250 OK\r\n");
@@ -87,10 +90,10 @@ try {
   await refresh(["a","b","c"],26);await lib.processEmailAlerts({now:at(26),send});
   check(sent.length===1,"subsequent checks do not repeat the same outage alert");
   await observe("a",27,true);await refresh(["b","c"],27);await lib.processEmailAlerts({now:at(27),send});
-  await pool.query("UPDATE email_alert_settings SET updated_at=$1,recipients=$2 WHERE id='main'",[at(28),JSON.stringify(["edited@example.test"])]);
+  await pool.query("UPDATE email_alert_settings SET updated_at=$1,recipients=$2 WHERE id='main'",[at(28),JSON.stringify(["two@example.test","edited@example.test"])]);
   await observe("a",32,true);await refresh(["b","c"],32);await lib.processEmailAlerts({now:at(32),send});
   check(sent.length===2&&sent[1].kind==="recovery"&&sent[1].rows.length===1,"recovery emails are grouped only for previously notified incidents");
-  check(sent[1].recipients[0]==="edited@example.test","settings edits preserve a queued recovery and use the latest recipients");
+  check(JSON.stringify(sent[1].recipients)===JSON.stringify(["two@example.test"]),"settings edits preserve a queued recovery for current recipients who received the outage");
   await observe("a",33);await observe("a",53);await lib.processEmailAlerts({now:at(53),send});
   await observe("a",58);await lib.processEmailAlerts({now:at(58),send});
   check(sent.length===3,"a separate later outage can send a new alert");
@@ -116,6 +119,9 @@ try {
   check(smtpMessages.length===1&&smtpMessages[0].recipients.length===2,"actual SMTP delivery targets all saved recipients in one message");
   check(!smtpMessages[0].data.includes("two@example.test")&&!/\r\nBcc:/i.test(smtpMessages[0].data),"recipient addresses remain private in delivered message headers");
   check(smtpMessages[0].data.includes("Content-ID: <pixcom-alert-logo>")&&smtpMessages[0].data.includes("Content-Type: image/png"),"SMTP includes the brand logo as an inline attachment");
+  smtpMode="partial";
+  assert.deepEqual(await lib.sendAlertMail(sent[0]),{accepted:["one@example.test"],rejected:["two@example.test"]});
+  check(smtpMessages.at(-1).recipients.length===1,"SMTP returns separate accepted and rejected envelope recipients");
   smtpMode="reject";await assert.rejects(lib.sendAlertMail(sent[0]),error=>error.code==="rejected"&&!error.uncertain);checks++;
   smtpMode="uncertain";await assert.rejects(lib.sendAlertMail(sent[0]),error=>error.uncertain);checks++;smtpMode="accept";
   // Separate fresh incident for bounded retry and ambiguous-delivery behavior.
@@ -199,7 +205,55 @@ try {
   await screen("review-future");await observe("review-future",400);await observe("review-future",430);await lib.processEmailAlerts({now:at(420),send});
   check(!(await pool.query("SELECT q.id FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id='review-future'")).rowCount,"future-dated checks cannot qualify automatic outage emails");
   await screen("review-future-recovery");await observe("review-future-recovery",440);await observe("review-future-recovery",460);await lib.processEmailAlerts({now:at(460),send});await observe("review-future-recovery",465);await lib.processEmailAlerts({now:at(465),send});await observe("review-future-recovery",470,true);await lib.processEmailAlerts({now:at(469),send});
-  check(!(await pool.query("SELECT q.id FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id='review-future-recovery' AND q.kind='recovery'")).rowCount,"future recovery timestamps cannot qualify automatic recovery emails");await settings({enabled:false});
+  check(!(await pool.query("SELECT q.id FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id='review-future-recovery' AND q.kind='recovery'")).rowCount,"future recovery timestamps cannot qualify automatic recovery emails");
+
+  const one="one@example.test",two="two@example.test",three="three@example.test";
+  const recipients=[one,two,three], attempts=[];
+  async function processRecipientAlerts(minutes,result) {
+    await lib.processEmailAlerts({now:at(minutes),send:async mail=>{
+      attempts.push({kind:mail.kind,recipients:mail.recipients,screens:mail.rows.map(row=>row.screenName)});
+      return result ?? {accepted:mail.recipients,rejected:[]};
+    }});
+  }
+  async function progress(screenId) {
+    return (await pool.query(`SELECT q.status,q.attempts,q.pending_recipients,q.accepted_recipients
+      FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id
+      WHERE i.screen_id=$1 AND q.kind='unavailable'`,[screenId])).rows[0];
+  }
+  await settings({thresholdMinutes:1,groupingMinutes:1,recipients});
+  await screen("partial-outage");await observe("partial-outage",500);await observe("partial-outage",501);await processRecipientAlerts(501);
+  await observe("partial-outage",502);await processRecipientAlerts(502,{accepted:[one],rejected:[two,three]});
+  assert.deepEqual(await progress("partial-outage"),{status:"pending",attempts:1,pending_recipients:[two,three],accepted_recipients:[one]});
+  check(attempts.length===1,"a partial outage persists the accepted and explicitly rejected recipients");
+
+  const retrySettings=(await lib.emailAlertSnapshot()).settings;
+  await lib.saveEmailAlertSettings({...retrySettings,recipients:[one,two]},"Test Admin");
+  await lib.saveEmailAlertSettings({...(await lib.emailAlertSnapshot()).settings,recipients},"Test Admin");
+  assert.deepEqual((await progress("partial-outage")).pending_recipients,[two]);
+  await screen("fresh-outage");await observe("fresh-outage",501.5);await observe("fresh-outage",502.75);await processRecipientAlerts(502.75);
+  check(attempts.length===1,"partial retries respect backoff and a removed address stays out of that attempt");
+  await refresh(["partial-outage","fresh-outage"],504);await processRecipientAlerts(504);
+  await processRecipientAlerts(504.25);
+  assert.deepEqual(attempts.slice(1),[
+    {kind:"unavailable",recipients:[two],screens:["partial-outage"]},
+    {kind:"unavailable",recipients,screens:["fresh-outage"]},
+  ]);
+  assert.deepEqual(await progress("partial-outage"),{status:"sent",attempts:2,pending_recipients:[],accepted_recipients:[one,two]});
+  check(true,"a rejected-recipient retry and a fresh outage keep their different envelopes and incident lists");
+
+  await screen("partial-then-recovered");await observe("partial-then-recovered",520);await observe("partial-then-recovered",521);await processRecipientAlerts(521);
+  await observe("partial-then-recovered",522);await processRecipientAlerts(522,{accepted:[one],rejected:[two]});
+  assert.deepEqual(await progress("partial-then-recovered"),{status:"pending",attempts:1,pending_recipients:[two],accepted_recipients:[one]});
+  check(true,"an unreported recipient is excluded while an explicitly rejected recipient remains eligible for retry");
+  await observe("partial-then-recovered",522.5,true);await processRecipientAlerts(522.5);
+  await observe("partial-then-recovered",523.5,true);await processRecipientAlerts(523.5);
+  assert.deepEqual(attempts.slice(3),[
+    {kind:"unavailable",recipients,screens:["partial-then-recovered"]},
+    {kind:"recovery",recipients:[one],screens:["partial-then-recovered"]},
+  ]);
+  assert.deepEqual(await progress("partial-then-recovered"),{status:"cancelled",attempts:1,pending_recipients:[],accepted_recipients:[one]});
+  check(true,"recovery cancels the outage retry and reaches only the confirmed outage recipient");
+  await settings({enabled:false});
 
   // Exercise real API permissions and test-mail endpoint against the compiled application.
   const portProbe=net.createServer();await new Promise(resolve=>portProbe.listen(0,"127.0.0.1",resolve));const port=portProbe.address().port;await new Promise(resolve=>portProbe.close(resolve));
@@ -254,9 +308,34 @@ try {
   // Return the fake-clock delivery history to wall time before API assertions.
   await pool.query("UPDATE email_alert_delivery SET started_at=now()-interval '2 minutes'");
   await verifySend("/api/email-alerts/manual",{confirmationToken:manualApi.confirmationToken});
+  const beforeSettingsRace=await alertSnapshot();
+  const settingsWriter=await pool.connect();
+  let staleManualSend;
+  try {
+    await settingsWriter.query("BEGIN");
+    await settingsWriter.query("UPDATE email_alert_settings SET recipients=$1,revision=$2 WHERE id='main'",[JSON.stringify([one]),crypto.randomUUID()]);
+    staleManualSend=request("/api/email-alerts/manual",{confirmationToken:manualApi.confirmationToken},cookie);
+    staleManualSend.catch(()=>{});
+    let waiting=false;
+    for(let attempt=0;attempt<160&&!waiting;attempt++){
+      waiting=(await pool.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))",[settingsWriter.processID])).rowCount>0;
+      if(!waiting)await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.ok(waiting,"the manual claim waits for the recipient settings save");
+    await settingsWriter.query("COMMIT");
+  } catch(error) {
+    await settingsWriter.query("ROLLBACK");
+    await staleManualSend?.catch(()=>{});
+    throw error;
+  } finally {settingsWriter.release();}
+  const afterSettingsRace=await alertSnapshot();
+  check((await staleManualSend).status===409&&afterSettingsRace.sent===beforeSettingsRace.sent,"a recipient edit before claim invalidates the stale manual confirmation");
+  assert.deepEqual((await alertSnapshot()).deliveries,beforeSettingsRace.deliveries,"a stale confirmation cannot create a delivery");
+  const currentManualApi=await (await request("/api/email-alerts/manual",undefined,cookie)).json();
   const beforeManualSmtp=smtpMessages.length;
-  check((await request("/api/email-alerts/manual",{confirmationToken:manualApi.confirmationToken},cookie)).status===200&&smtpMessages.length===beforeManualSmtp+1,"Admin manual endpoint sends the current report through local SMTP");
-  check((await request("/api/email-alerts/manual",{confirmationToken:manualApi.confirmationToken},cookie)).status===429,"manual rate limit persists across API requests");
+  check((await request("/api/email-alerts/manual",{confirmationToken:currentManualApi.confirmationToken},cookie)).status===200&&smtpMessages.length===beforeManualSmtp+1,"Admin manual endpoint sends the current report through local SMTP");
+  check(smtpMessages.at(-1).recipients.length===1&&smtpMessages.at(-1).recipients[0].includes(one),"the removed address is excluded from the renewed manual send");
+  check((await request("/api/email-alerts/manual",{confirmationToken:currentManualApi.confirmationToken},cookie)).status===429,"manual rate limit persists across API requests");
   check((await(await request("/api/email-alerts",undefined,cookie)).json()).deliveries.some(item=>item.kind==="manual"),"manual sends appear separately in recent delivery history");
   check((await request("/admin/settings",undefined,cookie)).status===200,"Admin Settings page includes the alert panel route");
   for(const table of ["email_alert_settings","email_alert_queue","email_alert_delivery"]){

@@ -16,7 +16,8 @@ const url=new URL(process.env.DATABASE_URL),adminUrl=new URL(url);adminUrl.pathn
 const admin=new pg.Pool({connectionString:adminUrl.href}),pool=new pg.Pool({connectionString:url.href});
 let created=false,lib,server,checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log('PASS '+label)};
-const jsonRows=async(db,table)=>(await db.query(`SELECT to_jsonb(t) AS row FROM "${table}" t`)).rows.map(r=>JSON.stringify(r.row)).sort();
+const jsonRows=async(db,table,ignored=[])=>
+ (await db.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${table}" t`,[ignored])).rows.map(r=>JSON.stringify(r.row)).sort();
 try{
  await admin.query(`CREATE DATABASE "${name}"`);created=true;
  await pool.query('CREATE TABLE server_migrations(name text PRIMARY KEY,checksum text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())');
@@ -27,7 +28,10 @@ try{
  await pool.query(seed.replaceAll("'cms'", "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'").replaceAll("'report'", "'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'"));
  const before=new Map();for(const t of owned)before.set(t,await jsonRows(pool,t));
  await migrate(pool);await migrate(pool);
- for(const t of owned)check(JSON.stringify(before.get(t))===JSON.stringify(await jsonRows(pool,t)),t+': migration preserves every original value');
+ for(const t of owned){
+  const addedColumns=t==='email_alert_queue'?['pending_recipients','accepted_recipients']:[];
+  check(JSON.stringify(before.get(t))===JSON.stringify(await jsonRows(pool,t,addedColumns)),t+': migration preserves every original value');
+ }
  const runtimeUrl=new URL(url);runtimeUrl.searchParams.set('options','-c role='+encodeURIComponent((await pool.query('SELECT current_user AS name')).rows[0].name));
  process.env.DATABASE_URL=runtimeUrl.href;process.env.ONSIGN_API_TOKEN='';process.env.ALERT_EMAIL_USER='';process.env.ALERT_EMAIL_APP_PASSWORD='';process.env.ULTRAMSG_TOKEN='';
  const bundle=path.resolve('.server-runtime/client-query-isolation.cjs');

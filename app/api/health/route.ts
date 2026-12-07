@@ -10,6 +10,30 @@ async function GETHandler() {
     assertAuthConfig();
     clientIntegrations();
     const db = database();
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0041_shared_geography.sql'").first()) throw new Error("Shared geography migration is missing");
+    if (!await db.prepare(`SELECT name FROM server_migrations WHERE name='0042_shared_geography_restore.sql'
+      AND has_function_privilege(to_regprocedure('public.pixcom_list_shared_geography(text,text)'), 'EXECUTE')
+      AND has_function_privilege(to_regprocedure('public.pixcom_manage_shared_geography(text,text,text,text,text,text,text)'), 'EXECUTE')
+      AND has_function_privilege(to_regprocedure('public.pixcom_restore_shared_geography(text,text,text)'), 'EXECUTE')
+      AND NOT EXISTS (
+        SELECT 1 FROM public.clients client JOIN pg_roles runtime_role
+          ON runtime_role.rolname = CASE WHEN client.id = 'sephora' THEN 'pixcom_sephora_runtime' ELSE 'pixcom_client_' || md5(client.id) END
+        WHERE client.archived_at IS NULL
+          -- Runtime roles are cluster-wide; provisioning also grants these base reads in this database.
+          AND (has_table_privilege(runtime_role.oid, 'public.clients', 'SELECT')
+            OR has_table_privilege(runtime_role.oid, 'public.server_migrations', 'SELECT'))
+          AND NOT (
+            has_schema_privilege(runtime_role.oid, 'public', 'USAGE')
+            AND has_table_privilege(runtime_role.oid, 'public.shared_geography_places', 'SELECT')
+            AND has_table_privilege(runtime_role.oid, 'public.client_geography_links', 'SELECT')
+            AND has_table_privilege(runtime_role.oid, 'public.client_geography_links', 'INSERT')
+            AND has_table_privilege(runtime_role.oid, 'public.client_geography_links', 'DELETE')
+          )
+      )`).first()) {
+      throw new Error("Shared geography restore migration or runtime grants are missing");
+    }
+    await db.prepare("SELECT id, type, name, parent_id, archived_at FROM shared_geography_places LIMIT 0").all();
+    await db.prepare("SELECT client_id, entity_id, place_id FROM client_geography_links LIMIT 0").all();
     if (complaintAlertSettings()) {
       const migrations = await db.prepare(`SELECT count(*)::int AS applied FROM server_migrations
         WHERE name IN ('0039_complaint_alerts.sql','0040_common_monitor_complaint_voice.sql')`).first<{ applied: number }>();
@@ -66,7 +90,8 @@ async function GETHandler() {
     await db.prepare("SELECT client_id, id, version, payload FROM cms_updates LIMIT 1").first();
     await db.prepare("SELECT client_id, id, update_id, source_version FROM cms_reports LIMIT 1").first();
     await db.prepare("SELECT client_id, id FROM email_alert_settings LIMIT 1").first();
-    await db.prepare("SELECT client_id, id FROM email_alert_queue LIMIT 1").first();
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0043_email_alert_recipient_progress.sql'").first()) throw new Error("Email alert recipient progress migration is missing");
+    await db.prepare("SELECT client_id, id, pending_recipients, accepted_recipients FROM email_alert_queue LIMIT 1").first();
     await db.prepare("SELECT client_id, id FROM email_alert_delivery LIMIT 1").first();
     if(!await db.prepare("SELECT name FROM server_migrations WHERE name = '0007_manual_email_alerts.sql'").first())throw new Error("Manual alert migration is missing");
     await db.prepare("SELECT client_id, id FROM whatsapp_alert_settings LIMIT 1").first();

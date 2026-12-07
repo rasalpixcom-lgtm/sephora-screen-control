@@ -2,7 +2,7 @@
 
 import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
-import { ArrowLeft, Building2, ShieldCheck, Users } from "lucide-react";
+import { ArrowLeft, Building2, MapPin, ShieldCheck, Users } from "lucide-react";
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import SignOut from "@/components/sign-out";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -12,6 +12,7 @@ import "./clients-management.css";
 const sections = {
   clients: { title: "Clients", description: "Manage client workspaces.", icon: Building2 },
   users: { title: "Users", description: "Manage team accounts across all clients.", icon: Users },
+  geography: { title: "Shared Locations", description: "Manage country, region, and location choices for all clients.", icon: MapPin },
 };
 
 export default function AdministrationShell({ section, email, actions, children }: {

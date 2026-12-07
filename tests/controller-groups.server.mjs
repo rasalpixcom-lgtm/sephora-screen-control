@@ -180,6 +180,41 @@ try {
   check(afterWholeLocationDeletion.storeId === undefined && afterWholeLocationDeletion.regionId === "dubai" && afterWholeLocationDeletion.countryId === "uae" && afterWholeLocationDeletion.screenIds === null && shown(await (await request("/api/monitor-state")).json()).length === 0, "deleting a whole location preserves surviving scope labels and leaves the wall empty");
   check(await snapshot() === before, "deletion checks preserve all original inventory and memberships");
 
+  async function moveInventory(id, parentId) {
+    const { entities } = await (await request("/api/state")).json();
+    const { type, name, editVersion: expectedVersion } = entities.find(item => item.id === id);
+    const response = await request("/api/state", { action: "update", id, type, name, parentId, expectedVersion });
+    const result = await response.json();
+    assert.ok(response.ok, result.error);
+    assert.equal(result.entities.find(item => item.id === id).parentId, parentId);
+    return result.display;
+  }
+  const locationSelection = { countryId: "uae", regionId: "dubai", storeId: "dm", screenIds: ["screen-0"] };
+  assert.ok((await setDisplay(locationSelection, { autoAdvance: true, intervalSeconds: 37 })).ok);
+  const movedLocation = await moveInventory("dm", "riyadh");
+  assert.deepEqual(movedLocation.selection, { ...locationSelection, countryId: "ksa", regionId: "riyadh" });
+  check(movedLocation.autoAdvance && movedLocation.intervalSeconds === 37
+    && shown(await (await request("/api/monitor-state")).json()).join() === "screen-0",
+  "moving the selected location across countries keeps its exact screen and rotation settings");
+
+  const movedParentRegion = await moveInventory("riyadh", "oman");
+  assert.deepEqual(movedParentRegion.selection, { ...movedLocation.selection, countryId: "oman" });
+  check(shown(await (await request("/api/monitor-state")).json()).join() === "screen-0",
+    "moving the parent region preserves the selected location and screen");
+
+  assert.ok((await setDisplay({ countryId: "oman", regionId: "riyadh" })).ok);
+  const regionScreens = shown(await (await request("/api/monitor-state")).json());
+  const movedRegion = await moveInventory("riyadh", "ksa");
+  assert.deepEqual(movedRegion.selection, { countryId: "ksa", regionId: "riyadh" });
+  assert.deepEqual(shown(await (await request("/api/monitor-state")).json()), regionScreens);
+  check(regionScreens.length === 35, "moving a directly selected region keeps exactly its screens");
+
+  assert.ok((await setDisplay({ countryId: "ksa" })).ok);
+  const countryOnly = await moveInventory("dm", "dubai");
+  assert.deepEqual(countryOnly.selection, { countryId: "ksa" });
+  check(shown(await (await request("/api/monitor-state")).json()).length === 10 && await snapshot() === before,
+    "moving a location does not change a country-only selection or other inventory");
+
   check((await setDisplay({ groupId: "group-0" })).ok, "fixture returns to the full group for browser verification");
   if (process.env.CONTROLLER_GROUPS_UI === "true") {
     const done = path.resolve(".server-runtime/controller-groups-ui.done");

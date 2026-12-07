@@ -8,7 +8,7 @@ fs.mkdirSync(".server-runtime",{recursive:true});
 const bundle=path.resolve(".server-runtime/client-integrations.cjs");
 await build({stdin:{contents:'export {clientIntegrations} from "./lib/client-integrations"; export {createOnSignClient} from "./lib/onsign-api"; export {alertSender,sendAlertMail} from "./lib/alert-mail"; export {whatsAppSender,sendWhatsAppMessage} from "./lib/whatsapp-message";',resolveDir:process.cwd(),loader:"ts"},outfile:bundle,platform:"node",format:"cjs",bundle:true,external:["pg","pdfkit"],plugins:[{name:"local-mail-fixture",setup(b){
  b.onResolve({filter:/^nodemailer$/},()=>({path:"nodemailer",namespace:"mail-fixture"}));
- b.onLoad({filter:/.*/,namespace:"mail-fixture"},()=>({contents:'export default {createTransport(options){globalThis.clientMailOptions=options;return {async sendMail(mail){globalThis.clientMailEnvelope=mail;return {rejected:[]};},close(){}};}}',loader:"js"}));
+ b.onLoad({filter:/.*/,namespace:"mail-fixture"},()=>({contents:'export default {createTransport(options){globalThis.clientMailOptions=options;return {async sendMail(mail){globalThis.clientMailEnvelope=mail;return {accepted:mail.envelope.to,rejected:[]};},close(){}};}}',loader:"js"}));
 }}]});
 const {clientIntegrations,createOnSignClient,alertSender,sendAlertMail,whatsAppSender,sendWhatsAppMessage}=createRequire(import.meta.url)(bundle);
 let checks=0;

@@ -45,6 +45,7 @@ import { LocationDetailsInput, LocationDetailsView } from "@/components/location
 import type { LocationDetails, LocationDetailFields } from "@/lib/location-details";
 import { screenTypes } from "@/lib/screen-type";
 import { locationCountsByCountry, locationCountsByRegion } from "@/lib/location-filters";
+import type { SharedGeographyPlace, SharedPlaceType } from "@/lib/shared-geography";
 
 
 
@@ -115,6 +116,13 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
   const [screenPath, setScreenPath] = useState({countryId: "", regionId: ""});
 
   const [editor, setEditor] = useState<{ type: EntityType; item?: Entity } | null>(null);
+  const addingScreen = editor?.type === "screen" && !editor.item;
+  const [sharedPlaces, setSharedPlaces] = useState<SharedGeographyPlace[] | null>(null);
+  const [sharedPlacesUnavailable, setSharedPlacesUnavailable] = useState(false);
+  const [locationSource, setLocationSource] = useState<"shared" | "client">("shared");
+  const hasSharedLocations = sharedPlaces?.some(place => place.type === "store");
+  const usingSharedLocations = addingScreen && locationSource === "shared" && hasSharedLocations;
+  const loadingSharedLocations = addingScreen && locationSource === "shared" && sharedPlaces === null;
 
   const [photoDraft, setPhotoDraft] = useState<PhotoDraft>({ file: null, remove: false });
   const [locationDetailDraft, setLocationDetailDraft] = useState<LocationDetailFields>({});
@@ -169,6 +177,25 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
   useEffect(() => { if (!screenDetails) void Promise.resolve().then(load); }, [load, screenDetails]);
   useEffect(() => { if (!busy && error) duplicateNameInput.current?.focus(); }, [busy, error]);
 
+  useEffect(() => {
+    if (!addingScreen) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await clientFetch("/api/geography", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error("Could not load shared locations.");
+        const { places } = await response.json() as { places: SharedGeographyPlace[] };
+        if (!controller.signal.aborted) setSharedPlaces(places);
+      } catch {
+        if (!controller.signal.aborted) {
+          setSharedPlaces([]);
+          setSharedPlacesUnavailable(true);
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [addingScreen]);
+
 
 
   async function mutate(body: Record<string, unknown>, photo?: PhotoDraft, locationPhotos?: LocationPhotoDraft[]) {
@@ -207,6 +234,11 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
   function openEditor(type: EntityType, item?: Entity) {
 
     setError("");
+    if (type === "screen" && !item) {
+      setLocationSource("shared");
+      setSharedPlaces(null);
+      setSharedPlacesUnavailable(false);
+    }
 
     setPhotoDraft({ file: null, remove: false });
     const savedLocationPhotos = item?.type === "store" ? state.locationPhotos.filter(photo => photo.locationId === item.id) : [];
@@ -228,12 +260,13 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
     event.preventDefault();
 
     if (!editor || busy) return;
-    if (editor.type === "screen" && !entities.some(entity => entity.type === "store" && entity.id === draft.parentId && entity.parentId === screenPath.regionId) ) {
+    if (editor.type === "screen" && !screenLocationOptions("store", screenPath.regionId).some(place => place.id === draft.parentId)) {
       setError("Choose a country, region, and location for this screen."); return;
     }
 
     const { screenType, ...details } = draft;
     if (await mutate({ action: editor.item ? "update" : "create", type: editor.type, id: editor.item?.id, ...details,
+      ...(usingSharedLocations ? { parentId: undefined, sharedLocationId: draft.parentId } : {}),
       ...(editor.item ? { expectedVersion: editor.item.editVersion } : {}),
       ...(editor.type === "screen" ? { screenType: screenType || null } : {}),
       ...(editor.type === "screen" && (photoDraft.file || photoDraft.remove) ? { photoAction: photoDraft.file ? "replace" : "remove", photoExpectedKey: editor.item?.photoKey || null } : {}),
@@ -268,6 +301,9 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
     finally { setDownloadingScreens(false); }
   }
   const sortedOptions = (type: EntityType, parentId?: string) => byType(type).filter(item => parentId === undefined || item.parentId === parentId).sort((a,b)=>a.name.localeCompare(b.name));
+  const screenLocationOptions = (type: SharedPlaceType, parentId?: string) => usingSharedLocations
+    ? (sharedPlaces ?? []).filter(place => place.type === type && (parentId === undefined || place.parentId === parentId)).sort((a, b) => a.name.localeCompare(b.name))
+    : sortedOptions(type, parentId);
   const missingLinks = byType("screen").filter((item) => !item.liveUrl);
 
   const assignmentGroup = entities.find(item => item.id === groupId && item.type === "group");
@@ -313,6 +349,9 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
   function entityTable(type: EntityType) {
 
     const list = type === "screen" ? visibleScreens : searchable.filter((item) => item.type === type);
+    const label = metricLabels[type].toLowerCase();
+    const hasFilters = search.trim() || (type === "screen" && hasScreenFilters);
+    const gettingStarted = type === "screen" ? "Add a screen to get started." : "These appear when you save a screen using Shared Locations.";
 
     return <div className="adm-table-wrap"><table className={`adm-table${type === "country" ? " adm-country-table" : (type === "region" || type === "store") ? ` adm-region-table${type === "store" ? " adm-location-table" : ""}` : type === "screen" ? " adm-screen-table" : ""}`}>
       <thead><tr><th>Name</th><th>{type === "country" ? "Regions" : type === "region" ? "Country" : type === "store" ? "Region / country" : "Location / region"}</th>{(type === "country" || type === "region") && <th>Locations</th>}{type === "screen" && <th>Details</th>}<th>{type === "screen" ? "Preview link" : "Screens"}</th>{type === "store" && <th>Photos</th>}<th>Actions</th></tr></thead>
@@ -325,7 +364,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
         {type === "store" && <td><LocationPhotosView locationId={item.id} name={item.name} photos={state.locationPhotos.filter(photo => photo.locationId === item.id)}/></td>}
         <td><div className="adm-row-actions">{type === "store" && <button aria-label={`Details for ${item.name}`} onClick={() => setViewLocation(item)}>Details</button>}<button aria-label={`Edit ${item.name}`} onClick={() => openEditor(type, item)}>Edit</button><button className="adm-delete" onClick={() => openDelete(item)} aria-label={`Delete ${item.name}`}><Trash2 size={16}/></button></div></td>
       </tr>)}</tbody>
-    </table>{!list.length && <div className="adm-empty">{(search.trim() || (type === "screen" && hasScreenFilters)) ? `No ${metricLabels[type].toLowerCase()} match your filters.` : `No ${metricLabels[type].toLowerCase()} yet. Add your first ${typeNames[type].toLowerCase()} to get started.`}</div>}</div>;
+    </table>{!list.length && <div className="adm-empty">{hasFilters ? `No ${label} match your filters.` : `No ${label} yet. ${gettingStarted}`}</div>}</div>;
 
   }
 
@@ -358,7 +397,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
       <div className="adm-content">{screenDetails ? <OnSignScreenDetails key={`${screenDetails.screen.id}:${screenDetails.screen.onsignPlayerId || ""}`} screen={screenDetails.screen} header={connection => <>
         <Link className="onsign-back-link" href="/admin/screens"><ArrowLeft size={16}/>Back to screens</Link>
         <header className="adm-page-head onsign-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>Screen details</h1></div><p>{[screenDetails.screen.name, screenDetails.location].filter(Boolean).join(" · ")}</p></div><div className="adm-head-actions">{connection}<ScreenPhotoView key={`${screenDetails.screen.id}:${screenDetails.screen.photoKey || "none"}`} screenId={screenDetails.screen.id} photoKey={screenDetails.screen.photoKey} name={screenDetails.screen.name}/><ScreenDetailsDownload key={screenDetails.screen.id} screenId={screenDetails.screen.id} name={screenDetails.screen.name}/><ThemeToggle/></div></header>
-      </>}/> : <header className="adm-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>{sectionNames[section]}</h1></div><p>{sectionDescription[section]}</p></div><div className="adm-head-actions"><ThemeToggle/><button className="adm-icon-btn" onClick={() => void load()} aria-label="Refresh data"><RefreshCw size={17}/></button>{currentType && <button className="adm-primary-btn" onClick={() => openEditor(currentType)}><Plus size={17}/> Add {typeNames[currentType].toLowerCase()}</button>}{section === "groups" && <button className="adm-primary-btn" onClick={() => openEditor("group")}><Plus size={17}/> Add group</button>}</div></header>}
+      </>}/> : <header className="adm-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>{sectionNames[section]}</h1></div><p>{sectionDescription[section]}</p></div><div className="adm-head-actions"><ThemeToggle/><button className="adm-icon-btn" onClick={() => void load()} aria-label="Refresh data"><RefreshCw size={17}/></button>{currentType === "screen" && <button className="adm-primary-btn" onClick={() => openEditor("screen")}><Plus size={17}/> Add screen</button>}{section === "groups" && <button className="adm-primary-btn" onClick={() => openEditor("group")}><Plus size={17}/> Add group</button>}</div></header>}
 
       {!screenDetails && error && !editor && !groupId && !duplicateDraft && !deleteTarget && <div role="alert" className="adm-error"><span>{error}</span><button onClick={() => setError("")} aria-label="Dismiss error"><X size={16}/></button></div>}
 
@@ -372,7 +411,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
 
           <div className="adm-metrics">{(["country","region","store","screen","group"] as EntityType[]).map((type) => <Link href={metricPaths[type]} className="adm-metric" key={type}><span>{type === "screen" ? <Monitor size={20}/> : type === "country" ? <Globe2 size={20}/> : <Layers3 size={20}/>}</span><strong>{byType(type).length}</strong><small>{metricLabels[type]}</small>{type === "screen" && <em className="adm-metric-detail">{byType("screen").filter((item) => !!item.liveUrl).length} of {byType("screen").length} preview links added</em>}<ArrowUpRight className="adm-metric-arrow" size={14}/></Link>)}</div>
 
-          <section className="adm-panel adm-attention"><div className="adm-panel-head"><div><h2>Screens missing a preview link</h2><p>{missingLinks.length} {missingLinks.length === 1 ? "screen needs" : "screens need"} a preview link</p></div><Link href="/admin/screens">All screens <ArrowUpRight size={15}/></Link></div><div className="adm-compact-list">{missingLinks.slice(0,6).map((item) => <button key={item.id} onClick={() => openEditor("screen", item)}><span className="adm-list-icon"><Monitor size={16}/></span><span><strong>{item.name}</strong><small>{parentNames(item, entities)}</small></span><span className="adm-setup-action">Add link <Plus size={14}/></span></button>)}{!byType("screen").some((item) => !item.liveUrl) && <div className="adm-empty">{byType("screen").length ? "Every screen has a preview link." : "No screens yet. Add a location and its screens to get started."}</div>}</div></section>
+          <section className="adm-panel adm-attention"><div className="adm-panel-head"><div><h2>Screens missing a preview link</h2><p>{missingLinks.length} {missingLinks.length === 1 ? "screen needs" : "screens need"} a preview link</p></div><Link href="/admin/screens">All screens <ArrowUpRight size={15}/></Link></div><div className="adm-compact-list">{missingLinks.slice(0,6).map((item) => <button key={item.id} onClick={() => openEditor("screen", item)}><span className="adm-list-icon"><Monitor size={16}/></span><span><strong>{item.name}</strong><small>{parentNames(item, entities)}</small></span><span className="adm-setup-action">Add link <Plus size={14}/></span></button>)}{!byType("screen").some((item) => !item.liveUrl) && <div className="adm-empty">{byType("screen").length ? "Every screen has a preview link." : "No screens yet. Add a screen and choose its location from Shared Locations."}</div>}</div></section>
 
         </>}
 
@@ -447,10 +486,22 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
                 <h3>Screen & location</h3>
                 <label>Name<input autoFocus required maxLength={80} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
                 <label>Screen type<select value={draft.screenType} disabled={busy} onChange={event => setDraft({ ...draft, screenType: event.target.value })}><option value="">Not specified</option>{screenTypes.map(type => <option key={type} value={type}>{type}</option>)}</select></label>
-      <LocationPicker label="Country" value={screenPath.countryId} placeholder="Select country" disabled={busy} options={sortedOptions("country")} onChange={countryId=>{setScreenPath({countryId,regionId:""});setDraft({...draft,parentId:""});}}/>
-      <LocationPicker label="Region" value={screenPath.regionId} placeholder="Select region" disabled={busy || !screenPath.countryId} options={sortedOptions("region",screenPath.countryId)} onChange={regionId=>{setScreenPath({...screenPath,regionId});setDraft({...draft,parentId:""});}}/>
-      <LocationPicker label="Location" value={draft.parentId} placeholder="Select location" disabled={busy || !screenPath.regionId} options={sortedOptions("store",screenPath.regionId)} onChange={parentId=>setDraft({...draft,parentId})}/>
-      {!byType("store").length && <p className="adm-picker-hint">Add a country, region, and location before creating a screen.</p>}
+      {addingScreen && (sharedPlaces === null || hasSharedLocations) && <label>Location source
+        <select value={locationSource} disabled={busy} onChange={event => {
+          setLocationSource(event.target.value === "shared" ? "shared" : "client");
+          setScreenPath({ countryId: "", regionId: "" });
+          setDraft(current => ({ ...current, parentId: "" }));
+          setError("");
+        }}>
+          <option value="shared">Shared locations</option>
+          <option value="client">Existing client locations</option>
+        </select>
+      </label>}
+      {addingScreen && sharedPlacesUnavailable && <p className="adm-picker-hint" role="status">Shared locations are unavailable. {byType("store").length ? "You can choose an existing client location." : "Reopen Add Screen to try again."}</p>}
+      <LocationPicker label="Country" value={screenPath.countryId} placeholder={loadingSharedLocations ? "Loading shared locations…" : "Select country"} disabled={busy || loadingSharedLocations} options={screenLocationOptions("country")} onChange={countryId=>{setScreenPath({countryId,regionId:""});setDraft({...draft,parentId:""});}}/>
+      <LocationPicker label="Region" value={screenPath.regionId} placeholder="Select region" disabled={busy || !screenPath.countryId} options={screenLocationOptions("region",screenPath.countryId)} onChange={regionId=>{setScreenPath({...screenPath,regionId});setDraft({...draft,parentId:""});}}/>
+      <LocationPicker label="Location" value={draft.parentId} placeholder="Select location" disabled={busy || !screenPath.regionId} options={screenLocationOptions("store",screenPath.regionId)} onChange={parentId=>setDraft({...draft,parentId})}/>
+      {addingScreen && !sharedPlacesUnavailable && !usingSharedLocations && !loadingSharedLocations && !byType("store").length && <p className="adm-picker-hint">{hasSharedLocations ? "Choose Shared locations to select a place." : "Ask an All clients Admin to add the place in Shared Locations."}</p>}
 
               </section>
               <section className="adm-screen-editor-column" aria-label="OnSign connection">

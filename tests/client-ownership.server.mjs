@@ -18,9 +18,9 @@ const resources = [];
 let checks = 0;
 const check = (condition, label) => { assert.ok(condition, label); checks++; console.log("PASS " + label); };
 async function rows(pool, table, legacy = false) {
-  const addedColumn = table === "auth_user" ? "controller_client_ids" : "client_id";
-  const row = legacy ? `to_jsonb(t) - '${addedColumn}'` : "to_jsonb(t)";
-  return (await pool.query(`SELECT ${row} AS row FROM "${table}" t`)).rows.map(result => JSON.stringify(result.row)).sort();
+  const addedColumns = { auth_user: ["controller_client_ids"], email_alert_queue: ["client_id", "pending_recipients", "accepted_recipients"] };
+  const ignored = legacy ? addedColumns[table] ?? ["client_id"] : [];
+  return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${table}" t`, [ignored])).rows.map(result => JSON.stringify(result.row)).sort();
 }
 async function createDb() {
   const name = "sephora_ownership_test_" + crypto.randomBytes(8).toString("hex");
@@ -44,6 +44,7 @@ async function legacyStructure(pool) {
     LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
     WHERE n.nspname='public' AND c.relkind='r' AND a.attname<>'client_id'
       AND NOT (c.relname='auth_user' AND a.attname='controller_client_ids')
+      AND NOT (c.relname='email_alert_queue' AND a.attname IN ('pending_recipients','accepted_recipients'))
     ORDER BY c.relname,a.attnum`)).rows;
 }
 async function checkReadiness(pool) {
@@ -100,6 +101,8 @@ try {
   await migrate(upgraded);
   const preservedStructure = (await legacyStructure(upgraded)).filter(column => originalTables.has(column.table_name));
   check(JSON.stringify(structureBefore) === JSON.stringify(preservedStructure), "all original column types, defaults and nullability preserved");
+  check((await upgraded.query("SELECT 1 FROM email_alert_queue WHERE pending_recipients IS NOT NULL OR accepted_recipients IS NOT NULL")).rowCount === 0,
+    "existing email queue rows retain their unknown recipient outcomes");
   const constraintsAfter=(await upgraded.query("SELECT conname,pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY conname")).rows;
   check(constraintsBefore.filter(old=>!['display_state_pkey','monitor_access_pkey','email_alert_settings_pkey','whatsapp_alert_settings_pkey'].includes(old.conname)).every(old=>constraintsAfter.some(current=>current.conname===old.conname && current.definition===old.definition)),'all original constraints preserved except the four client-specific singleton primary keys');
   const client = (await upgraded.query("SELECT id,slug,name FROM clients")).rows;

@@ -1,4 +1,4 @@
-import { pgTable, text, integer, boolean, timestamp, bigint, jsonb, primaryKey, index, uniqueIndex, check, customType, pgPolicy, foreignKey, uuid } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, boolean, timestamp, bigint, jsonb, primaryKey, index, unique, uniqueIndex, check, customType, pgPolicy, foreignKey, uuid } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 // Runtime roles select one active client through pixcom_workspace().
@@ -52,6 +52,38 @@ export const entities = pgTable("entities", { clientId: clientOwnership(), id: t
   check("entities_onsign_player_screen", sql`${table.onsignPlayerId} IS NULL OR (${table.type} = 'screen' AND length(${table.onsignPlayerId}) BETWEEN 1 AND 256 AND ${table.onsignPlayerId} !~ '[[:space:][:cntrl:]]')`),
   check("entities_country_short_name_check", sql`${table.shortName} IS NULL OR (${table.type} = 'country' AND ${table.shortName} = btrim(${table.shortName}) AND char_length(${table.shortName}) BETWEEN 1 AND 12)`),
   uniqueIndex("entities_country_short_name_idx").on(table.clientId, sql`lower(${table.shortName})`).where(sql`${table.type} = 'country' AND ${table.shortName} IS NOT NULL`),
+]).enableRLS();
+export const sharedGeographyPlaces = pgTable("shared_geography_places", {
+  id: text("id").primaryKey(),
+  type: text("type").notNull(),
+  name: text("name").notNull(),
+  normalizedName: text("normalized_name").generatedAlwaysAs(sql`lower(btrim(regexp_replace(name, '[[:space:]]+', ' ', 'g')))`).notNull(),
+  parentId: text("parent_id"),
+  parentType: text("parent_type").generatedAlwaysAs(sql`CASE type WHEN 'region' THEN 'country' WHEN 'store' THEN 'region' END`),
+  archivedAt: timestamp("archived_at", { withTimezone: true }),
+}, table => [
+  check("shared_geography_places_type_check", sql`${table.type} IN ('country', 'region', 'store')`),
+  check("shared_geography_places_name_check", sql`${table.name} = btrim(${table.name}) AND char_length(${table.name}) BETWEEN 1 AND 80 AND ${table.name} !~ '[[:cntrl:]]'`),
+  check("shared_geography_places_normalized_name_check", sql`${table.normalizedName} <> ''`),
+  check("shared_geography_places_parent_required", sql`(${table.type} = 'country') = (${table.parentId} IS NULL)`),
+  unique("shared_geography_places_id_type_key").on(table.id, table.type),
+  unique("shared_geography_places_name_key").on(table.type, table.parentId, table.normalizedName).nullsNotDistinct(),
+  foreignKey({ name: "shared_geography_places_parent_fk", columns: [table.parentId, table.parentType], foreignColumns: [table.id, table.type] }),
+  index("shared_geography_places_parent_idx").on(table.parentId),
+  pgPolicy("active_geography", { for: "select", using: sql`${table.archivedAt} IS NULL AND pixcom_workspace() IS NOT NULL` }),
+]).enableRLS();
+export const clientGeographyLinks = pgTable("client_geography_links", {
+  clientId: text("client_id").notNull().default(sql`pixcom_workspace()`),
+  entityId: text("entity_id").notNull(),
+  placeId: text("place_id").notNull().references(() => sharedGeographyPlaces.id),
+  parentEntityId: text("parent_entity_id"),
+}, table => [
+  primaryKey({ name: "client_geography_links_pkey", columns: [table.clientId, table.entityId] }),
+  foreignKey({ name: "client_geography_links_entity_fk", columns: [table.clientId, table.entityId], foreignColumns: [entities.clientId, entities.id] }).onDelete("cascade"),
+  foreignKey({ name: "client_geography_links_parent_fk", columns: [table.clientId, table.parentEntityId], foreignColumns: [table.clientId, table.entityId] }).onDelete("cascade"),
+  index("client_geography_links_place_idx").on(table.clientId, table.placeId),
+  index("client_geography_links_parent_idx").on(table.clientId, table.parentEntityId),
+  pgPolicy("client_workspace", { for: "all", using: sql`${table.clientId} = pixcom_workspace()`, withCheck: sql`${table.clientId} = pixcom_workspace()` }),
 ]).enableRLS();
 export const screenReferencePhotos = pgTable("screen_reference_photos", { clientId: clientOwnership(),
   screenId: text("screen_id").notNull().references(() => entities.id, { onDelete: "cascade" }),
@@ -278,6 +310,7 @@ export const emailAlertDelivery=pgTable("email_alert_delivery",{ clientId: clien
 export const emailAlertQueue=pgTable("email_alert_queue",{ clientId: clientOwnership(),
   id:text("id").primaryKey(),incidentId:text("incident_id").notNull().references(()=>previewIncident.id,{onDelete:"cascade"}),kind:text("kind").notNull(),status:text("status").notNull().default("pending"),
   queuedAt:timestamp("queued_at",{withTimezone:true}).notNull(),retryAt:timestamp("retry_at",{withTimezone:true}),attempts:integer("attempts").notNull().default(0),deliveryId:text("delivery_id").references(()=>emailAlertDelivery.id),
+  pendingRecipients:jsonb("pending_recipients").$type<string[]>(), acceptedRecipients:jsonb("accepted_recipients").$type<string[]>(),
 },table=>[
   pgPolicy("client_workspace", { to: "public", for: "all", using: sql`${table.clientId} = pixcom_workspace()`, withCheck: sql`${table.clientId} = pixcom_workspace()` }),
   foreignKey({ name: "email_alert_queue_incident_id_owner_fk", columns: [table.clientId, table.incidentId], foreignColumns: [previewIncident.clientId, previewIncident.id] }).onDelete("cascade"),
@@ -287,6 +320,8 @@ export const emailAlertQueue=pgTable("email_alert_queue",{ clientId: clientOwner
   index("email_alert_queue_pending_idx").on(table.kind,table.queuedAt).where(sql`${table.status} = 'pending'`),
   check("email_alert_queue_kind_check",sql`${table.kind} IN ('unavailable','recovery')`),
   check("email_alert_queue_status_check",sql`${table.status} IN ('pending','sending','sent','cancelled','failed','uncertain')`),
+  check("email_alert_queue_pending_recipients_check",sql`${table.pendingRecipients} IS NULL OR jsonb_typeof(${table.pendingRecipients}) = 'array'`),
+  check("email_alert_queue_accepted_recipients_check",sql`${table.acceptedRecipients} IS NULL OR jsonb_typeof(${table.acceptedRecipients}) = 'array'`),
 ]).enableRLS();
 
 export const whatsappAlertSettings = pgTable("whatsapp_alert_settings", { clientId: clientOwnership(),

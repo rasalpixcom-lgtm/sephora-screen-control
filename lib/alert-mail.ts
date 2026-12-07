@@ -6,7 +6,7 @@ import path from "node:path";
 import { validEmail } from "./email-alert-shared";
 export type AlertMailRow = { screenName:string; locationName:string; regionName:string; countryName:string; startedAt:string; lastCheckedAt:string; resolvedAt:string|null };
 export type AlertMail = {kind:"unavailable"|"recovery"|"test"|"manual"; recipients:string[]; rows:AlertMailRow[]; generatedAt:Date; messageId:string};
-export type MailResult = {partial:boolean};
+export type MailResult = {accepted:string[];rejected:string[]};
 export class AlertMailError extends Error { constructor(public code:string,public uncertain=false){super(code);} }
 export function alertSender(credentials = clientIntegrations().email) {
   const address=credentials?.user?.trim() || "";
@@ -52,7 +52,7 @@ export async function sendAlertMail(mail:AlertMail):Promise<MailResult> {
     const result=await transport.sendMail({from:{name:`${activeClientName()} Screen Control`,address:sender.address},to:sender.address,bcc:mail.recipients,
       envelope:{from:sender.address,to:mail.recipients},messageId:`<${mail.messageId}@sephora-alerts.local>`,...alertMailContent(mail,!!logo),
       ...(logo?{attachments:[{filename:"pixcom.png",content:logo,contentType:"image/png",cid:"pixcom-alert-logo",contentDisposition:"inline" as const}]}:{})});
-    return {partial:!!result.rejected?.length};
+    return {accepted:result.accepted ?? [],rejected:result.rejected ?? []};
   } catch (cause) {
     const error=cause as {code?:string;command?:string;responseCode?:number;syscall?:string};
     const knownFailure=!!error.responseCode||error.code==="EAUTH"||error.code==="EDNS"||error.syscall==="connect";

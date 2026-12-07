@@ -12,10 +12,10 @@ import type { EmailAlertSettings, EmailAlertSnapshot, ManualAlertPreview } from 
 export class EmailAlertServiceError extends Error { constructor(message:string,public status=400){super(message);} }
 type WriteLock = (db: ServerDatabase) => Promise<void>;
 type SettingsRow={enabled:boolean;threshold_minutes:number;grouping_minutes:number;recovery_email:boolean;recipients:string[];revision:string;updated_at:Date};
-type IncidentRow=AlertMailRow & {id:string;screenId:string;sourceFingerprint:string;liveUrl:string|null;resolutionReason:string|null;previewStatus:string|null;stateFingerprint:string|null;stateCheckedAt:string|null;recoveryQueuedAt:string|null;newerIncident:boolean};
+type IncidentRow=AlertMailRow & {id:string;screenId:string;sourceFingerprint:string;liveUrl:string|null;resolutionReason:string|null;previewStatus:string|null;stateFingerprint:string|null;stateCheckedAt:string|null;recoveryQueuedAt:string|null;outageAcceptedRecipients:string[]|null;newerIncident:boolean};
 const settingsFrom=(row:SettingsRow):EmailAlertSettings=>({enabled:row.enabled,thresholdMinutes:row.threshold_minutes,groupingMinutes:row.grouping_minutes,recoveryEmail:row.recovery_email,recipients:row.recipients,revision:row.revision,updatedAt:row.updated_at.toISOString()});
-async function settingsFor(client:PoolClient) {
-  const row=(await client.query<SettingsRow>(`SELECT * FROM email_alert_settings WHERE client_id='${activeClientId()}' AND id='main'`)).rows[0];
+async function settingsFor(client:PoolClient, lock = false) {
+  const row=(await client.query<SettingsRow>(`SELECT * FROM email_alert_settings WHERE client_id=$1 AND id='main'${lock ? " FOR SHARE" : ""}`,[activeClientId()])).rows[0];
   if (!row) throw new EmailAlertServiceError("Email alert settings are unavailable.",503);
   return settingsFrom(row);
 }
@@ -36,6 +36,15 @@ export async function saveEmailAlertSettings(settings:EmailAlertSettings,actor:s
     await lock?.(new ServerDatabase(client));
     const updated=await client.query(`UPDATE email_alert_settings SET enabled=$1,threshold_minutes=$2,grouping_minutes=$3,recovery_email=$4,recipients=$5,revision=$6,updated_at=now() WHERE client_id='${activeClientId()}' AND id='main' AND revision=$7 RETURNING id`,[settings.enabled,settings.thresholdMinutes,settings.groupingMinutes,settings.recoveryEmail,JSON.stringify(settings.recipients),crypto.randomUUID(),settings.revision]);
     if (!updated.rowCount) throw new EmailAlertServiceError("Settings changed in another window. Reload and try again.",409);
+    // A running SMTP attempt keeps its claimed envelope. Remove deleted recipients from future attempts.
+    await client.query(`WITH progress AS (
+      SELECT id, COALESCE((SELECT jsonb_agg(address ORDER BY position)
+        FROM jsonb_array_elements_text(pending_recipients) WITH ORDINALITY AS recipient(address,position)
+        WHERE lower(address)=ANY($1::text[])), '[]'::jsonb) AS retained
+      FROM email_alert_queue WHERE status IN ('pending','sending') AND pending_recipients IS NOT NULL
+    ) UPDATE email_alert_queue q SET pending_recipients=progress.retained,
+      status=CASE WHEN q.status='pending' AND progress.retained='[]'::jsonb THEN 'cancelled' ELSE q.status END
+      FROM progress WHERE q.id=progress.id AND q.pending_recipients IS DISTINCT FROM progress.retained`, [settings.recipients.map(address => address.toLowerCase())]);
     await client.query("INSERT INTO activity_log (id,action,entity_type,entity_name,actor,created_at) VALUES ($1,'Updated email alert settings','settings','Email alerts',$2,$3)",[crypto.randomUUID(),actor,new Date().toISOString()]);
     await client.query("COMMIT");
   } catch(error) {await client.query("ROLLBACK");throw error;} finally {client.release();}
@@ -43,11 +52,15 @@ export async function saveEmailAlertSettings(settings:EmailAlertSettings,actor:s
 const incidentSql=`SELECT i.id, i.screen_id AS "screenId", i.source_fingerprint AS "sourceFingerprint", s.live_url AS "liveUrl",
   s.name AS "screenName", l.name AS "locationName", r.name AS "regionName", c.name AS "countryName",
   i.started_at AS "startedAt", i.last_checked_at AS "lastCheckedAt", i.resolved_at AS "resolvedAt", i.resolution_reason AS "resolutionReason",
-  ps.status AS "previewStatus", ps.source_fingerprint AS "stateFingerprint", ps.last_checked_at AS "stateCheckedAt", rq.queued_at AS "recoveryQueuedAt", EXISTS(SELECT 1 FROM preview_incident newer WHERE newer.screen_id=i.screen_id AND newer.started_at>i.resolved_at) AS "newerIncident"
+  ps.status AS "previewStatus", ps.source_fingerprint AS "stateFingerprint", ps.last_checked_at AS "stateCheckedAt", rq.queued_at AS "recoveryQueuedAt",
+  COALESCE(oq.accepted_recipients, CASE WHEN oq.status='sent' AND od.status='sent' THEN od.recipients END) AS "outageAcceptedRecipients",
+  EXISTS(SELECT 1 FROM preview_incident newer WHERE newer.screen_id=i.screen_id AND newer.started_at>i.resolved_at) AS "newerIncident"
   FROM preview_incident i JOIN entities s ON s.id=i.screen_id AND s.type='screen'
   JOIN entities l ON l.id=s.parent_id AND l.type='store' JOIN entities r ON r.id=l.parent_id AND r.type='region'
   JOIN entities c ON c.id=r.parent_id AND c.type='country' LEFT JOIN preview_screen_state ps ON ps.screen_id=s.id
-  LEFT JOIN email_alert_queue rq ON rq.incident_id=i.id AND rq.kind='recovery'`;
+  LEFT JOIN email_alert_queue rq ON rq.incident_id=i.id AND rq.kind='recovery'
+  LEFT JOIN email_alert_queue oq ON oq.incident_id=i.id AND oq.kind='unavailable'
+  LEFT JOIN email_alert_delivery od ON od.id=oq.delivery_id`;
 function normalized(row:IncidentRow):IncidentRow {
   return {...row,startedAt:new Date(row.startedAt).toISOString(),lastCheckedAt:new Date(row.lastCheckedAt).toISOString(),resolvedAt:row.resolvedAt?new Date(row.resolvedAt).toISOString():null,stateCheckedAt:row.stateCheckedAt?new Date(row.stateCheckedAt).toISOString():null};
 }
@@ -60,36 +73,74 @@ function qualifies(row:IncidentRow,kind:"unavailable"|"recovery",settings:EmailA
   const checked=Date.parse(row.stateCheckedAt);
   if(checked>now.getTime()||checked<now.getTime()-RESULT_MAX_AGE_MS||Date.parse(row.startedAt)>now.getTime())return false;
   // Once qualified and queued, ordinary settings edits must not discard a recovery.
-  if (kind==="recovery") return settings.recoveryEmail && !row.newerIncident && row.resolutionReason==="recovered" && !!row.resolvedAt && Date.parse(row.resolvedAt)<=now.getTime() && (!settings.updatedAt||!!row.recoveryQueuedAt||Date.parse(row.resolvedAt)>=Date.parse(settings.updatedAt)) && row.previewStatus==="available" && row.stateFingerprint===row.sourceFingerprint && !!row.stateCheckedAt && Date.parse(row.stateCheckedAt)>=now.getTime()-RESULT_MAX_AGE_MS;
+  if (kind==="recovery") return settings.recoveryEmail && !!row.outageAcceptedRecipients?.length && !row.newerIncident && row.resolutionReason==="recovered" && !!row.resolvedAt && Date.parse(row.resolvedAt)<=now.getTime() && (!settings.updatedAt||!!row.recoveryQueuedAt||Date.parse(row.resolvedAt)>=Date.parse(settings.updatedAt)) && row.previewStatus==="available" && row.stateFingerprint===row.sourceFingerprint && !!row.stateCheckedAt && Date.parse(row.stateCheckedAt)>=now.getTime()-RESULT_MAX_AGE_MS;
   return !row.resolvedAt && Date.parse(row.startedAt)<=now.getTime()-settings.thresholdMinutes*60000 && Date.parse(row.lastCheckedAt)>=now.getTime()-RESULT_MAX_AGE_MS && Date.parse(row.lastCheckedAt)<=now.getTime() && row.previewStatus==="unavailable" && row.stateFingerprint===row.sourceFingerprint;
 }
 type Sender=(mail:AlertMail)=>Promise<MailResult>;
+type DeliveryStatus = "sent" | "partial" | "failed" | "uncertain";
+const emailKeys = (recipients:string[]) => new Set(recipients.map(address => address.toLowerCase()));
+
+function reportedOutcome(recipients:string[], result:MailResult) {
+  const reportedAccepted=emailKeys(result.accepted), reportedRejected=emailKeys(result.rejected);
+  const accepted=recipients.filter(address => reportedAccepted.has(address.toLowerCase()) && !reportedRejected.has(address.toLowerCase()));
+  const rejected=recipients.filter(address => reportedRejected.has(address.toLowerCase()) && !reportedAccepted.has(address.toLowerCase()));
+  return {accepted,rejected,uncertain:accepted.length+rejected.length!==recipients.length};
+}
+
 async function markInterruptedDeliveries(client:PoolClient) {
   // A prior sender crashed after claiming a delivery. Do not risk sending it twice.
   await client.query("UPDATE email_alert_delivery SET status='uncertain',error_code='uncertain',finished_at=now() WHERE status='sending'");
-  await client.query("UPDATE email_alert_queue SET status='uncertain' WHERE status='sending'");
+  await client.query("UPDATE email_alert_queue SET status='uncertain',pending_recipients='[]',retry_at=NULL WHERE status='sending'");
 }
-async function delivery(client:PoolClient,kind:AlertMail["kind"],recipients:string[],rows:IncidentRow[],queueIds:string[],now:Date,send:Sender,lock?:WriteLock) {
+async function delivery(client:PoolClient,kind:AlertMail["kind"],recipients:string[],rows:IncidentRow[],queueIds:string[],now:Date,send:Sender,expectedRevision:string,lock?:WriteLock) {
   const id=crypto.randomUUID();
   await client.query("BEGIN");
   try {
+    // Use the same settings-before-account lock order as settings saves.
+    if ((await settingsFor(client,true)).revision!==expectedRevision) {
+      throw new EmailAlertServiceError("Email settings changed. Review the current settings and try again.",409);
+    }
     await lock?.(new ServerDatabase(client));
     if(kind==="test"||kind==="manual") await markInterruptedDeliveries(client);
     await client.query("INSERT INTO email_alert_delivery (id,kind,status,recipients,screen_count,started_at) VALUES ($1,$2,'sending',$3,$4,$5)",[id,kind,JSON.stringify(recipients),rows.length,now]);
-    if (queueIds.length) await client.query("UPDATE email_alert_queue SET status='sending',delivery_id=$2,attempts=attempts+1 WHERE id=ANY($1::text[]) AND status='pending'",[queueIds,id]);
+    if (queueIds.length) {
+      const claimed=await client.query(`UPDATE email_alert_queue SET status='sending',delivery_id=$2,attempts=attempts+1,
+        pending_recipients=$3,accepted_recipients=COALESCE(accepted_recipients,'[]'::jsonb)
+        WHERE id=ANY($1::text[]) AND status='pending'`,[queueIds,id,JSON.stringify(recipients)]);
+      if (claimed.rowCount!==queueIds.length) throw new EmailAlertServiceError("The queued screen alerts changed before delivery.",409);
+    }
     await client.query("COMMIT");
   } catch(error) {await client.query("ROLLBACK");throw error;}
-  let status="sent",code:string|null=null;
+  let status:DeliveryStatus="sent",code:string|null=null;
+  let accepted:string[]=[],rejected:string[]=[];
   const publicRows=rows.map(({screenName,locationName,regionName,countryName,startedAt,lastCheckedAt,resolvedAt})=>({screenName,locationName,regionName,countryName,startedAt,lastCheckedAt,resolvedAt}));
-  try {if ((await send({kind,recipients,rows:publicRows,generatedAt:now,messageId:id})).partial){status="partial";code="partial";}}
-  catch(error) {const failure=error instanceof AlertMailError?error:new AlertMailError("uncertain",true);status=failure.uncertain?"uncertain":"failed";code=failure.code;}
+  try {
+    const outcome=reportedOutcome(recipients,await send({kind,recipients,rows:publicRows,generatedAt:now,messageId:id}));
+    ({accepted,rejected}=outcome);
+    if (outcome.uncertain) {status="uncertain";code="uncertain";}
+    else if (rejected.length) {status=accepted.length?"partial":"failed";code=accepted.length?"partial":"rejected";}
+  } catch(error) {
+    const failure=error instanceof AlertMailError?error:new AlertMailError("uncertain",true);
+    status=failure.uncertain?"uncertain":"failed";
+    code=failure.code;
+    if (!failure.uncertain) rejected=recipients;
+  }
   await client.query("BEGIN");
   try {
+    // Serialize retry updates with saves that remove recipients during SMTP delivery.
+    if (queueIds.length) await settingsFor(client,true);
     await client.query("UPDATE email_alert_delivery SET status=$2,error_code=$3,finished_at=$4 WHERE id=$1",[id,status,code,now]);
     if (queueIds.length) {
-      if(status==="sent"||status==="partial") await client.query("UPDATE email_alert_queue SET status='sent' WHERE delivery_id=$1",[id]);
-      else if(status==="uncertain") await client.query("UPDATE email_alert_queue SET status='uncertain' WHERE delivery_id=$1",[id]);
-      else await client.query("UPDATE email_alert_queue SET status='pending',retry_at=$2::timestamptz + make_interval(mins=>LEAST(60,CAST(power(2,LEAST(attempts-1,6)) AS integer))) WHERE delivery_id=$1",[id,now]);
+      const finalStatus=status==="partial"?"sent":status;
+      await client.query(`WITH progress AS (
+        SELECT id, COALESCE((SELECT jsonb_agg(address ORDER BY position)
+          FROM jsonb_array_elements_text(pending_recipients) WITH ORDINALITY AS recipient(address,position)
+          WHERE lower(address)=ANY($4::text[])), '[]'::jsonb) AS retry
+        FROM email_alert_queue WHERE delivery_id=$1 AND status='sending'
+      ) UPDATE email_alert_queue q SET accepted_recipients=q.accepted_recipients || $3::jsonb, pending_recipients=progress.retry,
+        status=CASE WHEN progress.retry<>'[]'::jsonb THEN 'pending' ELSE $5 END,
+        retry_at=CASE WHEN progress.retry<>'[]'::jsonb THEN $2::timestamptz + make_interval(mins=>LEAST(60,CAST(power(2,LEAST(q.attempts-1,6)) AS integer))) END
+        FROM progress WHERE q.id=progress.id`,[id,now,JSON.stringify(accepted),[...emailKeys(rejected)],finalStatus]);
     }
     await client.query("COMMIT");
   } catch(error) {await client.query("ROLLBACK");throw error;}
@@ -111,9 +162,9 @@ export async function processEmailAlerts(options:{now?:Date;send?:Sender}={}) {
     const now=options.now||new Date(),send=options.send||sendAlertMail;
     let settings=await settingsFor(client);
     if (!settings.enabled || !settings.recipients.length || !alertSender().configured) return;
-    // Pending incidents that recover before delivery are cancelled, with no recovery email.
-    await client.query("UPDATE email_alert_queue q SET status='cancelled' FROM preview_incident i WHERE q.incident_id=i.id AND q.status='pending' AND q.kind='unavailable' AND i.resolved_at IS NOT NULL");
-    const candidates=(await client.query<IncidentRow>(`${incidentSql} WHERE i.resolved_at IS NULL OR (i.resolution_reason='recovered' AND EXISTS (SELECT 1 FROM email_alert_queue q WHERE q.incident_id=i.id AND q.kind='unavailable' AND q.status='sent'))`)).rows.map(normalized);
+    // Never retry an outage after recovery. Confirmed delivery history can still qualify a recovery email.
+    await client.query("UPDATE email_alert_queue q SET status='cancelled',pending_recipients='[]',retry_at=NULL FROM preview_incident i WHERE q.incident_id=i.id AND q.status='pending' AND q.kind='unavailable' AND i.resolved_at IS NOT NULL");
+    const candidates=(await client.query<IncidentRow>(`${incidentSql} WHERE i.resolved_at IS NULL OR (i.resolution_reason='recovered' AND (oq.accepted_recipients IS NOT NULL OR (oq.status='sent' AND od.status='sent')))`)).rows.map(normalized);
     for (const row of candidates) {
       const kind=row.resolvedAt?"recovery":"unavailable";
       if (qualifies(row,kind,settings,now)) await client.query("INSERT INTO email_alert_queue (id,incident_id,kind,queued_at) VALUES ($1,$2,$3,$4) ON CONFLICT (incident_id,kind) DO NOTHING",[crypto.randomUUID(),row.id,kind,now]);
@@ -123,16 +174,32 @@ export async function processEmailAlerts(options:{now?:Date;send?:Sender}={}) {
       // Re-read settings before each delivery so edits apply to the next mail.
       settings=await settingsFor(client);
       if (!settings.enabled||!settings.recipients.length) return;
-      const pending=(await client.query<{id:string;incident_id:string;queued_at:Date}>("SELECT id,incident_id,queued_at FROM email_alert_queue WHERE status='pending' AND kind=$1 AND (retry_at IS NULL OR retry_at<=$2) ORDER BY queued_at,id",[kind,now])).rows.filter(item=>{
-        const row=byId.get(item.incident_id);return row&&qualifies(row,kind,settings,now);
+      const pending=(await client.query<{id:string;incident_id:string;queued_at:Date;pending_recipients:string[]|null}>(
+        "SELECT id,incident_id,queued_at,pending_recipients FROM email_alert_queue WHERE status='pending' AND kind=$1 AND (retry_at IS NULL OR retry_at<=$2) ORDER BY queued_at,id",[kind,now])).rows.flatMap(item=>{
+        const row=byId.get(item.incident_id);
+        if (!row||!qualifies(row,kind,settings,now)) return [];
+        const retry=item.pending_recipients===null?null:emailKeys(item.pending_recipients);
+        const notified=kind==="recovery"?emailKeys(row.outageAcceptedRecipients ?? []):null;
+        const recipients=settings.recipients.filter(address=>{
+          const key=address.toLowerCase();
+          return (!retry||retry.has(key))&&(!notified||notified.has(key));
+        });
+        return recipients.length?[{...item,recipients}]:[];
       });
       if (!pending.length||pending[0].queued_at.getTime()+settings.groupingMinutes*60000>now.getTime()) continue;
-      const selected=pending.slice(0,500);
+      // Only group incidents with the same eligible SMTP envelope.
+      const {recipients}=pending[0], recipientKey=JSON.stringify(recipients);
+      const selected=pending.filter(item=>JSON.stringify(item.recipients)===recipientKey).slice(0,500);
       // Reload incident records immediately before sending to exclude newly recovered previews.
       const fresh=(await client.query<IncidentRow>(`${incidentSql} WHERE i.id=ANY($1::text[])`,[selected.map(item=>item.incident_id)])).rows.map(normalized).filter(row=>qualifies(row,kind,settings,now));
       if (!fresh.length) continue;
       const allowed=new Set(fresh.map(row=>row.id));
-      await delivery(client,kind,settings.recipients,fresh,selected.filter(item=>allowed.has(item.incident_id)).map(item=>item.id),now,send);
+      try {
+        await delivery(client,kind,recipients,fresh,selected.filter(item=>allowed.has(item.incident_id)).map(item=>item.id),now,send,settings.revision);
+      } catch (error) {
+        if (error instanceof EmailAlertServiceError && error.status===409) return;
+        throw error;
+      }
     }
   });
 }
@@ -143,7 +210,7 @@ export async function sendTestAlert(lock?:WriteLock) {
     if (!settings.recipients.length) throw new EmailAlertServiceError("Save at least one recipient before sending a test.");
     const recent=(await client.query("SELECT id FROM email_alert_delivery WHERE kind='test' AND started_at>now()-interval '60 seconds' LIMIT 1")).rowCount;
     if(recent) throw new EmailAlertServiceError("Wait 60 seconds before sending another test email.",429);
-    return delivery(client,"test",settings.recipients,[],[],new Date(),sendAlertMail,lock);
+    return delivery(client,"test",settings.recipients,[],[],new Date(),sendAlertMail,settings.revision,lock);
   });
   if (!result) throw new EmailAlertServiceError("An email is being sent. Try again shortly.",409);
   if(result.status==="failed"||result.status==="uncertain") throw new EmailAlertServiceError(result.code==="authentication"?"Gmail authentication failed. Check the server credentials.":result.status==="uncertain"?"Delivery could not be confirmed. Check your inbox before resending.":"The test email could not be sent. Check delivery status.",503);
@@ -182,7 +249,7 @@ export async function sendManualAlert(confirmationToken:string,options:{now?:Dat
     if(!rows.length)throw new EmailAlertServiceError("No current confirmed unavailable previews to send.");
     if(rows.length>500)throw new EmailAlertServiceError("Manual emails support up to 500 screens. Download the complete report from Reports instead.");
     // A manual report is separate from the automatic queue and its incident deduplication.
-    return {...await delivery(client,"manual",settings.recipients,rows,[],now,options.send||sendAlertMail,options.lock),screenCount:rows.length};
+    return {...await delivery(client,"manual",settings.recipients,rows,[],now,options.send||sendAlertMail,settings.revision,options.lock),screenCount:rows.length};
   });
   if(!result)throw new EmailAlertServiceError("An email is being sent. Try again shortly.",409);
   if(result.status==="failed"||result.status==="uncertain")throw new EmailAlertServiceError(result.code==="authentication"?"Gmail authentication failed. Check the server credentials.":result.status==="uncertain"?"Delivery could not be confirmed. Check your inbox before resending.":"The manual email could not be sent. Check delivery status.",503);
