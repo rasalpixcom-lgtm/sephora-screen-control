@@ -96,6 +96,17 @@ Keep private screen and location images in durable folders writable only by the 
 
 Stop old app and email worker processes before applying `0043_email_alert_recipient_progress.sql` and starting the new build. If you roll back after the new build processes automatic email, start the older build with `EMAIL_ALERT_WORKER_DISABLED=true` until pending deliveries with recipient progress have been reconciled. Older workers can resend those alerts to recipients who already received them.
 
+### Initial Shared Locations import
+
+Use the reviewed private JSON plan with the production import command. First test the command against a restored copy. During the approved release window, stop the app and workers, take a matched database and photo backup, and apply migrations `0041` through `0043` before importing. Use a separate shell with `SHARED_GEOGRAPHY_IMPORT_URL` set to the privileged migration connection. Set `SHARED_GEOGRAPHY_IMPORT_SSL=true` if the connection requires TLS. Keep the plan and credentials in protected storage.
+
+```powershell
+node scripts/import-shared-geography.mjs --plan 'C:\PrivateBackups\shared-geography-rehearsal.json' --database sephora
+node scripts/import-shared-geography.mjs --plan 'C:\PrivateBackups\shared-geography-rehearsal.json' --database sephora --apply --plan-sha256 '<digest from the successful preview>'
+```
+
+The first command previews the import in a read-only transaction. Verify the target database, digest, and totals before running the second command. Apply rechecks the inventory and refuses conflicting or unreviewed data. It inserts only catalog places and links to existing client records. The import commits as one transaction, and repeating the same import reuses the existing rows. If the plan no longer matches the inventory, review an updated plan before proceeding. After a successful import, start the new build and check health, existing screens, and the Shared Locations picker.
+
 After `npm run build`, run `npm run test:auth` on a development PostgreSQL cluster. The suite creates and drops its own random test database and runs the actual standalone Node server. It does not mutate the real Sephora database. Production HTTPS/IIS and Windows service startup must still be verified on the actual company server; they cannot be verified without its domain and access.
 
 ## Private monitor link
