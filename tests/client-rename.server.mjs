@@ -11,6 +11,7 @@ import { build } from "esbuild";
 import pg from "pg";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const base = new URL(process.env.DATABASE_URL);
@@ -19,13 +20,14 @@ const name = "sephora_rename_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(base); adminUrl.pathname = "/postgres";
 const testUrl = new URL(base); testUrl.pathname = "/" + name;
 const admin = new pg.Pool({ connectionString: adminUrl.href }), pool = new pg.Pool({ connectionString: testUrl.href });
-let created = false, server, worker, logs = "", checks = 0;
+let created = false, server, media, worker, logs = "", checks = 0;
 const workerBundle = path.resolve(".server-runtime", name + "-worker.cjs");
 const check = (value, label) => { assert.ok(value, label); checks++; console.log("PASS " + label); };
 const rows = async (table, previousSchema = false) => {
   let row = "to_jsonb(t)";
   if (previousSchema && table === "auth_user") row += " - 'controller_client_ids'";
   if (previousSchema && table === "common_monitor_display") row += " - 'complaint_voice_enabled'";
+  if (previousSchema && ["email_alert_settings", "whatsapp_alert_settings"].includes(table)) row += " - 'recovery_enabled_at'";
   return JSON.stringify((await pool.query(`SELECT ${row} AS row FROM "${table}" t ORDER BY (${row})::text`)).rows);
 };
 const snapshot = async (excluded, previousSchema = false) => {
@@ -75,8 +77,9 @@ try {
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex"), password = "Client-Rename-Fixture-2026!";
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
+    ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
     AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "rename@example.test", AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
     PIXCOM_CLIENT_INTEGRATIONS: '{"sephora":{}}', PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
   } });
@@ -131,8 +134,16 @@ try {
   await build({ stdin: { contents: 'export {withCurrentWorkerWorkspace} from "./lib/client-worker-scope"; export {runWithWorkspace,activeClientName} from "./lib/client-workspace"; export {getPool} from "./lib/database"; export {alertMailContent} from "./lib/alert-mail"; export {whatsAppMessageText} from "./lib/whatsapp-message";', resolveDir: process.cwd(), loader: "ts" }, outfile: workerBundle, platform: "node", format: "cjs", bundle: true, external: ["pg", "nodemailer", "pdfkit"] });
   worker = createRequire(import.meta.url)(workerBundle);
   const originalDatabase = process.env.DATABASE_URL;
+  const originalPoolSize = process.env.DATABASE_POOL_SIZE;
   try {
     process.env.DATABASE_URL = testUrl.href;
+    process.env.DATABASE_POOL_SIZE = "1";
+    const busyApplicationConnection = await worker.getPool("sephora").connect();
+    try {
+      const otherWorkspace = { id: other, name: "Stale client name" };
+      const workerClient = await worker.runWithWorkspace(otherWorkspace, () => worker.withCurrentWorkerWorkspace(async () => worker.activeClientName()));
+      check(workerClient === (await managed(other)).name, "another client's worker lookup can run while all Sephora application connections are held");
+    } finally { busyApplicationConnection.release(); }
     const staleWorkspace = { id: "sephora", name: "Sephora" };
     const message = { kind: "test", rows: [], generatedAt: new Date(), recipients: ["fixture@example.test"], recipient: "971500000000", referenceId: "fixture", messageId: "fixture" };
     const branded = await worker.runWithWorkspace(staleWorkspace, () => worker.withCurrentWorkerWorkspace(async () => ({ name: worker.activeClientName(), email: worker.alertMailContent(message).subject, whatsapp: worker.whatsAppMessageText(message) })));
@@ -143,7 +154,11 @@ try {
     await worker.runWithWorkspace(staleWorkspace, () => worker.withCurrentWorkerWorkspace(async () => { called = true; }));
     check(!called, "archived clients cannot run an alert worker callback");
     await pool.query("UPDATE clients SET archived_at=NULL WHERE id='sephora'");
-  } finally { process.env.DATABASE_URL = originalDatabase; }
+  } finally {
+    process.env.DATABASE_URL = originalDatabase;
+    if (originalPoolSize === undefined) delete process.env.DATABASE_POOL_SIZE;
+    else process.env.DATABASE_POOL_SIZE = originalPoolSize;
+  }
   for (const [query, key] of [["?client=sephora", legacyKey], ["?scope=all", commonKey]]) {
     const response = await request("/api/monitor-state" + query, undefined, "", { Authorization: "Bearer " + key });
     const body = await response.json(); check(response.ok && body.clientId === "sephora" && body.entities.some(entity => entity.id === "screen"), "existing monitoring link still opens the same client's screens after rename");
@@ -216,8 +231,9 @@ try {
 } catch (error) { console.error(logs.slice(-1200)); throw error; }
 finally {
   if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+  await media?.dispose();
   if (worker) {
-    await closeTestPool(worker.getPool("sephora"));
+    await Promise.all([closeTestPool(worker.getPool("sephora")), closeTestPool(worker.getPool("sephora", "worker-discovery"))]);
   }
   await fs.rm(workerBundle, { force: true });
   const roles = created ? (await pool.query("SELECT id FROM clients WHERE id LIKE 'client-%'")).rows.map(row => "pixcom_client_" + crypto.createHash("md5").update(row.id).digest("hex")) : [];

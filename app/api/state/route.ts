@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { withWorkspace } from "@/lib/client-workspace";
 import { activeClientId, inventoryLockSql } from "@/lib/client-workspace";
 import { NextRequest, NextResponse } from "next/server";
-import { database, readState, serializeDisplaySelection, type Entity, type EntityType, type Selection } from "@/lib/store";
+import { database, readState, serializeDisplaySelection, type Entity, type EntityType, type InventoryDeletePreview, type Selection } from "@/lib/store";
+import { DatabaseCommitUnknown, type ServerDatabase } from "@/lib/database";
 import { currentUser, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { canAccessClient, canMutate, isFullAdmin, type Role } from "@/lib/auth-policy";
 import { readObject, RequestError, requestFailure } from "@/lib/request";
@@ -18,13 +19,15 @@ import { isScreenType } from "@/lib/screen-type";
 import { resolveSharedScreenLocation } from "@/lib/screen-geography";
 import { isSharedPlaceId } from "@/lib/shared-geography";
 import { selectionAfterPlaceMove } from "@/lib/screens";
+import { previewFingerprintForLink } from "@/lib/preview-source";
 
 export const runtime = "nodejs";
 const groupMembershipBodyLimit = 1024 * 1024;
+const inventoryNameLimit = 80;
 const types: EntityType[] = ["country", "region", "store", "screen", "group"];
 const parentType: Partial<Record<EntityType, EntityType>> = { region: "country", store: "region", screen: "store" };
 const bad = (message: string, status = 400) => NextResponse.json({ error: message }, { status });
-const validName = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= 80;
+const validName = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= inventoryNameLimit;
 
 function editVersion(item: Entity) {
   return createHash("sha256").update(JSON.stringify([
@@ -33,10 +36,72 @@ function editVersion(item: Entity) {
   ])).digest("hex");
 }
 
-function inventoryResponse(state: Awaited<ReturnType<typeof readState>>, role: Role) {
-  return role === "admin"
-    ? { ...state, entities: state.entities.map(item => ({ ...item, editVersion: editVersion(item) })) }
-    : state;
+type InventoryState = Awaited<ReturnType<typeof readState>>;
+type ScreenDeletionRecord = {
+  screenId: string;
+  kind: "reference_photo" | "hardware" | "ppm" | "notes" | "remote_access";
+  slot: string;
+  version: string;
+};
+
+async function readScreenDeletionRecords(db: ServerDatabase) {
+  const { results } = await db.prepare(`SELECT screen_id AS "screenId", 'reference_photo' AS kind, category AS slot, photo_key AS version FROM screen_reference_photos
+    UNION ALL SELECT screen_id, 'hardware', section, version FROM screen_hardware_sections
+    UNION ALL SELECT screen_id, 'ppm', '', version FROM screen_ppm_inspections
+    UNION ALL SELECT screen_id, 'notes', '', version FROM screen_notes
+    UNION ALL SELECT screen_id, 'remote_access', '', version FROM screen_remote_access
+    ORDER BY "screenId", kind, slot`).all<ScreenDeletionRecord>();
+  return results;
+}
+
+function inventoryDeletion(state: InventoryState, screenRecords: ScreenDeletionRecord[], versions?: ReadonlyMap<string, string>) {
+  const recordsByScreen = Map.groupBy(screenRecords, record => record.screenId);
+  const locationPhotos = Map.groupBy(state.locationPhotos, photo => photo.locationId);
+  const membershipsByGroup = Map.groupBy(state.members, member => member.groupId);
+  const membershipsByScreen = Map.groupBy(state.members, member => member.screenId);
+  const children = new Map<string, Entity[]>();
+  for (const item of state.entities) {
+    if (!item.parentId) continue;
+    const siblings = children.get(item.parentId);
+    if (siblings) siblings.push(item);
+    else children.set(item.parentId, [item]);
+  }
+  return (target: Entity) => {
+    const items = [target], ids = new Set([target.id]);
+    for (const item of items) {
+      for (const child of children.get(item.id) ?? []) {
+        if (ids.has(child.id)) continue;
+        ids.add(child.id);
+        items.push(child);
+      }
+    }
+    // Include the records this deletion erases without changing ordinary entity edit versions.
+    const snapshot = items.map(item => JSON.stringify([
+      versions?.get(item.id) ?? editVersion(item),
+      item.photoKey ?? null,
+      recordsByScreen.get(item.id) ?? [],
+      locationPhotos.get(item.id) ?? [],
+      state.locationDetails[item.id]?.version ?? null,
+      (membershipsByGroup.get(item.id) ?? []).map(member => member.screenId).sort(),
+      (membershipsByScreen.get(item.id) ?? []).map(member => member.groupId).sort(),
+    ])).sort();
+    const preview: InventoryDeletePreview = {
+      version: createHash("sha256").update(JSON.stringify(snapshot)).digest("hex"),
+      descendants: items.length - 1,
+    };
+    return { items, ids, preview };
+  };
+}
+
+function inventoryResponse(state: InventoryState, role: Role, screenRecords: ScreenDeletionRecord[]) {
+  const versions = role === "admin" ? new Map(state.entities.map(item => [item.id, editVersion(item)])) : null;
+  const deletion = versions ? inventoryDeletion(state, screenRecords, versions) : null;
+  const entities = state.entities.map(item => ({
+    ...item,
+    ...(item.type === "screen" && { previewSourceFingerprint: previewFingerprintForLink(item.liveUrl) }),
+    ...(versions && deletion && { editVersion: versions.get(item.id), deletePreview: deletion(item).preview }),
+  }));
+  return { ...state, clientId: activeClientId(), entities };
 }
 
 async function GETHandler(request: NextRequest) {
@@ -45,14 +110,18 @@ async function GETHandler(request: NextRequest) {
   if (!user) return bad("Sign in again.", 401);
   const includeActivity = user.role === "admin" && request.nextUrl.searchParams.get("activity") !== "none";
   const activityScope = includeActivity && (isFullAdmin(user.role, user.clientIds) ? "all" : "workspace");
-  const state = await readState(database(), activityScope, user.role === "admin");
-  return NextResponse.json(inventoryResponse(state, user.role), { headers: { "Cache-Control": "no-store" } });
+  const db = database();
+  const inventory = user.role === "admin" ? await db.transaction(async snapshot => {
+    await snapshot.prepare("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").run();
+    return inventoryResponse(await readState(snapshot, activityScope), user.role, await readScreenDeletionRecords(snapshot));
+  }) : inventoryResponse(await readState(db, activityScope, false), user.role, []);
+  return NextResponse.json(inventory, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return requestFailure(error); }
 }
 
 async function POSTHandler(request: NextRequest) {
   if (!sameOrigin(request)) return bad("Invalid request origin.", 403);
-  let preparedPhoto: string | null = null, committed = false;
+  let preparedPhoto: string | null = null, committed = false, commitUnknown = false;
   const preparedLocationPhotos = new Map<number, string>();
   const obsoletePhotos: string[] = [], obsoleteLocationPhotos: string[] = [];
   try {
@@ -131,11 +200,15 @@ async function POSTHandler(request: NextRequest) {
     }
     let audit: { action: string; type: string | null; id: string | null; name: string | null } | null = null;
     let duplicatedGroupId: string | undefined;
+    let screenDeletionRecords: ScreenDeletionRecord[] | undefined;
     if (body.action === "create" || body.action === "update") {
       const type = body.type as EntityType;
-      if (!types.includes(type) || !validName(body.name)) return bad("Enter a valid name.");
-      const name = (body.name as string).trim();
+      if (!types.includes(type) || typeof body.name !== "string") return bad("Enter a valid name.");
       const existing = body.action === "update" ? entity(body.id) : undefined;
+      // Imported names can exceed the editor's limit. Keep an unchanged name exactly as saved.
+      const keepsLegacyName = existing?.name === body.name && body.name.length > inventoryNameLimit && !!body.name.trim();
+      if (!keepsLegacyName && !validName(body.name)) return bad("Enter a valid name.");
+      const name = keepsLegacyName ? body.name : body.name.trim();
       if (body.action === "update" && (!existing || existing.type !== type)) return bad("Item not found.", 404);
       if (existing && body.expectedVersion !== editVersion(existing)) return bad("This item changed. Close the form, refresh inventory, and reopen it before saving.", 409);
       const screenType = body.screenType === undefined ? existing?.screenType || null : body.screenType === "" ? null : body.screenType;
@@ -222,15 +295,19 @@ async function POSTHandler(request: NextRequest) {
     } else if (body.action === "delete") {
       const existing = entity(body.id);
       if (!existing) return bad("Item not found.", 404);
-      const ids = new Set([existing.id]);
-      let changed = true;
-      while (changed) { changed = false; for (const item of state.entities) if (item.parentId && ids.has(item.parentId) && !ids.has(item.id)) { ids.add(item.id); changed = true; } }
-      for (const id of ids) {
-        const photoKey = entity(id)?.photoKey;
+      screenDeletionRecords = await readScreenDeletionRecords(db);
+      const { items, ids, preview } = inventoryDeletion(state, screenDeletionRecords)(existing);
+      if (body.expectedDeleteVersion !== preview.version) {
+        return bad("This item or its contents changed. Close the confirmation, refresh inventory, and review the deletion again.", 409);
+      }
+      screenDeletionRecords = screenDeletionRecords.filter(record => {
+        if (!ids.has(record.screenId)) return true;
+        if (record.kind === "reference_photo") obsoletePhotos.push(record.version);
+        return false;
+      });
+      for (const photo of state.locationPhotos) if (ids.has(photo.locationId)) obsoleteLocationPhotos.push(photo.id);
+      for (const { id, photoKey } of items) {
         if (photoKey) obsoletePhotos.push(photoKey);
-        const references = await db.prepare("SELECT photo_key AS key FROM screen_reference_photos WHERE screen_id = ?").bind(id).all<{ key: string }>();
-        obsoletePhotos.push(...references.results.map(photo => photo.key));
-        for (const photo of state.locationPhotos) if (photo.locationId === id) obsoleteLocationPhotos.push(photo.id);
         await db.prepare("DELETE FROM group_members WHERE group_id = ? OR screen_id = ?").bind(id, id).run();
         await db.prepare("DELETE FROM entities WHERE id = ?").bind(id).run();
       }
@@ -312,20 +389,22 @@ async function POSTHandler(request: NextRequest) {
     }
     const activityScope = writer.role === "admin" && (isFullAdmin(writer.role, writer.clientIds) ? "all" : "workspace");
     const updated = await readState(db, activityScope, writer.role === "admin");
+    const updatedDeletionRecords = writer.role === "admin" ? screenDeletionRecords ?? await readScreenDeletionRecords(db) : [];
     return NextResponse.json({
-      ...inventoryResponse(updated, writer.role),
+      ...inventoryResponse(updated, writer.role, updatedDeletionRecords),
       ...(duplicatedGroupId ? { duplicatedGroupId } : {}),
     }, { headers: { "Cache-Control": "no-store" } });
   });
   committed = result.ok;
   return result;
   } catch (error) {
+    commitUnknown = error instanceof DatabaseCommitUnknown;
     if (error instanceof OnSignApiError) return bad(error.message, error.status);
     return requestFailure(error);
   } finally {
-    if (preparedPhoto && !committed) await discardPreparedScreenPhoto(preparedPhoto);
+    if (preparedPhoto && !committed && !commitUnknown) await discardPreparedScreenPhoto(preparedPhoto);
     if (committed) for (const key of obsoletePhotos) await removeScreenPhoto(key);
-    if (!committed) for (const key of preparedLocationPhotos.values()) await discardPreparedLocationPhoto(key);
+    if (!committed && !commitUnknown) for (const key of preparedLocationPhotos.values()) await discardPreparedLocationPhoto(key);
     if (committed) for (const key of obsoleteLocationPhotos) await removeLocationPhoto(key);
   }
 }

@@ -6,7 +6,8 @@ export type SurveyType = "LED" | "LCD" | "Video Wall";
 export type SurveyFields = Record<string, string>;
 export type Survey = { source: string; screenType: SurveyType; hardware: Partial<Record<HardwareSection, SurveyFields>>; ppm: SurveyFields; skipped: number };
 export type SurveyRow = { id: string; section: HardwareSection | "ppm"; key: string; group: string; label: string; current: string; incoming: string; selected: boolean };
-export type SurveyPreview = { screenId: string; screenName: string; location: string; source: string; currentType: string | null; screenType: SurveyType; fingerprint: string; rows: SurveyRow[]; warnings: string[]; skipped: number };
+type SurveyWarningContext = { rows: SurveyRow[]; generalWarnings: string[]; ppmStatus: SurveyFields };
+export type SurveyPreview = SurveyWarningContext & { screenId: string; screenName: string; location: string; source: string; currentType: string | null; screenType: SurveyType; fingerprint: string; warnings: string[]; skipped: number };
 export const ppmImportLabels = [...ppmChecks, ["ppmDate", "PPM date"], ["clientProject", "Client / project"], ["overallStatus", "Overall status"], ["nextPpmDate", "Next PPM date"], ["findings", "Defects / findings"], ["correctiveAction", "Corrective action"]] as const;
 const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
 const aliases: Partial<Record<HardwareSection, Record<string, string>>> = {
@@ -69,7 +70,7 @@ export function parseSurveyText(value: unknown): Survey {
   return { source, screenType, hardware, ppm, skipped };
 }
 
-export function surveyWarnings(survey: Survey, screenName: string, currentType: string | null, ppm: SurveyFields): string[] {
+export function surveyGeneralWarnings(survey: Survey, screenName: string, currentType: string | null): string[] {
   const warnings: string[] = [];
   if (!survey.source) warnings.push("The copied text has no screen name. Confirm the selected target screen carefully.");
   else if (normalize(survey.source.split(/\s+—\s+/)[0]) !== normalize(screenName)) warnings.push("The copied screen name differs from the selected screen. Confirm they refer to the same physical screen.");
@@ -77,6 +78,20 @@ export function surveyWarnings(survey: Survey, screenName: string, currentType: 
   const match = survey.source.match(/(\d+)\s*[xX×]\s*(\d+)/);
   const resolution = survey.hardware.ledDisplay?.resolution;
   if (match && resolution && `${Number(match[1])} × ${Number(match[2])}` !== resolution) warnings.push("The resolution in the copied screen name differs from the entered LED pixel dimensions.");
-  if (ppm.overallStatus === "Pass" && ppmChecks.some(([key]) => ppm[key] === "Fail")) warnings.push("PPM overall status is Pass, but at least one inspection check is Fail. Review both answers before saving.");
   return warnings;
+}
+
+export function surveyWarningsForPpm(generalWarnings: string[], ppm: SurveyFields) {
+  return ppm.overallStatus === "Pass" && ppmChecks.some(([key]) => ppm[key] === "Fail")
+    ? [...generalWarnings, "PPM overall status is Pass, but at least one inspection check is Fail. Review both answers before saving."]
+    : generalWarnings;
+}
+
+export function selectedSurveyWarnings({ rows, generalWarnings, ppmStatus }: SurveyWarningContext, selected: readonly string[]) {
+  const selectedIds = new Set(selected);
+  const ppm = { ...ppmStatus };
+  for (const row of rows) {
+    if (row.section === "ppm" && selectedIds.has(row.id)) ppm[row.key] = row.incoming;
+  }
+  return surveyWarningsForPpm(generalWarnings, ppm);
 }

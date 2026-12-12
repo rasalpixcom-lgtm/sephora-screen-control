@@ -1,6 +1,8 @@
 // Run from the built app directory in the network-none restore lab namespace.
 // Set SHARED_GEOGRAPHY_LAB=1 and SHARED_GEOGRAPHY_RESTORE_URL explicitly, then run:
 // node --experimental-strip-types tests/shared-geography.server.mjs
+// For backups containing videos, set SHARED_GEOGRAPHY_ACTIVE_VIDEOS and, when
+// applicable, SHARED_GEOGRAPHY_ARCHIVE_VIDEOS to the matched backup mounts.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -36,6 +38,8 @@ assert.ok(!(await fs.readdir(path.dirname(serverEntry))).some(name => name.start
   "Prepare a standalone build without application .env files before running the rehearsal");
 const savedScreenPhotos = process.env.SHARED_GEOGRAPHY_SCREEN_PHOTOS;
 const savedLocationPhotos = process.env.SHARED_GEOGRAPHY_LOCATION_PHOTOS;
+const savedActiveVideos = process.env.SHARED_GEOGRAPHY_ACTIVE_VIDEOS;
+const savedArchiveVideos = process.env.SHARED_GEOGRAPHY_ARCHIVE_VIDEOS;
 assert.equal(Boolean(savedScreenPhotos), Boolean(savedLocationPhotos), "Supply the two read-only photo backup mounts together");
 for (const directory of [savedScreenPhotos, savedLocationPhotos].filter(Boolean)) {
   assert.ok(path.isAbsolute(directory) && (await fs.stat(directory)).isDirectory(), "Photo backup mounts must be absolute directories");
@@ -81,6 +85,33 @@ async function mountedPhoto(rows, directory) {
       catch (error) { if (error.code !== "ENOENT") throw error; }
     }
   }
+}
+
+async function stageVideoStorage(source, kind) {
+  const destination = path.join(scratch, `${kind}-videos`);
+  if (source) {
+    assert.ok(path.isAbsolute(source) && (await fs.lstat(source)).isDirectory(),
+      `The ${kind} video backup mount must be an absolute directory.`);
+    const directories = new Set([destination]);
+    await fs.cp(source, destination, {
+      recursive: true, force: false, errorOnExist: true,
+      filter: async entry => {
+        const stat = await fs.lstat(entry);
+        assert.ok(stat.isDirectory() || stat.isFile(), "Video backups must contain only directories and regular files.");
+        if (stat.isDirectory()) directories.add(path.join(destination, path.relative(source, entry)));
+        return true;
+      },
+    });
+    // Keep read-only source modes from blocking probes and scratch cleanup.
+    for (const directory of directories) await fs.chmod(directory, 0o700);
+  } else {
+    await fs.mkdir(destination, { mode: 0o700 });
+  }
+
+  const marker = path.join(destination, `.content-video-${kind}`);
+  await fs.writeFile(marker, "", { flag: "wx" }).catch(error => { if (error.code !== "EEXIST") throw error; });
+  assert.ok((await fs.lstat(marker)).isFile(), `The ${kind} video storage marker must be a regular file.`);
+  return destination;
 }
 
 async function fingerprint({ name, columns }, migrationNames) {
@@ -146,11 +177,19 @@ try {
   }
   console.log(`PASS existing values and migration records preserved across ${oldTables.length} tables after applying and rerunning migrations`);
 
+  const { rows: [videoStorage] } = await lab.query(`SELECT
+    EXISTS(SELECT 1 FROM public.pixcom_content_active_storage_samples()) AS active,
+    public.pixcom_content_archive_required() AS archive`);
+  assert.ok(!videoStorage.active || savedActiveVideos, "Supply the matched active video backup via SHARED_GEOGRAPHY_ACTIVE_VIDEOS.");
+  assert.ok(!videoStorage.archive || savedArchiveVideos, "Supply the matched archive video backup via SHARED_GEOGRAPHY_ARCHIVE_VIDEOS.");
+  const activeVideos = await stageVideoStorage(savedActiveVideos, "active");
+  const archiveVideos = savedArchiveVideos ? await stageVideoStorage(savedArchiveVideos, "archive") : "";
+
   const { rows: clients } = await lab.query(`SELECT c.id FROM clients c JOIN pg_roles r ON r.rolname=
     CASE WHEN c.id='sephora' THEN 'pixcom_sephora_runtime' ELSE 'pixcom_client_'||md5(c.id) END
     WHERE c.archived_at IS NULL AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcanlogin OR
       r.rolcreaterole OR r.rolcreatedb OR r.rolinherit OR r.rolreplication)
-    ORDER BY (c.id='sephora') DESC,c.id LIMIT 2`);
+    ORDER BY (c.id='sephora') DESC,c.id`);
   assert.equal(clients[0]?.id, "sephora", "The isolated restore must contain an active Sephora workspace with the production-equivalent restricted role");
   const firstClient = clients[0].id;
   let secondClient = clients[1]?.id;
@@ -166,7 +205,9 @@ try {
   const dbPassword = randomBytes(32).toString("hex");
   await admin.query(`CREATE ROLE ${quote(appRole)} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${dbPassword}'`);
   appRoleCreated = true;
-  await admin.query(`GRANT ${quote(roleForClient(firstClient))}, ${quote(roleForClient(secondClient))} TO ${quote(appRole)}`);
+  // Readiness covers all provisioned workspaces, even though the rehearsal opens only two.
+  const runtimeRoles = new Set([...clients.map(client => roleForClient(client.id)), roleForClient(secondClient)]);
+  await admin.query(`GRANT ${[...runtimeRoles].map(quote).join(", ")} TO ${quote(appRole)}`);
   await lab.query(`GRANT CONNECT ON DATABASE ${quote(labName)} TO ${quote(appRole)}`);
   const appUrl = new URL(labUrl);
   appUrl.username = appRole;
@@ -184,6 +225,7 @@ try {
     AUTH_SECRET: randomBytes(48).toString("hex"), DATABASE_URL: appUrl.href, DATABASE_POOL_SIZE: "3",
     SCREEN_PHOTO_DIR: savedScreenPhotos ?? path.join(scratch, "screen-photos"),
     LOCATION_PHOTO_DIR: savedLocationPhotos ?? path.join(scratch, "location-photos"),
+    CONTENT_VIDEO_DIR: activeVideos, CONTENT_VIDEO_ARCHIVE_DIR: archiveVideos,
     PIXCOM_CLIENT_INTEGRATIONS: "{}", COMPLAINT_ALERTS_ENABLED: "false", PREVIEW_WORKER_DISABLED: "true",
     EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
   } });

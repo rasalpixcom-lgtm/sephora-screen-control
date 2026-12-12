@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
 import pg from "pg";
@@ -136,9 +136,12 @@ try {
   const before = await fingerprint(pool, tables, migrationNames);
 
   stage = "migration";
+  const expectedLedger = (await readdir("db/postgres-migrations")).filter(name => name.endsWith(".sql")).sort();
+  requireRehearsal(sharedGeographyReleaseMigrations.every(name => expectedLedger.includes(name)),
+    "The shared geography release migrations are missing.");
   await migrate(pool);
   const { rows: applied } = await pool.query("SELECT name FROM public.server_migrations ORDER BY name");
-  requireRehearsal(JSON.stringify(applied.map(row => row.name)) === JSON.stringify([...migrationNames, ...sharedGeographyReleaseMigrations]),
+  requireRehearsal(JSON.stringify(applied.map(row => row.name)) === JSON.stringify(expectedLedger),
     "The migration ledger did not match the expected additions.");
 
   const catalogTables = (await tableColumns(pool)).filter(table =>

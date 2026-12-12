@@ -33,7 +33,7 @@ function placeName(entity: Entity | undefined, entities: Entity[]) {
   return [store?.name, region?.name].filter(Boolean).join(" · ");
 }
 
-function ScreenCard({ screen, entities, getFreshness, unavailableSince, observedAt, activeComplaint }: { screen: Entity; entities: Entity[]; getFreshness: (token: string) => PreviewFreshness; unavailableSince?: string; observedAt?: string; activeComplaint?: boolean }) {
+function ScreenCard({ screen, entities, getFreshness, unavailableSince, observedAt, activeComplaint }: { screen: Entity; entities: Entity[]; getFreshness: (screenId: string, token: string) => PreviewFreshness; unavailableSince?: string; observedAt?: string; activeComplaint?: boolean }) {
   const token = screen.liveUrl ? onSignToken(screen.liveUrl) : null;
   const [unavailable, setUnavailable] = useState(false);
   const startedAt = unavailableSince ? Date.parse(unavailableSince) : NaN;
@@ -42,7 +42,7 @@ function ScreenCard({ screen, entities, getFreshness, unavailableSince, observed
   const since = minutes === null ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dubai", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(startedAt);
   return <article className="screen-card" data-active-complaint={activeComplaint || undefined}>
     <div className="screen-viewport">
-      {token ? <OnSignPreview key={token} token={token} name={screen.name} getFreshness={getFreshness} onUnavailableChange={setUnavailable}/> : screen.liveUrl ? <iframe title={`${screen.name} live preview`} src={screen.liveUrl} loading="eager" referrerPolicy="no-referrer" allow="autoplay; fullscreen" /> : <div className="screen-placeholder"><Monitor size={30} strokeWidth={1.3} /><span>No preview</span></div>}
+      {token ? <OnSignPreview key={token} screenId={screen.id} token={token} name={screen.name} getFreshness={getFreshness} onUnavailableChange={setUnavailable}/> : screen.liveUrl ? <iframe title={`${screen.name} live preview`} src={screen.liveUrl} loading="eager" referrerPolicy="no-referrer" allow="autoplay; fullscreen" /> : <div className="screen-placeholder"><Monitor size={30} strokeWidth={1.3} /><span>No preview</span></div>}
     </div>
     <div className="screen-caption"><div className="screen-caption-identity"><strong>{screen.name}</strong><span>{placeName(screen, entities)}</span></div>{token && unavailable && <div className="screen-caption-outage"><strong>{minutes === null ? duration : `Unavailable for ${duration}`}</strong>{since && <time dateTime={unavailableSince}>Since {since} GST</time>}</div>}</div>
   </article>;
@@ -65,11 +65,13 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
   const monitorClient = useRef<string | undefined>(undefined);
   const revision = useRef(0);
   const wallGridRef = useRef<HTMLDivElement>(null);
-  const previewFreshness = useRef(new Map<string, PreviewFreshness>());
-  const getFreshness = useCallback((token: string) => {
-    let entry = previewFreshness.current.get(token);
-    if (!entry) { entry = { missingMs: 0 }; previewFreshness.current.set(token, entry); }
-    return entry;
+  const previewFreshness = useRef(new Map<string, { token: string; freshness: PreviewFreshness }>());
+  const getFreshness = useCallback((screenId: string, token: string) => {
+    const entry = previewFreshness.current.get(screenId);
+    if (entry?.token === token) return entry.freshness;
+    const freshness = { missingMs: 0 };
+    previewFreshness.current.set(screenId, { token, freshness });
+    return freshness;
   }, []);
   const stateRef = useRef(state);
   useEffect(() => { stateRef.current = state; }, [state]);
@@ -79,8 +81,10 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
   const allScreens = useMemo(() => matchingScreens(state, selection), [state, selection]);
   const pages = Math.max(1, Math.ceil(allScreens.length / pageSize));
   useEffect(() => {
-    const activeTokens = new Set(allScreens.map(screen => screen.liveUrl ? onSignToken(screen.liveUrl) : null));
-    for (const token of previewFreshness.current.keys()) if (!activeTokens.has(token)) previewFreshness.current.delete(token);
+    const activeTokens = new Map(allScreens.map(screen => [screen.id, screen.liveUrl ? onSignToken(screen.liveUrl) : null]));
+    for (const [screenId, entry] of previewFreshness.current) {
+      if (activeTokens.get(screenId) !== entry.token) previewFreshness.current.delete(screenId);
+    }
   }, [allScreens]);
 
   const load = useCallback(async (showLoading = false) => {
@@ -114,7 +118,7 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
       const result = await response.json() as State & { error?: string };
       if (!response.ok) throw new Error(result.error || "Could not load screen data.");
       if (startedAt === revision.current) {
-        if (commonMonitor && result.clientId !== monitorClient.current) {
+        if (view === "monitor" && result.clientId !== monitorClient.current) {
           monitorClient.current = result.clientId;
           previewFreshness.current.clear();
           setPage(0); setLocalPause(false);
@@ -229,8 +233,10 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
     if (saved) setDialog(null);
   }
   async function remove(item: Entity) {
+    const preview = item.deletePreview;
+    if (!preview) { setError("Refresh inventory before deleting this item."); return; }
     if (!window.confirm(`Delete ${item.name} and everything below it? This cannot be undone.`)) return;
-    await mutate({ action: "delete", id: item.id });
+    await mutate({ action: "delete", id: item.id, expectedDeleteVersion: preview.version });
   }
 
   return <div className={`app-shell ${view === "monitor" ? "app-shell-monitor" : ""}`} data-client-workspace={account?.clientId} data-wall-theme={view === "monitor" ? "dark" : undefined}>
@@ -238,7 +244,7 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
     {error && <div role="alert" className="error-bar"><span>{error}</span><button onClick={() => void load()} aria-label="Retry"><X size={16}/></button></div>}
     {view === "monitor" ? <main className="monitor-main">
       <div className="monitor-heading"><div className="monitor-overview"><div className="monitor-identity"><span className="monitor-wordmark">{state.clientName || account?.clientName || "Sephora"}</span><span className="monitor-separator" aria-hidden="true"/><h1>{monitorScope || (selection.screenIds === null ? "Monitoring wall" : selection.screenIds?.length ? "Selected screens" : "All locations")}</h1><span className="monitor-count">{allScreens.length} {allScreens.length === 1 ? "screen" : "screens"}</span></div><MonitorPreviewStatus summary={error ? undefined : state.previewSummary} byCountry={showAllLocations}/></div><div className="monitor-actions">{pages > 1 && display.autoAdvance && <button className="icon-button monitor-icon" onClick={() => setLocalPause(!localPause)} title={localPause ? "Resume rotation" : "Pause rotation"} aria-label={localPause ? "Resume rotation" : "Pause rotation"}>{localPause ? <Play size={18}/> : <Pause size={18}/>}</button>}<button className="icon-button monitor-icon" onClick={() => document.fullscreenElement ? document.exitFullscreen?.() : document.documentElement.requestFullscreen?.()} title="Toggle fullscreen" aria-label="Toggle fullscreen"><Expand size={18}/></button></div></div>
-      {loading ? <div className="loading-panel">Loading screens…</div> : allScreens.length ? <><div className="wall-grid" ref={wallGridRef}>{allScreens.slice(page * pageSize, (page + 1) * pageSize).map((screen) => <ScreenCard key={screen.id} screen={screen} entities={state.entities} getFreshness={getFreshness} unavailableSince={state.previewIncidents?.[screen.id]} observedAt={state.previewObservedAt}
+      {loading ? <div className="loading-panel">Loading screens…</div> : allScreens.length ? <><div className="wall-grid" ref={wallGridRef}>{allScreens.slice(page * pageSize, (page + 1) * pageSize).map((screen) => <ScreenCard key={`${state.clientId ?? ""}:${screen.id}`} screen={screen} entities={state.entities} getFreshness={getFreshness} unavailableSince={state.previewIncidents?.[screen.id]} observedAt={state.previewObservedAt}
         activeComplaint={complaintTarget?.clientId === state.clientId && complaintTarget?.screenId === screen.id}/>)}</div>{pages > 1 && <div className="wall-footer"><span className="wall-page-count">{page + 1} / {pages}</span><div className="wall-pager"><button onClick={() => setPage((page - 1 + pages) % pages)} aria-label="Previous set"><ChevronLeft size={20}/></button><button onClick={() => setPage((page + 1) % pages)} aria-label="Next set"><ChevronRight size={20}/></button></div></div>}</> : <div className="wall-empty"><Monitor size={32}/><h2>{error ? "Monitor unavailable" : "No screens selected"}</h2></div>}
     </main> : <main className="main-content">
       <div className="page-heading"><div><div className="eyebrow">OPERATIONS / {view === "admin" ? "CONFIGURATION" : "LIVE SELECTION"}</div><h1>{viewTitle}</h1><p>{view === "controller" ? "Choose a location or a group. The monitoring wall follows your selection." : "Organize locations, screen links, and cross-store groups."}</p></div>{view === "admin" && <div className="page-heading-actions"><button className="primary-button" onClick={() => openDialog("screen")}><Plus size={17}/> Add screen</button></div>}</div>

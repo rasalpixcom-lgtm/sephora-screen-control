@@ -6,7 +6,21 @@ import type { Entity, Selection } from "@/lib/store";
 import type { PreviewHealth, PreviewHealthStatus } from "@/lib/preview-health";
 import { validLocationFilters } from "@/lib/location-filters";
 
-export type HealthSnapshot = { checks: PreviewHealth[]; inventoryAt: string | null; inventoryError: boolean; checkedAt: string };
+export type HealthSnapshot = { clientId: string; checks: PreviewHealth[]; inventoryAt: string | null; inventoryError: boolean; persistenceError: boolean; checkedAt: string };
+
+export function previewChecksForInventory(entities: Entity[], snapshot: HealthSnapshot | null, clientId?: string) {
+  if (!snapshot || snapshot.clientId !== clientId) return null;
+  const sources = new Map(entities.filter(item => item.type === "screen" && item.liveUrl)
+    .map(item => [item.id, item.previewSourceFingerprint]));
+  const checks = new Map<string, PreviewHealth>();
+  for (const check of snapshot.checks) {
+    if (check.sourceFingerprint && sources.get(check.screenId) === check.sourceFingerprint) {
+      checks.set(check.screenId, check);
+    }
+  }
+  return { ...snapshot, checks };
+}
+
 const labels: Record<PreviewHealthStatus, string> = { available: "Preview received", unavailable: "Preview unavailable", no_link: "No preview link", unsupported: "Automatic check unavailable", checking: "Checking preview…", unknown: "Not checked recently" };
 const date = (value: string | null) => value ? new Date(value).toLocaleString("en-GB", { timeZone: "Asia/Dubai", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " GST" : "None received by server yet";
 const checkedAgo = (value: string | null, now: string | undefined) => {
@@ -20,7 +34,7 @@ const checkedAgo = (value: string | null, now: string | undefined) => {
   return `Checked ${hours} ${hours === 1 ? "hour" : "hours"} ago`;
 };
 
-export default function PreviewIssues({ entities, health, error, busy, onDisplayChange }: { entities: Entity[]; health: HealthSnapshot | null; error: string; busy: boolean; onDisplayChange: (selection: Selection) => void }) {
+export default function PreviewIssues({ clientId, entities, health: snapshot, error, busy, onDisplayChange }: { clientId?: string; entities: Entity[]; health: HealthSnapshot | null; error: string; busy: boolean; onDisplayChange: (selection: Selection) => void }) {
   const [filters, setFilters] = useState({ country: "", region: "", location: "", status: "unavailable", query: "", page: 1 });
   const [moreFilters, setMoreFilters] = useState(false);
   const valid = validLocationFilters(entities, filters);
@@ -28,13 +42,14 @@ export default function PreviewIssues({ entities, health, error, busy, onDisplay
     setFilters({ ...filters, ...valid, page: 1 });
   }
   const byId = new Map(entities.map(item => [item.id, item]));
-  const checks = new Map(health?.checks.map(item => [item.screenId, item]) || []);
+  const health = previewChecksForInventory(entities, snapshot, clientId);
   const countries = entities.filter(item => item.type === "country");
   const regions = entities.filter(item => item.type === "region" && (!filters.country || item.parentId === filters.country));
   const locations = entities.filter(item => item.type === "store" && (!filters.region || item.parentId === filters.region) && (!filters.country || byId.get(item.parentId || "")?.parentId === filters.country));
   const rows = entities.filter(item => item.type === "screen").map(screen => {
     const location = byId.get(screen.parentId || ""), region = byId.get(location?.parentId || ""), country = byId.get(region?.parentId || "");
-    const check = checks.get(screen.id) || { screenId: screen.id, status: "unknown" as const, lastImageAt: null, checkedAt: null };
+    const fallback: PreviewHealthStatus = !screen.liveUrl ? "no_link" : screen.previewSourceFingerprint === null ? "unsupported" : "unknown";
+    const check = health?.checks.get(screen.id) ?? { status: fallback, lastImageAt: null, checkedAt: null };
     return { screen, location, region, country, check };
   });
   const filtered = rows.filter(row => (!filters.country || row.country?.id === filters.country) && (!filters.region || row.region?.id === filters.region) && (!filters.location || row.location?.id === filters.location)
@@ -60,6 +75,7 @@ export default function PreviewIssues({ entities, health, error, busy, onDisplay
       <button className={`ctrl-all ${otherStatus ? "active" : ""}`} aria-expanded={moreFilters} aria-controls="preview-more-filters" onClick={() => setMoreFilters(old => !old)}>{otherStatus ? `More filters · ${filters.status === "all" ? "All screens" : filters.status === "available" ? "Preview received" : "Other links"}` : "More filters"}</button>
     </div>
     {(error || health?.inventoryError) && <p className="ctrl-issue-notice" role="alert">{error || "The checker cannot refresh the screen inventory. Results may be out of date."}</p>}
+    {health?.persistenceError && <p className="ctrl-issue-notice" role="alert">The checker cannot save preview history. Incident reports and recovery alerts may be out of date.</p>}
     {!health && !error && <p className="ctrl-issue-notice" role="status">Loading preview checks…</p>}
     {health && !health.inventoryAt && <p className="ctrl-issue-notice">The checker is starting. Screens are not yet confirmed available.</p>}
     {initialChecks > 0 && <p className="ctrl-issue-notice">Checking {initialChecks} {initialChecks === 1 ? "screen" : "screens"} for the first time…</p>}

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import {createServer} from "node:http";
 import path from "node:path";
 import {createRequire} from "node:module";
 import {execFileSync} from "node:child_process";
@@ -7,7 +8,7 @@ import {build} from "esbuild";
 const root=process.cwd(),qa=path.join(root,".server-runtime/pdf-qa"),output=path.join(root,".server-runtime/output/pdf");
 await fs.mkdir(qa,{recursive:true});await fs.mkdir(output,{recursive:true});
 const bundle=path.join(qa,"whatsapp-pdf.cjs");
-await build({stdin:{contents:'export * from "./lib/whatsapp-alert-pdf";',resolveDir:root,loader:"ts"},outfile:bundle,platform:"node",format:"cjs",bundle:true,external:["pdfkit"]});
+await build({stdin:{contents:'export * from "./lib/whatsapp-alert-pdf";export {sendWhatsAppMessage} from "./lib/whatsapp-message";',resolveDir:root,loader:"ts"},outfile:bundle,platform:"node",format:"cjs",bundle:true,external:["pdfkit"]});
 const lib=createRequire(import.meta.url)(bundle);let checks=0;
 const check=(value,message)=>{assert.ok(value,message);checks++;console.log("PASS "+message);};
 const generatedAt=new Date("2026-10-15T08:00:00.000Z"),stamp=minutes=>new Date(generatedAt.getTime()-minutes*60000).toISOString();
@@ -49,12 +50,53 @@ try{
  const privacy=await render("privacy.pdf",{kind:"manual",rows:[{...rows[0],screenName:"Screen <script> & sample\r\nname",liveUrl:"https://private-preview.invalid/secret-token",fingerprint:"secret-fingerprint"}],generatedAt});
  check(!privacy.text.includes("secret-token")&&!privacy.text.includes("secret-fingerprint")&&!privacy.bytes.includes(Buffer.from("/URI")),"PDF excludes private source fields and active links");
  check(privacy.text.includes("Screen <script> & sample name"),"entity text is literal and control characters are cleaned");
+
+ const recoveryRows=Array.from({length:85},(_,index)=>({ ...rows[0],screenName:`Recovered screen ${String(index+1).padStart(3,"0")}`,startedAt:stamp(130),resolvedAt:stamp(40) }));
+ const requests=[];
+ const provider=createServer(async(request,response)=>{
+  const chunks=[];
+  for await(const chunk of request) chunks.push(chunk);
+  requests.push({url:request.url,form:new URLSearchParams(Buffer.concat(chunks).toString())});
+  response.writeHead(200,{"Content-Type":"application/json"}).end(JSON.stringify({sent:true,id:"recovery-fixture"}));
+ });
+ try {
+  await new Promise((resolve,reject)=>provider.once("error",reject).listen(0,"127.0.0.1",resolve));
+  process.env.ULTRAMSG_TEST_ORIGIN=`http://127.0.0.1:${provider.address().port}`;
+  process.env.PIXCOM_CLIENT_INTEGRATIONS=JSON.stringify({sephora:{whatsapp:{instanceId:"instance123",token:"recovery-fixture"}}});
+  const message={kind:"recovery",recipient:"+971501234567",referenceId:"fixture-recovery",generatedAt};
+  const textResult=await lib.sendWhatsAppMessage({...message,rows:recoveryRows.slice(0,1)});
+  assert.equal(textResult.providerId,"recovery-fixture");
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].url,"/instance123/messages/chat");
+  const chat=requests[0].form;
+  check(chat.get("body").includes("Recovered screen 001")&&chat.get("body").includes("Outage lasted: 1h 30m")&&!chat.has("document"),"a small recovery sends one complete text message");
+
+  const documentResult=await lib.sendWhatsAppMessage({...message,rows:recoveryRows});
+  assert.equal(documentResult.providerId,"recovery-fixture");
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].url,"/instance123/messages/document");
+  const document=requests[1].form;
+  check(document.get("caption").includes("Previews recovered - 85 screens")&&document.get("filename").includes("-preview-recovery-")&&!document.has("body"),"a large recovery uses one correctly labelled PDF delivery");
+  assert.equal(document.get("referenceId"),message.referenceId);
+  assert.equal(document.get("to"),message.recipient);
+  const recoveredFile=path.join(qa,"recovery-attachment.pdf");
+  await fs.writeFile(recoveredFile,Buffer.from(document.get("document"),"base64"));
+  const recovered=inspect(recoveredFile);
+  assert.deepEqual(recovered.text.match(/Recovered screen \d{3}/g),recoveryRows.map(row=>row.screenName));
+  check(recovered.bounds&&recovered.pages>1,"the received recovery PDF contains all 85 screen identities exactly once within the page margins");
+  check(recovered.text.includes("RECOVERED SCREENS")&&recovered.text.includes("Recovered\n15 Oct 2026, 11:20")&&recovered.text.includes("1h 30m")&&!recovered.text.includes("2h 10m"),"the attachment reports recovery time and outage duration rather than the report generation time");
+ } finally {
+  provider.closeAllConnections();
+  await new Promise(resolve=>provider.close(resolve));
+ }
+
  for(const [report,message] of [
   [{kind:"manual",rows:[],generatedAt},"empty reports are rejected"],
   [{kind:"manual",rows:Array(5001).fill(rows[0]),generatedAt},"oversized screen lists are rejected without truncation"],
   [{kind:"manual",rows,generatedAt:new Date("invalid")},"invalid report timestamps fail before generation"],
   [{kind:"manual",rows:[{...rows[0],startedAt:"invalid"}],generatedAt},"invalid incident timestamps fail safely"],
-  [{kind:"manual",rows:[{...rows[0],screenName:"X ".repeat(10000)}],generatedAt},"a label exceeding an entire page fails without clipping"],
+  [{kind:"recovery",rows:[rows[0]],generatedAt},"a recovery report requires the actual recovery timestamp"],
+  [{kind:"manual",rows:[{...rows[0],screenName:"X ".repeat(10000)}],generatedAt},"an out-of-range imported label is rejected before layout"],
  ]){await assert.rejects(()=>lib.renderWhatsAppAlertPdf(report));check(true,message);}
  console.log(`${checks} WhatsApp PDF layout and content checks passed. Sample: ${sample.file}`);
 }finally{await fs.unlink(bundle).catch(()=>{});}

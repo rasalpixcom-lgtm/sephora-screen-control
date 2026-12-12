@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { postgresConnectionOptions } from "./postgres-connection-options.mjs";
 export async function migrate(pool) {
   const client = await pool.connect();
   try {
@@ -23,6 +24,6 @@ export async function migrate(pool) {
   finally { client.release(); }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: true } : undefined });
+  const pool = new pg.Pool(postgresConnectionOptions(process.env.DATABASE_URL, process.env.DATABASE_SSL === "true"));
   try { await migrate(pool); console.log("PostgreSQL migrations applied."); } finally { await pool.end(); }
 }

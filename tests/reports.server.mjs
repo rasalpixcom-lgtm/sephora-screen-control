@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const root=process.cwd(), databaseName="sephora_reports_test_"+crypto.randomBytes(8).toString("hex");
 const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname="/postgres";
@@ -30,7 +31,7 @@ const ids={country:"country",region:"region",location:"location",persist:"persis
 const tokenFor=id=>"report-token-"+id;
 const liveUrl=id=>"https://app.onsign.tv/embed/"+tokenFor(id);
 async function addEntity(id,type,name,parentId=null,url=null){await pool.query("INSERT INTO entities (id,type,name,parent_id,live_url,is_demo,created_at) VALUES ($1,$2,$3,$4,$5,0,$6)",[id,type,name,parentId,url,new Date(now).toISOString()]);}
-let server,logs="";
+let server, media,logs="";
 try {
   const migrationCount = fs.readdirSync("db/postgres-migrations").filter(name => name.endsWith(".sql")).length;
   check((await pool.query("SELECT COUNT(*)::integer AS count FROM server_migrations")).rows[0].count===migrationCount,"migration is idempotent and records every current schema");
@@ -74,7 +75,8 @@ try {
 
   const probe=net.createServer(); await new Promise(resolve=>probe.listen(0,"127.0.0.1",resolve)); const port=probe.address().port; await new Promise(resolve=>probe.close(resolve));
   const origin="http://127.0.0.1:"+port, alias="http://localhost:"+port, bootstrap=crypto.randomBytes(32).toString("hex"), password=process.env.REPORT_BROWSER_CHECK==="true"?"Browser-report-test-2026!":crypto.randomBytes(24).toString("base64url");
-  const serverEnv={...process.env,COMPLAINT_ALERTS_ENABLED:"false",PORT:String(port),HOSTNAME:"127.0.0.1",DATABASE_URL:testUrl.toString(),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:alias,AUTH_SECRET:crypto.randomBytes(48).toString("hex"),AUTH_ADMIN_EMAIL:"admin@example.test",AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(bootstrap).digest("hex"),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000)};
+  media = await createTestMediaStorage();
+  const serverEnv={...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:"false",PREVIEW_WORKER_DISABLED:"true",PORT:String(port),HOSTNAME:"127.0.0.1",DATABASE_URL:testUrl.toString(),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:alias,AUTH_SECRET:crypto.randomBytes(48).toString("hex"),AUTH_ADMIN_EMAIL:"admin@example.test",AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(bootstrap).digest("hex"),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000)};
   server=spawn(process.execPath,[path.join(root,".next/standalone/server.js")],{cwd:root,env:serverEnv,stdio:["ignore","pipe","pipe"]});
   server.stdout.on("data",data=>{logs+=data;}); server.stderr.on("data",data=>{logs+=data;});
   let ready=false; for(let attempt=0;attempt<60;attempt++){try{if((await fetch(origin+"/api/health")).status===200){ready=true;break;}}catch{} if(server.exitCode!==null)break; await new Promise(resolve=>setTimeout(resolve,500));}
@@ -167,6 +169,20 @@ try {
   check((await request("/api/reports/preview?threshold=20",undefined,controller.cookie)).status===403,"Controller cannot read Admin reports");
   const response=await request("/api/reports/preview?threshold=20",undefined,admin.cookie), report=await response.json();
   check(response.status===200&&response.headers.get("cache-control")==="no-store"&&report.total===2&&report.entries[0].screenId===ids.older,"20 minute report is uncached and sorted longest first");
+  try {
+    for (const url of [null, "https://example.test/preview", "https://app.onsign.tv/embed/new-source"]) {
+      await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [ids.old, url]);
+      const current = await (await request("/api/reports/preview?threshold=20&page=2",undefined,admin.cookie)).json();
+      check(current.total===1&&current.page===1&&current.entries[0]?.screenId===ids.older,
+        "report counts and pages exclude an obsolete incident before the checker reconciles it");
+    }
+    const pdfFilters = reportLib.parsePreviewReportQuery(new URLSearchParams({ q:"Window S-3" }));
+    const exportData = await reportLib.fetchPreviewReport(pdfFilters, { all:true });
+    check(exportData.total===0&&exportData.entries.length===0,"PDF data excludes obsolete incidents before reconciliation");
+    await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [ids.old, `HTTPS://APP.ONSIGN.TV:443/embed/./${tokenFor(ids.old)}/?view=wall`]);
+    const current = await (await request("/api/reports/preview?threshold=20",undefined,admin.cookie)).json();
+    check(current.total===2&&current.entries.some(entry=>entry.screenId===ids.old),"report retains a current incident when an equivalent URL uses the same OnSign token");
+  } finally { await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [ids.old, liveUrl(ids.old)]); }
   check((await (await request("/api/reports/preview?threshold=60",undefined,admin.cookie)).json()).total===1,"duration threshold is applied on the server");
   for(const threshold of [120,180,300,600]){
     const result=await (await request("/api/reports/preview?threshold="+threshold,undefined,admin.cookie)).json();
@@ -236,6 +252,7 @@ try {
 } catch(error){console.error(logs.slice(-4000));throw error;} finally {
   fs.rmSync(path.join(root,".server-runtime","reports-browser-fixture.json"),{force:true}); fs.rmSync(path.join(root,".server-runtime","reports-browser-resume"),{force:true});
   if(server){server.kill();if(server.exitCode===null)await new Promise(resolve=>server.once("exit",resolve));}
+  await media?.dispose();
   await reportLib.getPool?.().end().catch(()=>{}); await fsPromises.unlink(bundlePath).catch(()=>{}); await pool.end();
   await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)'); await adminPool.end();
 }

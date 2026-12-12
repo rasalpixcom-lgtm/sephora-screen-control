@@ -30,7 +30,13 @@ try {
     source.prepare("INSERT INTO auth_account VALUES (?,?,?,?,?,?,?)").run(role,role,"credential",role,"fixture-hash-"+role,stamp,stamp);
   }
   source.close();
-  const run = () => spawnSync(process.execPath, ["scripts/import-sqlite.mjs",file], {env:{...process.env,DATABASE_URL:testUrl.toString()},encoding:"utf8"});
+  const run = (url = testUrl) => spawnSync(process.execPath, ["scripts/import-sqlite.mjs",file], {env:{...process.env,DATABASE_URL:url.toString()},encoding:"utf8"});
+  const runtimeUrl = new URL(testUrl);
+  runtimeUrl.searchParams.set("options", "-c role=pixcom_sephora_runtime");
+  const restrictedImport = run(runtimeUrl);
+  assert.notEqual(restrictedImport.status, 0, "the runtime role cannot perform an offline import");
+  assert.match(restrictedImport.stderr, /SQLite import requires the migration database login with BYPASSRLS/);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM entities")).rows[0].n, 0, "an import with the wrong login leaves inventory untouched");
   assert.equal(run().status,0,"legacy import must succeed after current migrations");
   const users = (await pool.query("SELECT id, role, disabled FROM auth_user ORDER BY id")).rows;
   assert.deepEqual(users,[{id:"admin",role:"admin",disabled:false},{id:"controller",role:"controller",disabled:false},{id:"wall",role:"wall",disabled:true}]);
@@ -40,12 +46,22 @@ try {
   assert.notEqual(run().status,0,"nonempty destination must be refused");
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM auth_user")).rows[0].n,3);
   await pool.query("TRUNCATE auth_user CASCADE");
-  await pool.query("TRUNCATE cms_reports, cms_updates, whatsapp_alert_queue, email_alert_queue, preview_screen_state, preview_incident, screen_hardware_sections, screen_notes, screen_ppm_inspections, screen_reference_photos, location_details, location_photos, screen_remote_access, group_members, client_geography_links, entities, activity_log");
+  await pool.query("TRUNCATE content_request_cms_targets, cms_reports, cms_updates, whatsapp_alert_queue, email_alert_queue, preview_screen_state, preview_incident, screen_hardware_sections, screen_notes, screen_ppm_inspections, screen_reference_photos, location_details, location_photos, screen_remote_access, group_members, client_geography_links, entities, activity_log");
+  const unexpected = new DatabaseSync(file);
+  unexpected.exec('ALTER TABLE auth_user ADD COLUMN "alternate""name" TEXT');
+  unexpected.close();
+  const invalidColumns = run();
+  assert.notEqual(invalidColumns.status, 0, "unexpected SQLite columns must fail the import");
+  assert.match(invalidColumns.stderr, /Unexpected columns in SQLite source table "auth_user"/);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM entities")).rows[0].n,0,"invalid column detection must precede PostgreSQL writes");
+  const repair = new DatabaseSync(file);
+  repair.exec('ALTER TABLE auth_user DROP COLUMN "alternate""name"');
+  repair.close();
   const invalid = new DatabaseSync(file); invalid.exec("UPDATE auth_user SET role = 'invalid' WHERE id = 'wall'"); invalid.close();
   assert.notEqual(run().status,0,"unsupported roles must fail the import");
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM entities")).rows[0].n,0,"failed import must roll back earlier inventory writes");
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM auth_user")).rows[0].n,0,"failed import must roll back earlier account writes");
-  console.log("10 SQLite import checks passed: roles, hashes, history, destination protection and rollback.");
+  console.log("SQLite import checks passed: roles, hashes, history, schema validation, destination protection and rollback.");
 } finally {
   await pool.end();
   if (created) await admin.query('DROP DATABASE "' + databaseName + '" WITH (FORCE)');

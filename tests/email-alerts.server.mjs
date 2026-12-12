@@ -11,6 +11,7 @@ import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { queuedPostChecks } from "./fixtures/queued-write.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const root=process.cwd(),databaseName="sephora_email_test_"+crypto.randomBytes(8).toString("hex");
 const adminUrl=new URL(process.env.DATABASE_URL);adminUrl.pathname="/postgres";
@@ -18,18 +19,25 @@ const testUrl=new URL(process.env.DATABASE_URL);testUrl.pathname="/"+databaseNam
 const adminPool=new pg.Pool({connectionString:adminUrl.toString()}),pool=new pg.Pool({connectionString:testUrl.toString()});
 await adminPool.query('CREATE DATABASE "'+databaseName+'"');
 await migrate(pool);await migrate(pool);
+// A workspace provider entry takes precedence over the loopback SMTP fixture's credentials.
+process.env.PIXCOM_CLIENT_INTEGRATIONS="";
 process.env.DATABASE_URL=testUrl.toString();process.env.ALERT_EMAIL_USER="alerts@example.test";process.env.ALERT_EMAIL_APP_PASSWORD="fake-test-secret";
 const output=new URL("../.server-runtime/email-alert-test.cjs",import.meta.url);
 await fs.mkdir(new URL("../.server-runtime/",import.meta.url),{recursive:true});
 await build({stdin:{contents:'export * from "./lib/email-alert-server"; export * from "./lib/email-alert-shared"; export * from "./lib/alert-mail"; export * from "./lib/preview-incidents"; export {getPool} from "./lib/database";',resolveDir:root,loader:"ts"},outfile:fileURLToPath(output),platform:"node",format:"cjs",bundle:true,external:["pg","nodemailer"]});
 const lib=createRequire(import.meta.url)(fileURLToPath(output));
-let checks=0,server,logs="";
+let checks=0,server,media,logs="";
 const check=(value,message)=>{assert.ok(value,message);checks++;console.log("PASS "+message);};
 const base=Date.now(),at=minutes=>new Date(base+minutes*60000);
 const sent=[];const send=async mail=>{sent.push(mail);return {accepted:mail.recipients,rejected:[]};};
-const smtpMessages=[],connections=new Set();let smtpMode="accept";
+const smtpMessages=[],connections=new Set();let smtpMode="accept",greetingTimeouts=0,greetingBytes=0;
 const smtp=net.createServer(socket=>{
   connections.add(socket);socket.on("close",()=>connections.delete(socket));socket.on("error",()=>{});
+  if (smtpMode==="greeting-timeout") {
+    greetingTimeouts++;
+    socket.on("data",chunk=>{greetingBytes+=chunk.length;});
+    return;
+  }
   let buffer="",data=false,message=[],recipients=[];
   socket.write("220 localhost test SMTP\r\n");
   socket.on("data",chunk=>{
@@ -61,7 +69,7 @@ const token=id=>"email-test-"+id;
 async function screen(id){await entity(id,"screen","mall","https://app.onsign.tv/embed/"+token(id));}
 async function observe(id,minutes,received=false){await lib.recordPreviewResult({screenId:id,token:token(id),checkedAt:at(minutes).getTime(),received});}
 async function refresh(ids,minutes){for(const id of ids)await observe(id,minutes);}
-async function settings(change){await pool.query("UPDATE email_alert_settings SET enabled=$1,threshold_minutes=$2,grouping_minutes=$3,recovery_email=$4,recipients=$5,updated_at=$6,revision=$7 WHERE id='main'",[change.enabled??true,change.thresholdMinutes??20,change.groupingMinutes??5,change.recoveryEmail??true,JSON.stringify(change.recipients??["one@example.test","two@example.test"]),at(-1),crypto.randomUUID()]);}
+async function settings(change){await pool.query("UPDATE email_alert_settings SET enabled=$1,threshold_minutes=$2,grouping_minutes=$3,recovery_email=$4,recipients=$5,updated_at=$6,revision=$7,recovery_enabled_at=CASE WHEN $1 AND $4 THEN $8::timestamptz END WHERE id='main'",[change.enabled??true,change.thresholdMinutes??20,change.groupingMinutes??5,change.recoveryEmail??true,JSON.stringify(change.recipients??["one@example.test","two@example.test"]),at(-1),crypto.randomUUID(),at(change.recoveryEnabledMinute??-1)]);}
 try {
   const defaults=await lib.emailAlertSnapshot();
   check(!defaults.settings.enabled&&defaults.settings.thresholdMinutes===20&&defaults.settings.groupingMinutes===5,"alerts default disabled with 20-minute qualification and 5-minute grouping");
@@ -185,14 +193,31 @@ try {
   await assert.rejects(lib.sendManualAlert(beforeEdit.confirmationToken,{now:at(312.2),send}),error=>error.status===409);checks++;
   const beforeRecovery=await lib.previewManualAlert({now:at(312.2)});await observe("manual",312.3,true);
   await assert.rejects(lib.sendManualAlert(beforeRecovery.confirmationToken,{now:at(312.4),send}),error=>error.status===409);checks++;
+  await observe("manual",314);
+  const beforeWriterLock=await lib.previewManualAlert({now:at(314)});
+  const deliveriesBeforeWriterLock=(await pool.query("SELECT id FROM email_alert_delivery WHERE kind='manual'")).rowCount;
+  await assert.rejects(lib.sendManualAlert(beforeWriterLock.confirmationToken,{now:at(314.5),send,
+    lock:async()=>{await observe("manual",314.1,true);}}),error=>error.status===409);
+  check((await pool.query("SELECT id FROM email_alert_delivery WHERE kind='manual'")).rowCount===deliveriesBeforeWriterLock,
+    "recovery during the manual writer check requests a fresh email confirmation without recording a delivery");
   const emptyManual=await lib.previewManualAlert({now:at(320)});
   check(emptyManual.screenCount===0,"manual reports exclude recovered, changed-source and stale previews");
   await assert.rejects(lib.sendManualAlert(emptyManual.confirmationToken,{now:at(320),send}),error=>error.status===400);checks++;
   check(lib.alertMailContent({...sample,kind:"manual"}).subject.includes("Manual report"),"manual emails are clearly distinguished from automatic notifications");
   await observe("manual",330);const nextManual=await lib.previewManualAlert({now:at(330)});
   const beforeConcurrentManual=sent.length;
-  const concurrentManual=await Promise.allSettled([lib.sendManualAlert(nextManual.confirmationToken,{now:at(330),send}),lib.sendManualAlert(nextManual.confirmationToken,{now:at(330),send})]);
-  check(concurrentManual.filter(item=>item.status==="fulfilled").length===1&&sent.length===beforeConcurrentManual+1,"concurrent manual requests send only one email");
+  const sending=Promise.withResolvers(), finishSend=Promise.withResolvers();
+  const firstManual=lib.sendManualAlert(nextManual.confirmationToken,{now:at(330),send:async mail=>{
+    sending.resolve();await finishSend.promise;return send(mail);
+  }});
+  try {
+    await Promise.race([sending.promise,firstManual]);
+    const applicationPool=lib.getPool();
+    check(applicationPool.idleCount===applicationPool.totalCount && (await lib.emailAlertSnapshot()).settings.recipients.length===1,
+      "a slow email delivery holds no application connection and settings remain readable");
+    await assert.rejects(lib.sendManualAlert(nextManual.confirmationToken,{now:at(330),send}),error=>error.status===409);
+  } finally {finishSend.resolve();await firstManual;}
+  check(sent.length===beforeConcurrentManual+1,"concurrent manual requests still send only one email");
   await observe("manual",350);await settings({});await lib.processEmailAlerts({now:at(350),send});await observe("manual",355);await lib.processEmailAlerts({now:at(355),send});
   check(sent.at(-1).kind==="unavailable"&&sent.at(-1).rows.some(row=>row.screenName==="manual"),"manual sending does not suppress a later automatic notification");
   await settings({enabled:false});
@@ -253,12 +278,291 @@ try {
   ]);
   assert.deepEqual(await progress("partial-then-recovered"),{status:"cancelled",attempts:1,pending_recipients:[],accepted_recipients:[one]});
   check(true,"recovery cancels the outage retry and reaches only the confirmed outage recipient");
+
+  for (const id of ["recovery-before-settings-edit", "recovery-during-disabled-period"]) {
+    const before = sent.length;
+    await settings({recipients:[one],thresholdMinutes:1,groupingMinutes:1,recoveryEnabledMinute:-13});
+    await screen(id);
+    await observe(id,-10);await observe(id,-9);await lib.processEmailAlerts({now:at(-9),send});
+    await observe(id,-8);await lib.processEmailAlerts({now:at(-8),send});
+    assert.equal(sent[before].kind,"unavailable");
+    assert.equal(sent[before].rows[0].screenName,id);
+    if (id === "recovery-before-settings-edit") {
+      await observe(id,-.5,true);
+      await lib.saveEmailAlertSettings({...((await lib.emailAlertSnapshot()).settings),groupingMinutes:2},"Test admin");
+      const afterEdit = (await pool.query("SELECT updated_at,recovery_enabled_at FROM email_alert_settings")).rows[0];
+      check(afterEdit.updated_at > at(-.5) && afterEdit.recovery_enabled_at.getTime()===at(-13).getTime(),
+        "an ordinary email settings save leaves the recovery enable time unchanged");
+      await lib.processEmailAlerts({now:at(0),send});
+      await observe(id,2,true);await lib.processEmailAlerts({now:at(2),send});
+      check(sent.length===before+2&&sent.at(-1).kind==="recovery","a settings edit before scheduling preserves an eligible email recovery");
+    } else {
+      await lib.saveEmailAlertSettings({...((await lib.emailAlertSnapshot()).settings),enabled:false},"Test admin");
+      const paused = Promise.withResolvers(), proceed = Promise.withResolvers();
+      const enable = {...((await lib.emailAlertSnapshot()).settings),enabled:true};
+      const save = lib.saveEmailAlertSettings(enable,"Test admin",async () => { paused.resolve(); await proceed.promise; });
+      let recoveredMinute;
+      try {
+        await Promise.race([paused.promise, save]);
+        await pool.query("SELECT pg_sleep(0.02)");
+        recoveredMinute = (Date.now() - base) / 60000;
+        await observe(id,recoveredMinute,true);
+        assert.equal((await pool.query("SELECT enabled FROM email_alert_settings")).rows[0].enabled,false);
+      } finally { proceed.resolve(); await save; }
+      const {recovery_enabled_at} = (await pool.query("SELECT recovery_enabled_at FROM email_alert_settings")).rows[0];
+      assert.ok(recovery_enabled_at > at(recoveredMinute));
+      await lib.processEmailAlerts({now:at(recoveredMinute+.1),send});
+      await lib.processEmailAlerts({now:at(recoveredMinute+1.1),send});
+      check(sent.length===before+1,"re-enabling email alerts excludes a recovery recorded while the save was waiting");
+    }
+  }
+  async function recoverDuringClaim(screenId, minute) {
+    const settingsBlocker=await pool.connect();
+    let pendingClaim;
+    try {
+      await settingsBlocker.query("BEGIN");
+      await settingsBlocker.query("SELECT id FROM email_alert_settings WHERE id='main' FOR UPDATE");
+      pendingClaim=lib.processEmailAlerts({now:at(minute),send});
+      pendingClaim.catch(()=>{});
+      let blocked=false;
+      const deadline=Date.now()+4000;
+      while (Date.now()<deadline) {
+        const {rows}=await pool.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))",[settingsBlocker.processID]);
+        if (rows.length) {blocked=true;break;}
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      assert.equal(blocked,true,"the automatic claim waits on the settings row");
+      await observe(screenId,minute+.1,true);
+      await settingsBlocker.query("COMMIT");
+      await pendingClaim;
+    } finally {
+      try {await settingsBlocker.query("ROLLBACK");} finally {settingsBlocker.release();}
+      await pendingClaim?.catch(()=>{});
+    }
+  }
+  const claimScreens = ["recovered-during-email-claim", "still-unavailable-during-email-claim"];
+  await settings({ recipients:[one], thresholdMinutes:1, groupingMinutes:1 });
+  for (const id of claimScreens) await screen(id);
+  await refresh(claimScreens,560);await refresh(claimScreens,561);
+  await lib.processEmailAlerts({now:at(561),send});
+  const beforeBlockedClaim=sent.length;
+  await recoverDuringClaim(claimScreens[0],562);
+  check(sent.length===beforeBlockedClaim+1 && sent.at(-1).rows.length===1 && sent.at(-1).rows[0].screenName===claimScreens[1],
+    "automatic email rechecks incident eligibility under the settings lock and still delivers eligible rows");
+  await lib.processEmailAlerts({now:at(563),send});
+  const recoveredQueue=(await pool.query("SELECT q.status,q.attempts FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id=$1 AND q.kind='unavailable'",[claimScreens[0]])).rows[0];
+  check(recoveredQueue?.status==="cancelled" && recoveredQueue.attempts===0 && sent.length===beforeBlockedClaim+1,
+    "the recovered row is cancelled without an attempt and the sent row is deduplicated");
+  const staggeredScreens = ["email-group-first", "email-group-later"];
+  for (const id of staggeredScreens) await screen(id);
+  await observe(staggeredScreens[0],570);
+  await observe(staggeredScreens[1],570.5);
+  await observe(staggeredScreens[0],571);
+  await lib.processEmailAlerts({now:at(571),send});
+  await observe(staggeredScreens[1],571.5);
+  await lib.processEmailAlerts({now:at(571.5),send});
+  const staggeredQueue=(await pool.query("SELECT i.screen_id,q.queued_at FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id=ANY($1::text[]) AND q.kind='unavailable' ORDER BY q.queued_at",[staggeredScreens])).rows;
+  assert.deepEqual(staggeredQueue.map(row=>[row.screen_id,row.queued_at.getTime()]), [[staggeredScreens[0],at(571).getTime()],[staggeredScreens[1],at(571.5).getTime()]],
+    "the two email incidents enter the queue at different times");
+  const beforeStaggeredClaim=sent.length;
+  await recoverDuringClaim(staggeredScreens[0],572);
+  const stillQueued=(await pool.query("SELECT q.status,q.attempts,q.queued_at FROM email_alert_queue q JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id=$1 AND q.kind='unavailable'",[staggeredScreens[1]])).rows[0];
+  check(sent.length===beforeStaggeredClaim&&stillQueued.status==="pending"&&stillQueued.attempts===0&&stillQueued.queued_at.getTime()===at(571.5).getTime(),
+    "the later email incident stays queued without an attempt if the incident that started its window recovers");
+  await lib.processEmailAlerts({now:at(572.49),send});
+  check(sent.length===beforeStaggeredClaim,"the remaining email batch is held until its own grouping window ends");
+  await lib.processEmailAlerts({now:at(572.5),send});
+  check(sent.length===beforeStaggeredClaim+1&&sent.at(-1).rows.length===1&&sent.at(-1).rows[0].screenName===staggeredScreens[1],
+    "the later email incident is sent when its grouping window ends");
+
+  const completedRecovery = "email-poll-completed-recovery";
+  const oldRecovery = "email-poll-old-recovery";
+  const pendingRecovery = "email-poll-pending-recovery";
+  const notifiedOutage = "email-poll-notified-outage";
+  const priorPollScreens = [completedRecovery, oldRecovery, pendingRecovery, notifiedOutage];
+  const newPollScreens = ["email-poll-outage-one", "email-poll-outage-two"];
+  const pollScreenIds = new Set([...priorPollScreens, ...newPollScreens]);
+  const pollingSettings = { recipients:[one], thresholdMinutes:1, groupingMinutes:1 };
+  await settings(pollingSettings);
+  for (const id of priorPollScreens) await screen(id);
+  await refresh(priorPollScreens,600);await refresh(priorPollScreens,601);
+  await lib.processEmailAlerts({now:at(601),send});
+  await refresh(priorPollScreens,602);await lib.processEmailAlerts({now:at(602),send});
+  await observe(completedRecovery,603,true);await lib.processEmailAlerts({now:at(603),send});
+  await observe(completedRecovery,604,true);await lib.processEmailAlerts({now:at(604),send});
+  await observe(pendingRecovery,604.1,true);await lib.processEmailAlerts({now:at(604.1),send});
+  await settings({...pollingSettings,recoveryEmail:false});
+  await observe(oldRecovery,604.4,true);
+  for (const id of newPollScreens) {await screen(id);await observe(id,604);}
+
+  async function inspectEmailPoll(minute) {
+    const candidates = [], insertions = [];
+    const query = pg.Client.prototype.query;
+    pg.Client.prototype.query = function(sql, ...args) {
+      const result = query.call(this, sql, ...args);
+      if (typeof sql !== "string") return result;
+      if (sql.startsWith('SELECT i.id, i.screen_id AS "screenId"') && !sql.includes("WHERE i.id=ANY")) {
+        return result.then(response => {candidates.push(...response.rows.map(row => row.screenId));return response;});
+      }
+      if (sql.startsWith("INSERT INTO email_alert_queue ")) {
+        return result.then(response => {insertions.push(response.rowCount);return response;});
+      }
+      return result;
+    };
+    try {await lib.processEmailAlerts({now:at(minute),send});}
+    finally {pg.Client.prototype.query = query;}
+    return {candidates:candidates.filter(id => pollScreenIds.has(id)).sort(),insertions};
+  }
+  await refresh([notifiedOutage,...newPollScreens],605);
+  assert.deepEqual(await inspectEmailPoll(605),{candidates:newPollScreens,insertions:[2]});
+  check(true,"the recovery-disabled poll reads only eligible open rows and queues new outages in one write");
+  await settings({...pollingSettings,recoveryEnabledMinute:605.2});
+  await refresh([notifiedOutage,...newPollScreens],606);
+  for (const id of [completedRecovery,oldRecovery,pendingRecovery]) await observe(id,606,true);
+  const beforeEnabledPoll = sent.length;
+  assert.deepEqual(await inspectEmailPoll(606),{candidates:[...newPollScreens,pendingRecovery],insertions:[]});
+  assert.deepEqual(sent.slice(beforeEnabledPoll).map(mail => [mail.kind,mail.rows.map(row => row.screenName).sort()]),
+    [["unavailable",newPollScreens],["recovery",[pendingRecovery]]]);
+  check(true,"the recovery-enabled poll ignores completed and pre-enable history while preserving pending delivery without reinsertion");
+  await settings({enabled:false});
+
+  async function emailSourceAfterWait(startedAt, orderOrIds, operation) {
+    const blocker = await pool.connect();
+    const sourceLocked = Promise.withResolvers();
+    const query = pg.Client.prototype.query, RealDate = Date;
+    let clock = startedAt, pending;
+    try {
+      globalThis.Date = new Proxy(RealDate,{
+        construct(target,args) {return Reflect.construct(target,args.length ? args : [clock]);},
+        get(target,key,receiver) {return key==="now" ? () => clock : Reflect.get(target,key,receiver);},
+      });
+      pg.Client.prototype.query = function(sql,...args) {
+        if (typeof sql === "string" && sql.startsWith("SELECT i.id, i.screen_id") && sql.includes(orderOrIds)) {
+          return (async () => {
+            await blocker.query("BEGIN");
+            await blocker.query("LOCK TABLE preview_incident IN ACCESS EXCLUSIVE MODE");
+            sourceLocked.resolve();
+            return query.call(this,sql,...args);
+          })();
+        }
+        return query.call(this,sql,...args);
+      };
+      pending = operation();
+      pending.catch(()=>{});
+      await Promise.race([sourceLocked.promise,pending]);
+      let waiting = false;
+      for (let attempt=0;attempt<160&&!waiting;attempt++) {
+        const {rows} = await pool.query("SELECT query FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))",[blocker.processID]);
+        waiting = rows.some(row => row.query.startsWith("SELECT i.id, i.screen_id"));
+        if (!waiting) await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      assert.equal(waiting,true,"the email source read waited for the fixture lock");
+      clock += 120;
+      await blocker.query("COMMIT");
+      return await pending;
+    } finally {
+      pg.Client.prototype.query = query;
+      globalThis.Date = RealDate;
+      try {await blocker.query("ROLLBACK");} finally {blocker.release();}
+      await pending?.catch(()=>{});
+    }
+  }
+
+  const manualClock = at(660).getTime();
+  const staleManual = "email-manual-preview-expires", freshManual = "email-manual-preview-stays-fresh";
+  await screen(staleManual);await screen(freshManual);
+  await lib.recordPreviewResult({screenId:staleManual,token:token(staleManual),checkedAt:manualClock-179_940,received:false});
+  await observe(freshManual,660);
+  const originalReview = await lib.previewManualAlert({now:new Date(manualClock)});
+  assert.equal(originalReview.screenCount,2);
+  const revisedReview = await emailSourceAfterWait(manualClock,"ORDER BY i.started_at,i.screen_id",()=>lib.previewManualAlert());
+  assert.equal(revisedReview.screenCount,1);
+  assert.notEqual(revisedReview.confirmationToken,originalReview.confirmationToken);
+  check(true,"manual preview excludes an observation that expires while its source read waits");
+  const beforeDelayedManual = sent.length;
+  await assert.rejects(emailSourceAfterWait(manualClock,"ORDER BY i.started_at,i.screen_id",
+    ()=>lib.sendManualAlert(originalReview.confirmationToken,{send})),error=>error.status===409);
+  assert.equal(sent.length,beforeDelayedManual);
+  await lib.sendManualAlert(revisedReview.confirmationToken,{now:new Date(manualClock+120),send});
+  assert.deepEqual(sent.at(-1).rows.map(row => row.screenName),[freshManual]);
+  check(true,"manual send rejects stale confirmation and a reviewed fresh subset can still be sent");
+
+  const automaticClock = at(680).getTime();
+  const staleAutomatic = "email-automatic-preview-expires", freshAutomatic = "email-automatic-preview-stays-fresh";
+  await settings({recipients:[one],thresholdMinutes:1,groupingMinutes:1,recoveryEmail:false});
+  for (const id of [staleAutomatic,freshAutomatic]) {await screen(id);await observe(id,670);}
+  await lib.recordPreviewResult({screenId:staleAutomatic,token:token(staleAutomatic),checkedAt:automaticClock-179_940,received:false});
+  await observe(freshAutomatic,679);
+  await lib.processEmailAlerts({now:at(679),send});
+  const beforeDelayedAutomatic = sent.length;
+  await emailSourceAfterWait(automaticClock,"WHERE i.id=ANY",()=>lib.processEmailAlerts({send}));
+  assert.deepEqual(sent.slice(beforeDelayedAutomatic).map(mail => mail.rows.map(row => row.screenName)),[[freshAutomatic]]);
+  const {rows:[deferredEmail]} = await pool.query(`SELECT q.status,q.attempts FROM email_alert_queue q
+    JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id=$1 AND q.kind='unavailable'`,[staleAutomatic]);
+  assert.deepEqual(deferredEmail,{status:"pending",attempts:0});
+  check(true,"automatic claim sends fresh previews and leaves expired ones pending without a send attempt");
+  await settings({enabled:false});
+
+  const reviewedEmailRevision=(await lib.emailAlertSnapshot()).settings.revision;
+  const beforeTestRevision = {
+    sent:smtpMessages.length,
+    deliveries:(await pool.query("SELECT id FROM email_alert_delivery ORDER BY id")).rows,
+  };
+  const emailRevisionWriter=await pool.connect();
+  let delayedTest;
+  try {
+    await emailRevisionWriter.query("BEGIN");
+    await emailRevisionWriter.query("UPDATE email_alert_settings SET recipients=$1,revision=$2 WHERE id='main'",
+      [JSON.stringify([two]),crypto.randomUUID()]);
+    delayedTest=lib.sendTestAlert(undefined,reviewedEmailRevision);
+    delayedTest.catch(()=>{});
+    let waiting=false;
+    for (let attempt=0;attempt<160&&!waiting;attempt++) {
+      waiting=(await pool.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid))",
+        [emailRevisionWriter.processID])).rowCount>0;
+      if (!waiting) await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.equal(waiting,true,"the Email test claim waits for the settings transaction");
+    await emailRevisionWriter.query("COMMIT");
+    await assert.rejects(delayedTest,error=>error.status===409&&error.code==="alert_settings_changed");
+  } finally {
+    try {await emailRevisionWriter.query("ROLLBACK");} finally {emailRevisionWriter.release();}
+    await delayedTest?.catch(()=>{});
+  }
+  await assert.rejects(lib.previewManualAlert({revision:reviewedEmailRevision}),
+    error=>error.status===409&&error.code==="alert_settings_changed");
+  assert.deepEqual((await pool.query("SELECT id FROM email_alert_delivery ORDER BY id")).rows,beforeTestRevision.deliveries);
+  check(smtpMessages.length===beforeTestRevision.sent,"Email preview and locked test claim reject a stale settings revision without sending");
+
+  await settings({recipients:[one],thresholdMinutes:1,groupingMinutes:1,recoveryEmail:false});
+  const greetingScreen="email-smtp-greeting-timeout";
+  await screen(greetingScreen);await observe(greetingScreen,700);await observe(greetingScreen,701);
+  await lib.processEmailAlerts({now:at(701)});
+  const beforeGreetingRetry=smtpMessages.length;
+  smtpMode="greeting-timeout";
+  try {
+    await observe(greetingScreen,702);await lib.processEmailAlerts({now:at(702)});
+  } finally {smtpMode="accept";}
+  const {rows:[greetingFailure]}=await pool.query(`SELECT d.status AS delivery_status,d.error_code,q.status,q.attempts,q.retry_at
+    FROM email_alert_queue q JOIN email_alert_delivery d ON d.id=q.delivery_id
+    JOIN preview_incident i ON i.id=q.incident_id WHERE i.screen_id=$1`,[greetingScreen]);
+  assert.deepEqual(greetingFailure,{delivery_status:"failed",error_code:"connection",status:"pending",attempts:1,retry_at:at(703)});
+  check(greetingTimeouts===1&&greetingBytes===0&&smtpMessages.length===beforeGreetingRetry,
+    "an SMTP greeting timeout transmits no message and leaves the automatic alert pending for retry");
+  await observe(greetingScreen,702.5);await lib.processEmailAlerts({now:at(702.5)});
+  assert.equal(smtpMessages.length,beforeGreetingRetry);
+  await observe(greetingScreen,703);await lib.processEmailAlerts({now:at(703)});
+  assert.deepEqual(await progress(greetingScreen),{status:"sent",attempts:2,pending_recipients:[],accepted_recipients:[one]});
+  check(smtpMessages.length===beforeGreetingRetry+1&&smtpMessages.at(-1).data.includes(greetingScreen),
+    "the automatic retry delivers the alert when the SMTP server resumes greeting");
   await settings({enabled:false});
 
   // Exercise real API permissions and test-mail endpoint against the compiled application.
   const portProbe=net.createServer();await new Promise(resolve=>portProbe.listen(0,"127.0.0.1",resolve));const port=portProbe.address().port;await new Promise(resolve=>portProbe.close(resolve));
   const origin="http://127.0.0.1:"+port,password=crypto.randomBytes(24).toString("base64url"),bootstrap=crypto.randomBytes(32).toString("hex");
-  const serverEnv={...process.env,COMPLAINT_ALERTS_ENABLED:"false",PORT:String(port),HOSTNAME:"127.0.0.1",DATABASE_URL:testUrl.toString(),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:"",ALLOW_LAN_HTTP:"false",AUTH_SECRET:crypto.randomBytes(48).toString("hex"),AUTH_ADMIN_EMAIL:"admin@example.test",AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(bootstrap).digest("hex"),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),EMAIL_ALERT_WORKER_DISABLED:"true",WHATSAPP_ALERT_WORKER_DISABLED:"true"};
+  media=await createTestMediaStorage();
+  // The fixture supplies preview observations directly and never probes its OnSign-shaped URLs.
+  const serverEnv={...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:"false",PORT:String(port),HOSTNAME:"127.0.0.1",DATABASE_URL:testUrl.toString(),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:"",ALLOW_LAN_HTTP:"false",AUTH_SECRET:crypto.randomBytes(48).toString("hex"),AUTH_ADMIN_EMAIL:"admin@example.test",AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(bootstrap).digest("hex"),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),PREVIEW_WORKER_DISABLED:"true",EMAIL_ALERT_WORKER_DISABLED:"true",WHATSAPP_ALERT_WORKER_DISABLED:"true"};
   server=spawn(process.execPath,[path.join(root,".next/standalone/server.js")],{cwd:root,env:{...serverEnv,TRUST_PROXY:"true"},stdio:["ignore","pipe","pipe"]});server.stdout.on("data",chunk=>logs+=chunk);server.stderr.on("data",chunk=>logs+=chunk);
   let ready=false;for(let attempt=0;attempt<60;attempt++){try{if((await fetch(origin+"/api/health")).status===200){ready=true;break;}}catch{}if(server.exitCode!==null)break;await new Promise(resolve=>setTimeout(resolve,500));}
   assert.ok(ready,"compiled test server starts: "+logs.slice(-1000));
@@ -290,20 +594,32 @@ try {
   const settingsEdit={...snapshot.settings,enabled:false,recipients:["one@example.test","two@example.test"]};
   await verifyPost({route:"/api/email-alerts",body:settingsEdit,snapshot:alertSnapshot,lock:"SELECT id FROM email_alert_settings WHERE client_id='sephora' AND id='main' FOR UPDATE"});
   const saved=await request("/api/email-alerts",settingsEdit,cookie);check(saved.status===200,"Admin can save multiple recipients while alerts are disabled");
+  const savedRevision=(await saved.json()).settings.revision;
+  const testRevision={revision:savedRevision};
   check((await request("/api/email-alerts",snapshot.settings,cookie)).status===409,"API rejects a stale settings revision");
-  check((await request("/api/email-alerts/test",{recipient:"outside@example.test"},cookie)).status===400,"test sends cannot override the saved recipients");
+  check((await request("/api/email-alerts/test",{...testRevision,recipient:"outside@example.test"},cookie)).status===400,"test sends cannot override the saved recipients");
+  for (const body of [{},{revision:"-".repeat(36)}]) {
+    check((await request("/api/email-alerts/test",body,cookie)).status===400,"test sends require a valid reviewed revision");
+  }
+  const staleTest=await request("/api/email-alerts/test",{revision:snapshot.settings.revision},cookie);
+  check(staleTest.status===409&&(await staleTest.json()).code==="alert_settings_changed","test sends reject a revision shown before the recipients changed");
   await pool.query("INSERT INTO email_alert_delivery (id,kind,status,recipients,screen_count,started_at) VALUES ('interrupted-fixture','test','sending','[]',0,now()-interval '2 minutes')");
-  await verifySend("/api/email-alerts/test",{});
+  await verifySend("/api/email-alerts/test",testRevision);
   const smtpBefore=smtpMessages.length;
-  check((await request("/api/email-alerts/test",{},cookie)).status===200&&smtpMessages.length===smtpBefore+1,"test endpoint sends one real message to the local SMTP fixture");
+  check((await request("/api/email-alerts/test",testRevision,cookie)).status===200&&smtpMessages.length===smtpBefore+1,"test endpoint sends one real message to the local SMTP fixture");
   check((await pool.query("SELECT status FROM email_alert_delivery WHERE id='interrupted-fixture'")).rows[0].status==="uncertain","an authorized send still recovers an interrupted delivery");
-  check((await request("/api/email-alerts/test",{},cookie)).status===429,"test sends are rate limited across requests");
+  check((await request("/api/email-alerts/test",testRevision,cookie)).status===429,"test sends are rate limited across requests");
   check((await request("/api/email-alerts/manual")).status===401&&(await request("/api/email-alerts/manual",{confirmationToken:"0".repeat(64)})).status===401,"anonymous manual previews and sends are blocked");
   check((await request("/api/email-alerts/manual",undefined,controllerCookie)).status===403&&(await request("/api/email-alerts/manual",{confirmationToken:"0".repeat(64)},controllerCookie)).status===403,"Controller cannot preview or send manual reports");
   check((await request("/api/email-alerts/manual",{confirmationToken:"0".repeat(64)},cookie,{Origin:"https://attacker.test"})).status===403,"cross-origin manual sends are rejected");
   check((await request("/api/email-alerts/manual",{recipient:"override@example.test"},cookie)).status===400,"manual requests cannot supply arbitrary recipients");
+  for (const suffix of ["","?revision=invalid",`?revision=${savedRevision}&revision=${savedRevision}`]) {
+    check((await request("/api/email-alerts/manual"+suffix,undefined,cookie)).status===400,"manual preview requires one valid reviewed revision");
+  }
+  const stalePreview=await request(`/api/email-alerts/manual?revision=${snapshot.settings.revision}`,undefined,cookie);
+  check(stalePreview.status===409&&(await stalePreview.json()).code==="alert_settings_changed","manual preview rejects a revision shown before the recipients changed");
   await screen("api-manual");await lib.recordPreviewResult({screenId:"api-manual",token:token("api-manual"),checkedAt:Date.now()-30000,received:false});
-  const manualApiResponse=await request("/api/email-alerts/manual",undefined,cookie),manualApi=await manualApiResponse.json();
+  const manualApiResponse=await request(`/api/email-alerts/manual?revision=${savedRevision}`,undefined,cookie),manualApi=await manualApiResponse.json();
   check(manualApiResponse.status===200&&manualApiResponse.headers.get("cache-control")==="no-store"&&manualApi.screenCount===1&&!JSON.stringify(manualApi).includes("email-test-"),"manual confirmation provides uncached counts without preview secrets");
   // Return the fake-clock delivery history to wall time before API assertions.
   await pool.query("UPDATE email_alert_delivery SET started_at=now()-interval '2 minutes'");
@@ -331,7 +647,8 @@ try {
   const afterSettingsRace=await alertSnapshot();
   check((await staleManualSend).status===409&&afterSettingsRace.sent===beforeSettingsRace.sent,"a recipient edit before claim invalidates the stale manual confirmation");
   assert.deepEqual((await alertSnapshot()).deliveries,beforeSettingsRace.deliveries,"a stale confirmation cannot create a delivery");
-  const currentManualApi=await (await request("/api/email-alerts/manual",undefined,cookie)).json();
+  const currentRevision=(await (await request("/api/email-alerts",undefined,cookie)).json()).settings.revision;
+  const currentManualApi=await (await request(`/api/email-alerts/manual?revision=${currentRevision}`,undefined,cookie)).json();
   const beforeManualSmtp=smtpMessages.length;
   check((await request("/api/email-alerts/manual",{confirmationToken:currentManualApi.confirmationToken},cookie)).status===200&&smtpMessages.length===beforeManualSmtp+1,"Admin manual endpoint sends the current report through local SMTP");
   check(smtpMessages.at(-1).recipients.length===1&&smtpMessages.at(-1).recipients[0].includes(one),"the removed address is excluded from the renewed manual send");
@@ -361,6 +678,8 @@ try {
   console.log(`${checks} email alert checks passed on isolated PostgreSQL and local SMTP.`);
 } finally {
   if(server&&server.exitCode===null){server.kill();await new Promise(resolve=>server.once("exit",resolve));}
-  for(const socket of connections)socket.destroy();await new Promise(resolve=>smtp.close(resolve));
-  await closeTestPool(lib.getPool());await closeTestPool(pool);await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)');await adminPool.end();await fs.unlink(output).catch(()=>{});
+  try {
+    for(const socket of connections)socket.destroy();await new Promise(resolve=>smtp.close(resolve));
+    await Promise.all([closeTestPool(lib.getPool()),closeTestPool(lib.getPool("sephora","alert-delivery"))]);await closeTestPool(pool);await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)');await adminPool.end();await fs.unlink(output).catch(()=>{});
+  } finally {await media?.dispose();}
 }

@@ -4,22 +4,26 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const name = "sephora_survey_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
 const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + name;
 const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
 const pool = new pg.Pool({ connectionString: testUrl.toString() });
-let created = false, server, logs = "", checks = 0;
+let created = false, server, media, logs = "", checks = 0;
 const check = (value, message) => { assert.ok(value, message); checks++; console.log("PASS " + message); };
 try {
+  media = await createTestMediaStorage();
   await adminPool.query(`CREATE DATABASE "${name}"`); created = true; await migrate(pool);
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex"), password = "Survey-Test-2026!";
-  server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { cwd: process.cwd(), env: { ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), DATABASE_SSL: "false", AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "survey@example.test", AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000), ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "" }, stdio: ["ignore", "pipe", "pipe"] });
+  server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { cwd: process.cwd(), env: { ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), DATABASE_SSL: "false", AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "survey@example.test", AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000), ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "" }, stdio: ["ignore", "pipe", "pipe"] });
   server.stdout.on("data", data => { logs += data; }); server.stderr.on("data", data => { logs += data; });
   let ready = false;
   for (let i = 0; i < 70; i++) { try { if ((await fetch(origin + "/api/health")).ok) { ready = true; break; } } catch {} if (server.exitCode !== null) break; await new Promise(resolve => setTimeout(resolve, 250)); }
@@ -99,6 +103,23 @@ try {
     const oldPreview = await getPreview(copy);
     check((await call(route, saveBody(oldPreview, copy), cookie, "PUT")).ok && (await record("mediaPlayer")).model === type + " player", type + " older surveys without media player preserve saved player data");
   }
+  const subsetScreenId = crypto.randomUUID();
+  const storedPpm = { overallStatus: "Fail", network_cables: "Fail" };
+  await pool.query("INSERT INTO entities (id,type,name,screen_type,is_demo,created_at) VALUES ($1,'screen','Subset check','LED',0,$2)", [subsetScreenId, new Date().toISOString()]);
+  await pool.query("INSERT INTO screen_ppm_inspections (screen_id,fields,version,updated_at) VALUES ($1,$2,$3,now())", [subsetScreenId, JSON.stringify(storedPpm), crypto.randomUUID()]);
+  const subsetText = "Subset check\nSCREEN TYPE\nScreen type: LED\nPPM INSPECTION\nNetwork connection and cables: Pass\nOverall status: Pass";
+  const subsetResponse = await call(route, { screenId: subsetScreenId, text: subsetText }, cookie);
+  const { preview: subsetPreview } = await subsetResponse.json();
+  check(subsetResponse.ok && subsetPreview.warnings.length === 0, "the default selection has no PPM warning while the overall status is still Fail");
+  const subsetSave = { ...saveBody(subsetPreview, subsetText, ["ppm.overallStatus"]), screenId: subsetScreenId };
+  check((await call(route, subsetSave, cookie, "PUT")).status === 409, "a generic acknowledgment cannot accept a warning introduced by a partial selection");
+  check((await call(route, { ...subsetSave, acknowledgedWarnings: subsetPreview.warnings }, cookie, "PUT")).status === 409, "the acknowledgment from an earlier selection cannot accept the new PPM conflict");
+  const readSubsetPpm = async () => (await pool.query("SELECT fields FROM screen_ppm_inspections WHERE screen_id=$1", [subsetScreenId])).rows[0].fields;
+  assert.deepEqual(await readSubsetPpm(), storedPpm);
+  const acknowledgedWarnings = ["PPM overall status is Pass, but at least one inspection check is Fail. Review both answers before saving."];
+  check((await call(route, { ...subsetSave, confirmWarnings: false, acknowledgedWarnings }, cookie, "PUT")).status === 400, "the matching warning still requires explicit acknowledgment");
+  check((await call(route, { ...subsetSave, acknowledgedWarnings }, cookie, "PUT")).ok, "explicitly acknowledging the current PPM conflict allows the selected import");
+  assert.deepEqual(await readSubsetPpm(), { ...storedPpm, overallStatus: "Pass" });
   const missing = await getPreview(rollbackCopy);
   await pool.query("DELETE FROM entities WHERE id=$1", [screenId]);
   check((await call(route, saveBody(missing, rollbackCopy), cookie, "PUT")).status === 404, "deleted screen cannot receive a stale import");
@@ -106,8 +127,19 @@ try {
   console.log(`${checks} survey import integration checks passed on isolated PostgreSQL.`);
 } catch (error) { console.error(logs.slice(-2000)); throw error; }
 finally {
-  if (server) { server.kill(); if (server.exitCode === null) await new Promise(resolve => server.once("exit", resolve)); }
-  await pool.end();
-  if (created) await adminPool.query(`DROP DATABASE "${name}" WITH (FORCE)`);
-  await adminPool.end();
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const exited = once(server, "exit");
+    server.kill();
+    await exited;
+  }
+  try {
+    await media?.dispose();
+  } finally {
+    try {
+      await closeTestPool(pool);
+      if (created) await adminPool.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+    } finally {
+      await closeTestPool(adminPool);
+    }
+  }
 }

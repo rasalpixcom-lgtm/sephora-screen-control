@@ -4,6 +4,7 @@ import { currentUser } from "@/lib/auth";
 import { fetchPreviewReport, parsePreviewReportQuery, PreviewReportQueryError } from "@/lib/preview-report";
 import { renderPreviewReportPdf } from "@/lib/preview-report-pdf";
 import { requestFailure } from "@/lib/request";
+import { screenReportDay } from "@/lib/screen-inventory-report";
 
 export const runtime = "nodejs";
 async function GETHandler(request:NextRequest) {
@@ -15,7 +16,7 @@ async function GETHandler(request:NextRequest) {
     const filters = parsePreviewReportQuery(request.nextUrl.searchParams);
     const report = await fetchPreviewReport(filters,{all:true,limit:5000});
     const pdf = await renderPreviewReportPdf(report,filters);
-    const day = new Date(report.generatedAt).toISOString().slice(0,10);
+    const day = screenReportDay(new Date(report.generatedAt));
     return new Response(new Uint8Array(pdf),{headers:{...noStore,"Content-Type":"application/pdf","Content-Disposition":`attachment; filename="preview-availability-${day}.pdf"`,"X-Content-Type-Options":"nosniff"}});
   } catch (error) {
     if (error instanceof PreviewReportQueryError) return NextResponse.json({error:error.message},{status:400,headers:noStore});

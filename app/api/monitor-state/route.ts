@@ -3,7 +3,7 @@ import { selectWorkspace, validClientId } from "@/lib/client-workspace";
 import { database } from "@/lib/database";
 import { withWorkspace } from "@/lib/client-workspace";
 import { currentUser, sessionUser } from "@/lib/auth";
-import { canAccessClient } from "@/lib/auth-policy";
+import { canAccessClient, canOpen } from "@/lib/auth-policy";
 import { validMonitorKey, validCommonMonitorKey } from "@/lib/monitor-access";
 import { readState } from "@/lib/store";
 import { screensFor } from "@/lib/screens";
@@ -22,6 +22,9 @@ async function GETHandler(request: Request) {
     const common = new URL(request.url).searchParams.get("scope") === "all";
     if (common || authorization !== null) {
       const session = common && authorization === null ? await sessionUser(request.headers) : null;
+      if (session && !canOpen(session.user.role, "monitor")) {
+        return Response.json({ error: "Monitoring access is required." }, { status: 403, headers });
+      }
       const allowed = !common || (authorization !== null ? await validCommonMonitorKey(authorization) : !!session);
       if (!allowed) return Response.json({ error: "Inactive monitor link." }, { status: 401, headers });
       const id = new URL(request.url).searchParams.get("client") || "sephora";
@@ -42,11 +45,18 @@ async function GETHandler(request: Request) {
     // Expose only the current screens and their labels, without audit or accounts.
     const selected = screensFor(state, state.display.selection);
     const health = startPreviewHealthChecks();
-    const previewSummary = monitorPreviewSummary(selected, state.entities, health.checker.snapshotFor(selected), health.inventoryError);
-    const incidents = selected.length ? (await getPool().query<{ screen_id: string; source_fingerprint: string; started_at: Date }>(
+    let historyStale = false;
+    const incidents = selected.length ? (await getPool(activeClientId(), "monitor-history").query<{ screen_id: string; source_fingerprint: string; started_at: Date }>(
       "SELECT screen_id, source_fingerprint, started_at FROM preview_incident WHERE resolved_at IS NULL AND screen_id = ANY($1::text[])",
       [selected.map(screen => screen.id)],
-    )).rows : [];
+    ).then(result => result.rows, () => {
+      historyStale = true;
+      return [];
+    })) : [];
+    const previewSummary = {
+      ...monitorPreviewSummary(selected, state.entities, health.checker.snapshotFor(selected), health.inventoryError),
+      historyStale: historyStale || health.persistenceError,
+    };
     const previewIncidents: Record<string, string> = {};
     for (const incident of incidents) {
       const screen = selected.find(screen => screen.id === incident.screen_id);

@@ -1,4 +1,6 @@
 import { database } from "./database";
+import { onSignToken } from "./onsign-stream";
+import { previewSourceFingerprint } from "./preview-incidents";
 import { REPORT_DURATION_OPTIONS, REPORT_THRESHOLDS, type PreviewReportRow, type ReportThreshold } from "./preview-report-shared";
 
 export const REPORT_PAGE_SIZE = 25;
@@ -59,8 +61,16 @@ export async function fetchPreviewReport(filters:PreviewReportFilters, options:{
   const where = reportWhere(filters, generatedAt);
   return database().transaction(async db => {
     await db.prepare("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").run();
-    const count = await db.prepare(`SELECT COUNT(*)::integer AS total ${reportFrom} ${where.sql}`).bind(...where.values).first<{total:number}>();
-    const total = count?.total || 0;
+    // The checker reconciles changed sources asynchronously. Validate against this report's
+    // inventory snapshot so an obsolete link cannot contribute to a page or the PDF total.
+    const sources = await db.prepare(`SELECT i.id, screen.live_url AS "liveUrl", i.source_fingerprint AS "fingerprint"
+      ${reportFrom} ${where.sql} AND screen.live_url IS NOT NULL`).bind(...where.values)
+      .all<{id:string; liveUrl:string; fingerprint:string}>();
+    const currentIds = sources.results.flatMap(({ id, liveUrl, fingerprint }) => {
+      const token = onSignToken(liveUrl);
+      return token && previewSourceFingerprint(token) === fingerprint ? [id] : [];
+    });
+    const total = currentIds.length;
     const filterNames: string[] = [];
     for (const id of [filters.countryId, filters.regionId, filters.locationId].filter(Boolean)) {
       const entity = await db.prepare("SELECT name FROM entities WHERE id = ?").bind(id).first<{name:string}>();
@@ -70,10 +80,10 @@ export async function fetchPreviewReport(filters:PreviewReportFilters, options:{
     const page = Math.min(filters.page, pages);
     const limit = options.all ? Math.min(options.limit || 5000, 5000) : REPORT_PAGE_SIZE;
     const offset = options.all ? 0 : (page - 1) * REPORT_PAGE_SIZE;
-    const rows = await db.prepare(`${reportSelect} ${reportFrom} ${where.sql}
+    const rows = total ? (await db.prepare(`${reportSelect} ${reportFrom} WHERE i.id=ANY(?::text[])
       ORDER BY i.started_at ASC, screen.name ASC, screen.id ASC LIMIT ? OFFSET ?`)
-      .bind(...where.values, limit, offset).all<PreviewReportRow>();
-    return { entries:rows.results, total, page, pages, pageSize:options.all ? limit : REPORT_PAGE_SIZE, generatedAt:generatedAt.toISOString(), truncated:!!options.all && total > limit, filterNames };
+      .bind(currentIds, limit, offset).all<PreviewReportRow>()).results : [];
+    return { entries:rows, total, page, pages, pageSize:options.all ? limit : REPORT_PAGE_SIZE, generatedAt:generatedAt.toISOString(), truncated:!!options.all && total > limit, filterNames };
   });
 }
 

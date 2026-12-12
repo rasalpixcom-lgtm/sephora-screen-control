@@ -6,6 +6,7 @@ import { Plus, RefreshCw, X } from "lucide-react";
 import AdministrationShell from "@/components/administration-shell";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { roleNames, type Role } from "@/lib/auth-policy";
+import { parseLoginId } from "@/lib/login-id.mjs";
 import "./auth.css";
 type User = { id: string; name: string; email: string; role: Role; disabled: boolean; sessions: number; clientIds: string[] | null; editVersion: string };
 type Client = { id: string; name: string };
@@ -67,10 +68,16 @@ export default function UsersPanel({ accountEmail }: { accountEmail: string }) {
     } finally { saving.current = false; setBusy(false); setLoading(false); }
   }
   const ownAccount = editor?.mode === "edit" && editor.user.email === accountEmail;
+  const legacyLoginId = editor?.mode === "edit" && parseLoginId(editor.user.email) === null;
   const needsPassword = editor?.mode === "create" || editor?.mode === "reset";
   const selectedIds = new Set(selectedClientIds);
   const selectedClients = (clients ?? []).filter(client => selectedIds.has(client.id));
   const selectedCount = selectedClients.length;
+  const uploader = role === "client_uploader";
+  const existingUploaderClients = editor?.mode === "edit" && editor.user.role === "client_uploader" ? editor.user.clientIds : null;
+  const keepsUploaderClients = !!existingUploaderClients?.length && existingUploaderClients.length === selectedIds.size
+    && existingUploaderClients.every(id => selectedIds.has(id));
+  const uploaderNeedsClient = uploader && editor?.mode !== "reset" && selectedCount === 0 && !keepsUploaderClients;
   const search = clientSearch.trim().toLowerCase();
   const matchingClients = (clients ?? []).filter(client => client.name.toLowerCase().includes(search));
   return <AdministrationShell section="users" email={accountEmail} actions={
@@ -79,7 +86,7 @@ export default function UsersPanel({ accountEmail }: { accountEmail: string }) {
       void load();
     }}><RefreshCw size={18}/></button>
   }>
-    <div className="users-intro"><p>Admins manage client workspaces. Controllers choose what appears on the monitoring wall.</p><button className="adm-primary-btn" disabled={busy || loading} onClick={(event) => open({ mode: "create" }, event.currentTarget)}><Plus size={17}/>Add user</button></div>
+    <div className="users-intro"><p>Admins manage client workspaces. Controllers choose what appears on the monitoring wall. Client Uploaders submit content requests.</p><button className="adm-primary-btn" disabled={busy || loading} onClick={(event) => open({ mode: "create" }, event.currentTarget)}><Plus size={17}/>Add user</button></div>
     {error && <p className="auth-error" role="alert">{error}</p>}{message && <p role="status">{message}</p>}
     <section className="adm-panel users-list">{loading ? <p>Loading users…</p> : !users.length ? <p>No users to display.</p> : users.map((user) => <div className="user-row" key={user.id}>
       <div className="user-identity"><strong>{user.name}{user.email === accountEmail ? " (you)" : ""}</strong><span>{user.email}</span><small>{user.disabled ? "Disabled" : `Active · ${user.sessions} session${user.sessions === 1 ? "" : "s"}`} · {user.clientIds === null ? "All clients" : "Selected clients"}</small></div>
@@ -95,35 +102,42 @@ export default function UsersPanel({ accountEmail }: { accountEmail: string }) {
         <DialogHeader><DialogTitle>{editor?.mode === "edit" ? "Edit user" : editor?.mode === "reset" ? "Reset password" : "Add user"}</DialogTitle><DialogDescription>{editor?.mode === "reset" ? `Set a new password for ${editor.user.name}. Existing sessions will be signed out.` : editor?.mode === "edit" ? "Update account details and access. Saving signs out existing sessions." : "Create credentials for your team. The login ID does not need a real mailbox."}</DialogDescription></DialogHeader>
         <button type="button" className="adm-icon-btn user-dialog-close" disabled={busy} aria-label="Close user form" onClick={close}><X size={18}/></button>
         <form className="adm-form user-dialog-form" onSubmit={(event) => {
-          event.preventDefault(); if (!editor || saving.current) return;
+          event.preventDefault(); if (!editor || saving.current || uploaderNeedsClient) return;
           if (needsPassword && password !== confirm) { setFormError("Passwords do not match."); return; }
           if (editor.mode === "reset") {
             void mutate({ action: "reset", id: editor.user.id, password }, true);
             return;
           }
-          const clientIds = !ownAccount && clientAccess === "selected" ? selectedClients.map(client => client.id) : null;
+          const loginId = editor.mode === "edit" && email === editor.user.email ? email : parseLoginId(email);
+          if (loginId === null) { setFormError("Enter a valid email-style login ID."); return; }
+          const clientIds = !ownAccount && (uploader || clientAccess === "selected") ? selectedClients.map(client => client.id) : null;
           if (editor.mode === "edit") {
             const previous = editor.user.clientIds;
             const scopeChanged = (previous === null) !== (clientIds === null);
             const selectionChanged = previous !== null && clientIds !== null &&
               (previous.length !== selectedIds.size || previous.some(id => !selectedIds.has(id)));
-            const access = scopeChanged || selectionChanged ? { clientIds } : {};
-            void mutate({ action: "update", id: editor.user.id, expectedVersion: editor.user.editVersion, name, email, role, disabled, ...access }, true);
+            const convertingToUploader = uploader && editor.user.role !== role;
+            const access = scopeChanged || selectionChanged || convertingToUploader ? { clientIds } : {};
+            void mutate({ action: "update", id: editor.user.id, expectedVersion: editor.user.editVersion, name, email: loginId, role, disabled, ...access }, true);
           } else {
-            void mutate({ action: "create", name, email, role, password, clientIds }, true);
+            void mutate({ action: "create", name, email: loginId, role, password, clientIds }, true);
           }
         }}>
           {editor?.mode !== "reset" && <>
             <label>Name<input autoFocus required disabled={busy} maxLength={80} autoComplete="off" value={name} onChange={(event) => setName(event.target.value)}/></label>
-            <label>Login ID<input required disabled={busy} type="email" maxLength={254} autoComplete="off" placeholder="staff@pixcom.com" value={email} onChange={(event) => setEmail(event.target.value)}/></label>
-            <label>Role<select disabled={busy || ownAccount} value={role} onChange={(event) => setRole(event.target.value as Role)}>{Object.entries(roleNames).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select></label>
+            <label>Login ID<input required={!legacyLoginId} disabled={busy} type={legacyLoginId ? "text" : "email"} inputMode="email" maxLength={254} autoComplete="off" placeholder="staff@pixcom.com" value={email} onChange={(event) => setEmail(event.target.value)}/></label>
+            <label>Role<select disabled={busy || ownAccount} value={role} onChange={(event) => {
+              const nextRole = event.target.value as Role;
+              setRole(nextRole);
+              if (nextRole === "client_uploader") setClientAccess("selected");
+            }}>{Object.entries(roleNames).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select></label>
             {editor?.mode === "edit" && <label>Status<select disabled={busy || ownAccount} value={disabled ? "disabled" : "active"} onChange={(event) => setDisabled(event.target.value === "disabled")}><option value="active">Active</option><option value="disabled">Disabled</option></select></label>}
             <div className="user-client-access">
-              <label>Client access<select disabled={busy || ownAccount} value={clientAccess} onChange={(event) => setClientAccess(event.target.value === "selected" ? "selected" : "all")}>
-                <option value="all">All clients</option>
+              <label>Client access<select disabled={busy || ownAccount || uploader} value={uploader ? "selected" : clientAccess} onChange={(event) => setClientAccess(event.target.value === "selected" ? "selected" : "all")}>
+                {!uploader && <option value="all">All clients</option>}
                 <option value="selected" disabled={clients === null}>Selected clients</option>
               </select></label>
-              {clientAccess === "selected" && <>
+              {(uploader || clientAccess === "selected") && <>
                 <label>Search clients<input type="search" value={clientSearch} onChange={(event) => setClientSearch(event.target.value)} onKeyDown={(event) => {
                   if (event.key === "Enter") event.preventDefault();
                 }} disabled={busy}/></label>
@@ -138,7 +152,7 @@ export default function UsersPanel({ accountEmail }: { accountEmail: string }) {
                     <span>{client.name}</span>
                   </label>)}
                 </fieldset>
-                <p className="user-dialog-hint" role="status">{selectedCount === 0 ? `This ${roleNames[role]} will have no client access.` : `${selectedCount} ${selectedCount === 1 ? "client" : "clients"} selected.`}</p>
+                <p className="user-dialog-hint" role="status">{selectedCount > 0 ? `${selectedCount} ${selectedCount === 1 ? "client" : "clients"} selected.` : uploaderNeedsClient ? "Select at least one client." : `This ${roleNames[role]} will have no client access.`}</p>
                 {role === "admin" && <p className="user-dialog-hint">Admins with Selected clients can manage those workspaces. Admins with All clients can also manage users and assignments.</p>}
               </>}
             </div>
@@ -150,7 +164,7 @@ export default function UsersPanel({ accountEmail }: { accountEmail: string }) {
           </>}
           {ownAccount && <p className="user-dialog-hint">Your own Admin role, active status, and All clients access are protected. Change your password in Settings.</p>}
           {formError && <p className="auth-error user-dialog-error" role="alert">{formError}</p>}
-          <div className="adm-form-actions user-dialog-actions"><button type="button" className="adm-secondary-btn" disabled={busy} onClick={close}>Cancel</button><button type="submit" className="adm-primary-btn" disabled={busy}>{busy ? "Saving…" : editor?.mode === "edit" ? "Save changes" : editor?.mode === "reset" ? "Reset password" : "Create account"}</button></div>
+          <div className="adm-form-actions user-dialog-actions"><button type="button" className="adm-secondary-btn" disabled={busy} onClick={close}>Cancel</button><button type="submit" className="adm-primary-btn" disabled={busy || uploaderNeedsClient}>{busy ? "Saving…" : editor?.mode === "edit" ? "Save changes" : editor?.mode === "reset" ? "Reset password" : "Create account"}</button></div>
         </form>
       </DialogContent>
     </Dialog>

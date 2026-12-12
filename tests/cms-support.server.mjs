@@ -10,18 +10,20 @@ import sharp from 'sharp';
 import {migrate} from '../scripts/migrate-postgres.mjs';
 import {queuedPostChecks} from './fixtures/queued-write.mjs';
 import {closeTestPool} from './fixtures/postgres-pool.mjs';
+import {createTestMediaStorage} from './fixtures/media-storage.mjs';
 const name='sephora_cms_test_'+crypto.randomBytes(8).toString('hex');
 const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname='/postgres';
 const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname='/'+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}), pool=new pg.Pool({connectionString:testUrl.href});
-let server,created=false,logs='',checks=0;
+let server,media,created=false,logs='',checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log('PASS '+label)};
 const root=path.resolve('.server-runtime/cms-review');fs.mkdirSync(root,{recursive:true});
 try {
+ media=await createTestMediaStorage();
  await admin.query(`CREATE DATABASE "${name}"`);created=true;await migrate(pool);await migrate(pool);
  const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
  const origin=`http://127.0.0.1:${port}`,token=crypto.randomBytes(32).toString('hex'),password='CMS-UI-Test-2026!';
- server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,COMPLAINT_ALERTS_ENABLED:'false',PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',TRUST_PROXY:'true',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'cms-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},stdio:['ignore','pipe','pipe']});
+ server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:'false',PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',TRUST_PROXY:'true',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'cms-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},stdio:['ignore','pipe','pipe']});
  server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+'/api/health')).ok){ready=true;break}}catch{} await new Promise(r=>setTimeout(r,250));}
  assert.ok(ready,'server health: '+logs.slice(-2000));
@@ -163,6 +165,72 @@ try {
  list=await(await request('/api/cms-support?search=Period+fixture&playbackStatus=',undefined,cookie)).json();
  check(list.total===30,'clearing playback status restores every period');
  check((await request('/api/cms-support?playbackStatus=Running',undefined,cookie)).status===400,'invalid playback period status rejected');
+ const extraScreenIds=Array.from({length:430},()=>crypto.randomUUID());
+ await pool.query(`INSERT INTO entities(id,type,name,parent_id,is_demo,created_at)
+   SELECT id,'screen','Bulk screen ' || id,$2,0,$3 FROM unnest($1::text[]) AS id`,[extraScreenIds,location.id,now]);
+ const multibyteRemark='画面切替確認済受信機再起動後テスト実施予定'.repeat(20).slice(0,300);
+ const fullBatch={...payload,contentName:'500 screen multilingual fixture',screens:[...rows.map(row=>row.id),...extraScreenIds].map(screenId=>({
+   ...payload.screens[0],screenId,remarks:multibyteRemark,
+ }))};
+ const fullBatchMutation={action:'create',payload:fullBatch};
+ check(Buffer.byteLength(JSON.stringify(fullBatchMutation))>512000,'large batch exercises the previous metadata limit');
+ const fullBatchResponse=await request('/api/cms-support',fullBatchMutation,cookie);
+ assert.ok(fullBatchResponse.ok,await fullBatchResponse.clone().text());
+ const fullBatchRecord=(await fullBatchResponse.json()).record;
+ check(fullBatchRecord.payload.screens.length===500&&fullBatchRecord.payload.screens.every(row=>row.remarks===multibyteRemark),'500 screens can save 300 multibyte remarks characters each');
+ const fullBatchImage=await upload({action:'update',id:fullBatchRecord.id,version:fullBatchRecord.version,payload:fullBatch,imageAction:'replace'});
+ assert.ok(fullBatchImage.ok,await fullBatchImage.clone().text());
+ check((await fullBatchImage.json()).record.hasImage,'large batch can save alongside an image');
+ const oversizeJson = await request('/api/cms-support',{...fullBatchMutation,padding:'x'.repeat(2*1024*1024)},cookie);
+ check(oversizeJson.status===413 && Boolean((await oversizeJson.json()).error),'oversize JSON metadata stays bounded');
+ let sentChunks = 0;
+ let tailSent = false;
+ const oversizeStream = await fetch(origin+'/api/cms-support',{
+   method:'POST',headers:{Origin:origin,Cookie:cookie,'Content-Type':'application/json'},duplex:'half',
+   body:new ReadableStream({ async pull(controller) {
+     if (sentChunks++ < 33) {
+       controller.enqueue(new Uint8Array(64*1024));
+       return;
+     }
+     await new Promise(resolve => setTimeout(resolve,100));
+     controller.enqueue(new Uint8Array(64*1024));
+     tailSent = true;
+     controller.close();
+   } }),
+ });
+ check(tailSent && oversizeStream.status===413 && Boolean((await oversizeStream.json()).error),'oversize streamed metadata is drained without keeping the data and returns a readable error');
+ const oversizeImage = await upload(metadata,Buffer.alloc(5*1024*1024+1));
+ check(oversizeImage.status===413 && Boolean((await oversizeImage.json()).error),'oversize raw image stays bounded');
+
+ let receiptRecord = await get();
+ let replacedImageEdit;
+ const cmsEditCount = async () => (await pool.query("SELECT count(*)::int AS total FROM activity_log WHERE entity_type='cms' AND entity_id=$1 AND action='updated CMS update'", [saved.id])).rows[0].total;
+ for (const imageAction of ['replace','keep','remove']) {
+   const edit = { action:'update', id:receiptRecord.id, version:receiptRecord.version,
+     payload:{...receiptRecord.payload, remarks:`CMS retry fixture for ${imageAction}`}, imageAction, updateKey:crypto.randomBytes(16).toString('hex') };
+   const sendEdit = change => imageAction==='replace' ? upload(change) : request('/api/cms-support',change,cookie);
+   const before = await cmsEditCount();
+   const firstResponse = await sendEdit(edit);
+   assert.ok(firstResponse.ok,await firstResponse.clone().text());
+   const committed = await firstResponse.json();
+   const replayResponse = await sendEdit(edit);
+   assert.ok(replayResponse.ok,await replayResponse.clone().text());
+   assert.deepEqual(await replayResponse.json(), committed);
+   assert.equal(committed.record.hasImage, imageAction !== 'remove');
+   assert.ok(!Object.hasOwn(committed.record,'image'));
+   check(await cmsEditCount() === before+1,`exact CMS edit retry for ${imageAction} preserves the saved version and audit entry`);
+   check((await sendEdit({...edit,payload:{...edit.payload,remarks:'Different edit'}})).status===409,'a changed edit cannot reuse the saved version');
+   if (imageAction==='replace') {
+     replacedImageEdit = edit;
+     check((await upload(edit,changedImage)).status===409,'a different uploaded image cannot reuse the saved edit');
+   }
+   receiptRecord = committed.record;
+ }
+ check((await upload(replacedImageEdit)).status===409,'a later CMS edit supersedes an earlier exact retry');
+ const invalidUpdateKey = { action:'update', id:receiptRecord.id, version:receiptRecord.version, payload:receiptRecord.payload,
+   updateKey:'a'.repeat(32)+'\n' };
+ check((await request('/api/cms-support',invalidUpdateKey,cookie)).status===400,'malformed CMS edit reference rejected');
+
  const uiRecord=await request('/api/cms-support',{action:'create',payload:{...payload,contentName:'Browser campaign',screens:[payload.screens[1]]}},cookie);assert.ok(uiRecord.ok);
  await pool.query('ALTER TABLE cms_reports RENAME TO cms_reports_fixture');try{check((await request('/api/health')).status===503,'health detects missing CMS migration')}finally{await pool.query('ALTER TABLE cms_reports_fixture RENAME TO cms_reports')}
  check((await request('/api/health')).ok,'health recovers with CMS tables');
@@ -176,9 +244,13 @@ try {
   const end=once(server,'exit');server.kill();await end;
  }
  try {
-  await closeTestPool(pool);
-  if(created)await admin.query(`DROP DATABASE "${name}" WITH(FORCE)`);
+  await media?.dispose();
  } finally {
-  await admin.end();
+  try {
+   await closeTestPool(pool);
+   if(created)await admin.query(`DROP DATABASE "${name}" WITH(FORCE)`);
+  } finally {
+   await admin.end();
+  }
  }
 }

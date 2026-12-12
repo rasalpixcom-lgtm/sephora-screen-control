@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const base = new URL(process.env.DATABASE_URL);
@@ -23,7 +24,7 @@ const pool = new pg.Pool({ connectionString: testUrl.href });
 const adminEmail = "group-admin@example.test", controllerEmail = "group-controller@example.test", password = "Group-Assignment-Fixture-2026!";
 const screenIds = Array.from({ length: 72 }, (_, index) => "screen-" + String(index + 1).padStart(3, "0"));
 const initial = [screenIds[0], screenIds[1], screenIds[36], screenIds[37]];
-let created = false, roleCreated = false, server, logs = "", checks = 0;
+let created = false, roleCreated = false, server, media, logs = "", checks = 0;
 const check = (value, label) => { assert.ok(value, label); checks++; console.log("PASS " + label); };
 const sorted = values => [...values].sort();
 const sameIds = (left, right) => JSON.stringify(sorted(left)) === JSON.stringify(sorted(right));
@@ -62,9 +63,9 @@ try {
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex");
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
-    SCREEN_PHOTO_DIR: path.resolve(".server-runtime", name + "-screen-photos"), LOCATION_PHOTO_DIR: path.resolve(".server-runtime", name + "-location-photos"),
+    ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
     AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: adminEmail, AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
     PIXCOM_CLIENT_INTEGRATIONS: JSON.stringify({ sephora: {}, [otherClient]: {} }), PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
     ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
@@ -205,7 +206,10 @@ try {
   } finally { await pool.query("DROP TRIGGER reject_group_copy_fixture ON activity_log; DROP FUNCTION reject_group_copy_fixture()"); }
 
   for (const id of [copyId, raceCopyId, emptyCopyId, emptyId]) {
-    assert.ok((await request("/api/state", { action: "delete", id }, adminCookie)).ok, "temporary test copies can be deleted");
+    const response = await request("/api/state?activity=none", undefined, adminCookie);
+    assert.ok(response.ok);
+    const item = (await response.json()).entities.find(entity => entity.id === id);
+    assert.ok((await request("/api/state", { action: "delete", id, expectedDeleteVersion: item.deletePreview.version }, adminCookie)).ok, "temporary test copies can be deleted");
   }
   check(await preservedSnapshot() === preserved && sameIds(await members(), initial), "duplicating, modifying and deleting copies preserves the original groups, screens and wall settings");
 
@@ -235,6 +239,7 @@ try {
 } catch (error) { console.error(logs.slice(-1600)); throw error; }
 finally {
   if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+  await media?.dispose();
   await closeTestPool(pool);
   if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
   if (roleCreated) await admin.query(`DROP ROLE IF EXISTS "${otherRole}"`);

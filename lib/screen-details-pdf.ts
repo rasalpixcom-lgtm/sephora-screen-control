@@ -6,6 +6,7 @@ import sharp from "sharp";
 import { hardwareSections, hardwareSectionsForType, displayHardwareFields, type HardwareFields, type HardwareSection } from "./screen-hardware";
 import { ppmChecks, type PpmFields } from "./screen-ppm-inspection";
 import { locationDetailFields, type LocationDetailFields } from "./location-details";
+import { createReportText, reportBodyFont } from "./report-text";
 
 export type ScreenReportPhoto = { label: string; bytes: Buffer | null };
 export type ScreenDetailsReport = {
@@ -28,33 +29,19 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
   ];
   const pair = fontPairs.find(files => files.every(file => fs.existsSync(file)));
-  const bundled = ["report-font.ttf", "node_modules/next/dist/compiled/@vercel/og/Geist-Regular.ttf"].map(file => path.resolve(file)).find(file => fs.existsSync(file));
+  const bundled = reportBodyFont();
   if (pair || bundled) doc.registerFont("Body", pair?.[0] || bundled!);
   if (pair) doc.registerFont("Bold", pair[1]);
   const regular = pair || bundled ? "Body" : "Helvetica", bold = pair ? "Bold" : "Helvetica-Bold";
+  const reportText = createReportText(doc, { Body: pair?.[0] ?? bundled, Bold: pair?.[1] });
   const left = 42, width = doc.page.width - 84, bottom = doc.page.height - 66;
   const ink = "#17231f", muted = "#66766f", accent = "#218268", border = "#dce5e0", soft = "#f2f6f4";
   let y = 42;
   function wrap(value: string, w: number, size: number, face = regular) {
-    doc.font(face).fontSize(size);
-    const lines: string[] = [];
-    for (const paragraph of value.replace(/\r\n?/g, "\n").split("\n")) {
-      let line = "";
-      for (const word of paragraph.split(/\s+/)) {
-        if (line && doc.widthOfString(`${line} ${word}`) > w) { lines.push(line); line = ""; }
-        for (const char of (line ? " " : "") + word) {
-          if (line && doc.widthOfString(line + char) > w) { lines.push(line); line = ""; }
-          line += char;
-        }
-      }
-      lines.push(line);
-    }
-    return lines;
+    return reportText.wrap(value, w, size, face);
   }
   function draw(value: string, x: number, at: number, w: number, size = 9, color = ink, face = regular) {
-    const rows = wrap(value, w, size, face);
-    rows.forEach((line, i) => doc.font(face).fontSize(size).fillColor(color).text(line, x, at + i * size * 1.4, { width: w, lineBreak: false, characterSpacing: 0, wordSpacing: 0 }));
-    return rows.length * size * 1.4;
+    return reportText.draw(value, x, at, w, size, color, face);
   }
   function newPage() { doc.addPage(); y = 42; }
   function sectionTitle(title: string) {

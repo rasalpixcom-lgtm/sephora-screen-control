@@ -6,6 +6,7 @@ export type PreviewCounts = { total: number; previewing: number; unavailable: nu
 export type MonitorPreviewSummary = {
   counts: PreviewCounts;
   countries: { id: string; name: string; shortName?: string | null; counts: PreviewCounts }[];
+  historyStale?: boolean;
 };
 const emptyCounts = (): PreviewCounts => ({ total: 0, previewing: 0, unavailable: 0, checking: 0, noLink: 0, unsupported: 0 });
 

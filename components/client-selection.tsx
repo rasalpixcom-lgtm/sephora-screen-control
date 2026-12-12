@@ -45,6 +45,7 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
   const byId = new Map(clients.map(client => [client.id, client]));
   const dirty = !sameClientCardOrder(draft, savedIds) || (resetRequested && saved.order.length > 0);
   const editBusy = saving || draggingId !== null;
+  const canArrange = clients.some(client => client.role === "admin" || client.role === "controller");
 
   useLayoutEffect(() => {
     const moved = movedControl.current;
@@ -221,7 +222,7 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
   return <main className="client-selection">
     <header>
       <span className="client-selection-brand">PIXCOM <small>SCREEN CONTROL</small></span>
-      {(clients.length > 1 || saved.order.length > 0) && <div className="client-selection-order-actions">
+      {canArrange && (clients.length > 1 || saved.order.length > 0) && <div className="client-selection-order-actions">
           {arranging ? <>
             <button type="button" className="client-selection-order-reset" disabled={editBusy || (sameClientCardOrder(draft, alphabetical) && (resetRequested || saved.order.length === 0))} onClick={reset}><RotateCcw size={16} aria-hidden="true"/>Reset to A–Z</button>
             <button type="button" className="client-selection-order-button" disabled={editBusy} onClick={cancel}>Cancel</button>

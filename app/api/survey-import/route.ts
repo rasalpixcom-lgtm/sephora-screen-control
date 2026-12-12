@@ -1,11 +1,12 @@
 import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-workspace";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { database, type ServerDatabase } from "@/lib/database";
 import { readObject, requestFailure, RequestError } from "@/lib/request";
 import { hardwareSections, parseHardwareFields, type HardwareSection } from "@/lib/screen-hardware";
-import { parsePpmFields } from "@/lib/screen-ppm-inspection";
-import { parseSurveyText, ppmImportLabels, surveyWarnings, type SurveyFields, type SurveyPreview, type SurveyRow } from "@/lib/survey-import";
+import { parsePpmFields, ppmChecks } from "@/lib/screen-ppm-inspection";
+import { parseSurveyText, ppmImportLabels, selectedSurveyWarnings, surveyGeneralWarnings, surveyWarningsForPpm, type SurveyFields, type SurveyPreview, type SurveyRow } from "@/lib/survey-import";
 
 export const runtime = "nodejs";
 const reply = (body: object) => Response.json(body, { headers: { "Cache-Control": "private, no-store", Vary: "Cookie" } });
@@ -34,9 +35,13 @@ function preview(screenId: string, text: string, state: Snapshot) {
     const current = state.ppm?.fields[key] || "";
     if (incoming !== current) rows.push({ id: `ppm.${key}`, section: "ppm", key, group: "PPM inspection", label: ppmImportLabels.find(([id]) => id === key)?.[1] || key, current, incoming, selected: !current });
   }
+  const ppmStatus = Object.fromEntries(Object.entries(state.ppm?.fields ?? {}).filter(([key]) =>
+    key === "overallStatus" || ppmChecks.some(([check]) => check === key)));
+  const warningContext = { rows, ppmStatus, generalWarnings: surveyGeneralWarnings(survey, state.screen.name, state.screen.screenType) };
   const result: SurveyPreview = { screenId, screenName: state.screen.name, location: state.screen.location, source: survey.source, currentType: state.screen.screenType, screenType: survey.screenType,
-    fingerprint: createHash("sha256").update(JSON.stringify([text, state])).digest("hex"), rows, warnings: surveyWarnings(survey, state.screen.name, state.screen.screenType, { ...state.ppm?.fields, ...survey.ppm }), skipped: survey.skipped };
-  return { result, survey };
+    fingerprint: createHash("sha256").update(JSON.stringify([text, state])).digest("hex"), ...warningContext,
+    warnings: selectedSurveyWarnings(warningContext, rows.filter(row => row.selected).map(row => row.id)), skipped: survey.skipped };
+  return result;
 }
 async function handle(request: Request, saving: boolean) {
   try {
@@ -51,13 +56,12 @@ async function handle(request: Request, saving: boolean) {
     return await database().transaction(async db => {
       // Shared with inventory, hardware edits, photo edits and PPM edits.
       await db.prepare(inventoryLockSql()).run();
-      if (saving) await lockWorkspaceWriter(db, session, activeClientId(), "admin");
-      const state = await snapshot(db, screenId), { result, survey } = preview(screenId, text, state);
+      await lockWorkspaceWriter(db, session, activeClientId(), "admin");
+      const state = await snapshot(db, screenId), result = preview(screenId, text, state);
       if (!saving) return reply({ preview: result });
       if (body.fingerprint !== result.fingerprint) throw new RequestError("These details changed since preview. Preview the survey again before saving.", 409);
       if (body.confirmScreen !== true) throw new RequestError("Confirm that the copied survey belongs to this selected screen.");
       if (result.currentType !== result.screenType && body.confirmType !== true) throw new RequestError("Confirm the screen-type change before saving.");
-      if (result.warnings.length && body.confirmWarnings !== true) throw new RequestError("Review and acknowledge the import warnings before saving.");
       if (!Array.isArray(body.selected) || body.selected.length > result.rows.length || body.selected.some(id => typeof id !== "string" || !result.rows.some(row => row.id === id)) || new Set(body.selected).size !== body.selected.length) throw new RequestError("Choose valid fields from the preview.");
       const selected = new Set(body.selected as string[]), changes = result.rows.filter(row => selected.has(row.id));
       if (!changes.length && result.currentType === result.screenType) throw new RequestError("Select at least one change to import.");
@@ -70,8 +74,13 @@ async function handle(request: Request, saving: boolean) {
         for (const [section, fields] of groups) groups.set(section, section === "ppm" ? { ...parsePpmFields(fields) } : parseHardwareFields(section as HardwareSection, fields));
       } catch (error) { throw new RequestError(`The selected changes cannot be combined with existing details: ${(error as Error).message}`); }
       const finalPpm = groups.get("ppm") || state.ppm?.fields || {};
-      const finalWarnings = surveyWarnings(survey, state.screen.name, state.screen.screenType, finalPpm);
-      if (finalWarnings.length && body.confirmWarnings !== true) throw new RequestError("Review the PPM status and import warnings before saving.");
+      const finalWarnings = surveyWarningsForPpm(result.generalWarnings, finalPpm);
+      // A boolean-only client can acknowledge warnings it received in the preview.
+      const currentAcknowledgment = body.acknowledgedWarnings === undefined
+        ? finalWarnings.every(warning => result.warnings.includes(warning))
+        : isDeepStrictEqual(body.acknowledgedWarnings, finalWarnings);
+      if (!currentAcknowledgment) throw new RequestError("Review the warnings for the selected changes before importing.", 409);
+      if (finalWarnings.length && body.confirmWarnings !== true) throw new RequestError("Review and acknowledge the import warnings before saving.");
       const now = new Date().toISOString();
       if (result.currentType !== result.screenType) await db.prepare("UPDATE entities SET screen_type=? WHERE id=?").bind(result.screenType, screenId).run();
       for (const [section, fields] of groups) {

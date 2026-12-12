@@ -10,17 +10,23 @@ import {createRequire} from "node:module";
 import {build} from "esbuild";
 import pg from "pg";
 import {migrate} from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import {owned,seed} from "./fixtures/client-ownership.mjs";
 const name="sephora_settings_test_"+crypto.randomBytes(8).toString("hex");
 const url=new URL(process.env.DATABASE_URL),adminUrl=new URL(url);adminUrl.pathname="/postgres";url.pathname="/"+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}),pool=new pg.Pool({connectionString:url.href});
-let created=false,lib,server,checks=0;
+let created=false,lib,server, media,checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log("PASS "+label);};
 const singletons=["display_state","monitor_access","email_alert_settings","whatsapp_alert_settings"];
 const key="a".repeat(64),foreignKey="b".repeat(64);
 const hash=s=>crypto.createHash("sha256").update(s).digest("hex");
 const rows=async(t,where="",previousSchema=false)=>{
- const addedColumns={auth_user:["controller_client_ids"],email_alert_queue:["pending_recipients","accepted_recipients"]};
+ const addedColumns={
+  auth_user:["controller_client_ids"],
+  email_alert_queue:["pending_recipients","accepted_recipients"],
+  email_alert_settings:["recovery_enabled_at"],
+  whatsapp_alert_settings:["recovery_enabled_at"],
+ };
  const ignored=previousSchema?addedColumns[t]??[]:[];
  return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${t}" t ${where}`,[ignored])).rows.map(r=>JSON.stringify(r.row)).sort();
 };
@@ -81,7 +87,8 @@ try{
  await pool.query("INSERT INTO client_memberships(client_id,user_id,role) VALUES('sephora','user','admin')");
  const password="Settings-fixture-password-2026!";await pool.query("UPDATE auth_account SET password=$1 WHERE user_id='user'",[await lib.hashPassword(password)]);
  const probe=net.createServer();await new Promise(r=>probe.listen(0,"127.0.0.1",r));const port=probe.address().port;await new Promise(r=>probe.close(r));const origin=`http://127.0.0.1:${port}`;
- server=spawn(process.execPath,[path.resolve(".next/standalone/server.js")],{windowsHide:true,stdio:"ignore",env:{...process.env,COMPLAINT_ALERTS_ENABLED:"false",HOSTNAME:"127.0.0.1",PORT:String(port),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:"",AUTH_SECRET:crypto.randomBytes(48).toString("hex"),EMAIL_ALERT_WORKER_DISABLED:"true",WHATSAPP_ALERT_WORKER_DISABLED:"true",PREVIEW_WORKER_DISABLED:"true"}});
+ media = await createTestMediaStorage();
+ server=spawn(process.execPath,[path.resolve(".next/standalone/server.js")],{windowsHide:true,stdio:"ignore",env:{...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:"false",HOSTNAME:"127.0.0.1",PORT:String(port),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:"",AUTH_SECRET:crypto.randomBytes(48).toString("hex"),EMAIL_ALERT_WORKER_DISABLED:"true",WHATSAPP_ALERT_WORKER_DISABLED:"true",PREVIEW_WORKER_DISABLED:"true"}});
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+"/api/health")).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,200));}check(ready,"production server recognizes client settings migration");
  const login=await fetch(origin+"/api/auth/sign-in/email",{method:"POST",headers:{Origin:origin,"Content-Type":"application/json"},body:JSON.stringify({email:"admin@example.test",password})});check(login.ok,"existing admin can sign in");const cookie=login.headers.getSetCookie().map(x=>x.split(";")[0]).join("; ");
  const request=(route,body,headers={})=>fetch(origin+route,{method:body?"POST":"GET",headers:{Cookie:cookie,Origin:origin,...(body?{"Content-Type":"application/json"}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
@@ -131,7 +138,7 @@ try{
   check(response.status===404,"another client's inventory lock does not block Sephora");
   await inventoryLocker.query("SELECT pg_advisory_unlock_all()");
   await pool.query("UPDATE entities SET live_url='https://app.onsign.tv/embed/fixture-token' WHERE id='screen'");
-  await pool.query("UPDATE preview_incident SET resolved_at=NULL,resolution_reason=NULL,source_fingerprint=$1 WHERE id='incident'",[hash("fixture-token")]);
+  await pool.query("UPDATE preview_incident SET resolved_at=NULL,resolution_reason=NULL,source_fingerprint=$1 WHERE id='incident'",[hash("obsolete-token")]);
   await inventoryLocker.query("SELECT pg_advisory_lock(724019,hashtext('sephora:screen'))");
   const tasks=[lib.recordPreviewResult({screenId:"screen",token:"fixture-token",received:true,checkedAt:Date.now()}),lib.reconcilePreviewInventory()];
   try{check(await waitForBlocked(724019,2)===2,"preview result and reconciliation workers share the same client/screen lock");}
@@ -144,6 +151,7 @@ try{
  console.log(checks+" client settings checks passed on disposable PostgreSQL.");
 }finally{
  if(server&&server.exitCode===null){const exit=once(server,"exit");server.kill();await exit;}
- if(lib)await lib.getPool().end();await pool.end();
+ await media?.dispose();
+ if(lib)await Promise.all([lib.getPool().end(),lib.getPool("sephora","alert-delivery").end()]);await pool.end();
  try{if(created)for(let attempt=0;;attempt++){try{await admin.query(`DROP DATABASE "${name}"`);break;}catch(e){if(e.code!=="55006"||attempt===25)throw e;await new Promise(r=>setTimeout(r,200));}}}finally{await admin.end();}
 }

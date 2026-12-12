@@ -11,25 +11,31 @@ The app now uses standard Next.js on Node.js and PostgreSQL. Cloudflare Workers,
 
 ## Prepare the database
 
-Create a database and a login owned by the application (use your own password):
+Have a PostgreSQL administrator create the database and separate migration and application logins. Use distinct private passwords.
 
 ```sql
-CREATE ROLE sephora LOGIN PASSWORD 'CHOOSE_A_STRONG_PRIVATE_PASSWORD';
-CREATE DATABASE sephora OWNER sephora;
+CREATE ROLE sephora_migrator LOGIN CREATEROLE BYPASSRLS PASSWORD 'CHOOSE_A_STRONG_MIGRATION_PASSWORD';
+CREATE ROLE sephora LOGIN PASSWORD 'CHOOSE_A_STRONG_APPLICATION_PASSWORD';
+CREATE DATABASE sephora OWNER sephora_migrator;
 ```
 
-This role does not need superuser or CREATE DATABASE permissions in production. The isolated integration tests require a separate development role with CREATE DATABASE permission.
+The migration login owns the schema. It can create and grant restricted runtime roles starting with migration 0026. It needs `BYPASSRLS` because migrations and the database function that provisions new clients write to tables with forced row-level security. The application login only needs membership in the runtime roles it uses. Use a separate development login with `CREATEDB` for isolated integration tests.
 
 ## Configure and build
 
 1. Copy the project to a private directory such as `C:\Apps\Sephora`.
-2. Copy `deploy/server.env.example` to `.env.local`. Set the database URL, a fresh random AUTH_SECRET, and your HTTPS origin. URL-encode special characters in the database password. Use `DATABASE_SSL=true` with a properly trusted certificate for a remote database.
+2. Copy `deploy/server.env.example` to `.env.local`. Set the database URL for the application login (`sephora` in the example), a fresh random AUTH_SECRET, and your HTTPS origin. URL-encode special characters in database passwords. Use `DATABASE_SSL=true` with a properly trusted certificate for a remote database.
 3. Restrict the source directory, `.env.local`, backups, and logs to the service account and authorized IT administrators. Do not put these files in the IIS web root.
-4. In PowerShell, from the project directory:
+4. Run `npm ci` from the project directory. In a separate PowerShell session set `DATABASE_URL` for the migration login, run `npm run db:migrate`, and close that session. Keep the migration connection out of the service configuration.
+5. After migrations succeed, have the PostgreSQL administrator grant the application login its initial runtime role.
+
+```sql
+GRANT pixcom_sephora_runtime TO sephora;
+```
+
+6. Build and start the app from the project directory using the application configuration.
 
 ```powershell
-npm ci
-npm run db:migrate
 npm run build
 npm start
 ```
@@ -44,11 +50,13 @@ For per-client rate limits, configure the proxy to replace incoming X-Forwarded-
 
 Use HSTS on the HTTPS proxy after the domain and certificates have been verified. Forward request bodies and query strings unchanged. Check the login flow through the public domain before client rollout.
 
+Content Requests sends video uploads in PATCH requests of up to 4 MiB. The browser allows five minutes per request, including verification after the final chunk. Confirm the proxy accepts these requests and allows enough time for slow transfers and verification. During the approved rollout, upload and resume a representative large video through the HTTPS proxy.
+
 ## Existing data
 
 The local SQLite inventory and accounts have already been imported into a separate PostgreSQL database on port 55432. The original SQLite file remains untouched. The import copies inventory, groups, activity, display settings, user accounts, and password hashes. It deliberately does not copy login sessions or rate-limit counters.
 
-For another SQLite/D1 export, first obtain a consistent SQLite database file, migrate an empty PostgreSQL destination, then run:
+For another SQLite/D1 export, obtain a consistent SQLite file and migrate an empty PostgreSQL destination. Open a separate PowerShell session and set `DATABASE_URL` to the same migration login with `BYPASSRLS` used for `npm run db:migrate`. Run the import from the project directory, then close that session.
 
 ```powershell
 npm run db:import -- 'C:\PrivateBackups\sephora.sqlite'
@@ -64,7 +72,7 @@ node scripts/create-bootstrap.mjs admin@company.com https://screens.company.com
 
 This writes private configuration and a setup URL under `.server-runtime`. Copy its AUTH settings into `.env.local`, restart the app, open the private URL, and choose your password. The link expires after 24 hours and works once. No real mailbox or email verification is needed. After setup, remove AUTH_BOOTSTRAP_HASH and AUTH_BOOTSTRAP_EXPIRES and delete the private setup files. Do not regenerate AUTH_SECRET casually; it signs out sessions.
 
-Admin creates Admin and Controller accounts in Users. Staff sessions have no application timeout on trusted team computers; sign-out, account changes, password resets and revocation invalidate them. Browser cookie retention can still require signing in again. See AUTHENTICATION.md for the session policy. OnSign uses the private monitor link from Settings without a login. The role retirement migration disables legacy wall accounts and revokes their sessions, preserving account records and history.
+An All clients Admin creates Admin, Controller and Client Uploader accounts in Users. Assign each Client Uploader at least one client. Sign-out, account changes, password resets and revocation invalidate sessions. Browser cookie retention can still require signing in again. See AUTHENTICATION.md for the session policy. OnSign uses the private monitor link from Settings without a login. The role retirement migration disables legacy wall accounts and revokes their sessions, preserving account records and history.
 
 ## Backups and verification
 
@@ -90,15 +98,29 @@ accounts and inventory there. Schedule daily backups, keep an off-server copy,
 and test restoration regularly. Apply database migrations before starting each
 new app release. Keep the previous build and a database backup for rollback.
 
-Keep private screen and location images in durable folders writable only by the service account and authorized administrators. Set absolute `SCREEN_PHOTO_DIR` and `LOCATION_PHOTO_DIR` paths outside the replaceable application directory. Stop the application while backing up these folders together with PostgreSQL; a database backup alone does not contain photo bytes. Restore both the database and photo folders together.
+Before starting this release, run `npm run db:migrate` with the migration login
+to apply all pending migrations in order. This build requires migrations through
+`0061_archive_workspace_health.sql`, including `0060_content_media_folders.sql`
+for Media Library folders. Migration `0058_copied_content_storage_health.sql`
+checks videos with interrupted archive copies. Migration
+`0059_complaint_alert_receipt_time.sql` lets a connected complaint wall resume
+when restoring an older database invalidates its cursor.
+
+Keep private screen photos, location photos, and uploaded videos in durable folders writable only by the service account and authorized administrators. Set absolute `SCREEN_PHOTO_DIR`, `LOCATION_PHOTO_DIR`, and `CONTENT_VIDEO_DIR` paths outside the replaceable application directory. After verifying that the intended active video volume is mounted, create an empty regular file named `.content-video-active` in the configured video folder. Do this once for existing folders as well as new ones. Readiness and video writes require this file on the mounted volume. Stop the application and its workers before taking a matched backup of PostgreSQL and all three folders. Include the whole video folder, including its marker, original MP4s, and incomplete uploads.
+
+Set `CONTENT_VIDEO_ARCHIVE_DIR` to an absolute private folder on a separate persistent volume when enabling video archiving. The folder must be disjoint from the active video folder and support hard links within a directory, such as on NTFS or ext4. After mounting the volume, create the archive directory and an empty regular file named `.content-video-archive` inside it. Existing archives need this marker before starting the updated server. Include the marker and archive folder in every matched backup.
+
+Restore the database and folders from the same backup into an isolated environment. Point the storage settings at the restored copies and confirm the service account can read and write them. Preview and download samples of active and archived videos through the original requests. Compare the downloads' sizes and SHA-256 hashes with the originals. Resume an incomplete upload with its original file if the backup contains one. During the approved rollout, verify `/api/health` and download an archived original through its historical request. Health checks the active storage path and opens a recorded active file per workspace with active media. If archiving is configured or any workspace has an archive record, health checks the archive volume and tests hard-link publication in existing workspace directories. Workspaces with archive records must have their archive directory. The sample downloads verify restored video bytes. Archive copy and explicit archive verification can take several minutes on slower volumes. If a reverse proxy times out, check Media Library before retrying the same video. For older archives without a recorded checksum, use a verified backup to confirm the original.
 
 `/api/health` verifies authentication configuration, database access and required feature tables, including Hardware, Notes, Location photos and Remote access. It returns 503 when these checks fail and exposes no credentials or inventory. Monitor it and the Windows service logs.
 
 Stop old app and email worker processes before applying `0043_email_alert_recipient_progress.sql` and starting the new build. If you roll back after the new build processes automatic email, start the older build with `EMAIL_ALERT_WORKER_DISABLED=true` until pending deliveries with recipient progress have been reconciled. Older workers can resend those alerts to recipients who already received them.
 
+Keep `0055_cms_request_rollback_guard.sql` applied during an application-only rollback. The preceding build can view CMS updates and download existing finalized reports. The database rejects its edits that would remove request attachments or notes, change linked playback dates, or edit withdrawn records. Use the current build to finalize new reports for linked requests. For a database rollback, restore the database and private video folders from the same backup.
+
 ### Initial Shared Locations import
 
-Use the reviewed private JSON plan with the production import command. First test the command against a restored copy. During the approved release window, stop the app and workers, take a matched database and photo backup, and apply migrations `0041` through `0043` before importing. Use a separate shell with `SHARED_GEOGRAPHY_IMPORT_URL` set to the privileged migration connection. Set `SHARED_GEOGRAPHY_IMPORT_SSL=true` if the connection requires TLS. Keep the plan and credentials in protected storage.
+Use the reviewed private JSON plan with the production import command. First test the command against a restored copy. During the approved release window, stop the app and workers, take a matched database and private storage backup, and apply migrations `0041` through `0043` before importing. Use a separate shell with `SHARED_GEOGRAPHY_IMPORT_URL` set to the privileged migration connection. Set `SHARED_GEOGRAPHY_IMPORT_SSL=true` if the connection requires TLS. Keep the plan and credentials in protected storage.
 
 ```powershell
 node scripts/import-shared-geography.mjs --plan 'C:\PrivateBackups\shared-geography-rehearsal.json' --database sephora
@@ -115,9 +137,9 @@ For OnSign playback without login, apply the new monitor_access migration before
 
 ## Other hosting
 
-The same source works on Linux Node.js servers and hosts that support Node.js plus PostgreSQL. The Dockerfile builds a standalone container without embedding environment secrets. Supply runtime environment variables and a reachable PostgreSQL database, run migrations, and put HTTPS in front. Static-only web hosting is insufficient. The Docker image and Windows IIS/service configuration are supplied deployment options; the local verification uses native Node.js and a PostgreSQL container.
+The same source works on Linux Node.js servers and hosts that support Node.js plus PostgreSQL. The Dockerfile builds a standalone container without embedding environment secrets. Run `node scripts/migrate-postgres.mjs` in a one-off container with the migration connection before starting the application container. Give the application container its own database login and runtime environment variables, and put HTTPS in front. Static-only web hosting is insufficient.
 
-For Docker deployments, mount a persistent volume at `/app/uploads` (owned by the container's `node` user), or configure and mount both absolute photo folders. Private uploads are excluded from the build context. Container replacement without persistent storage loses photo files. Back up the volume together with PostgreSQL.
+For Docker deployments, mount a persistent volume at `/app/uploads` (owned by the container's `node` user). The image uses `/app/uploads/content-videos` when `CONTENT_VIDEO_DIR` is unset or blank. Create that directory and its `.content-video-active` file on the persistent volume before startup. If you use separate volumes, mount all three persistent directories and set `SCREEN_PHOTO_DIR`, `LOCATION_PHOTO_DIR` and `CONTENT_VIDEO_DIR` to their absolute paths inside the container. Mount a separate persistent volume for `CONTENT_VIDEO_ARCHIVE_DIR` when enabled. Private uploads are excluded from the build context. Back up every volume together with PostgreSQL, including complete videos, unfinished upload files and archived originals.
 
 ## Verification record — 8 October 2026
 
@@ -215,14 +237,19 @@ a DBA must grant each provisioned role to that login as well. Keep migration/DBA
 credentials private. Migrations 0029/0030 add bounded Admin client creation. Manual operator
 provisioning remains available. Account roles govern all active clients.
 
-`pg_dump` does not include cluster roles. Before restoring into another cluster,
+`pg_dump` leaves cluster roles to the DBA. Before restoring into another cluster,
 provision the same runtime roles or arrange a DBA-managed restore/provisioning plan.
-Restart all processes after configuration changes. Each active client has its own
-pool (maximum `DATABASE_POOL_SIZE`, default 10) and preview/alert workers; provision
-PostgreSQL connections and external-provider capacity accordingly. Other clients
-never inherit Sephora provider credentials. Existing Sephora public monitor links
-retain their format; new client monitor links carry a client ID plus a secret in
-the URL fragment.
+Apply migration `0054_archive_health_restore.sql` before taking a backup intended
+for a cluster with a different migration owner.
+
+Restart all processes after configuration changes. Each application instance can
+open up to `DATABASE_POOL_SIZE` application connections per client, with a default
+of 10. On demand, it can open up to three alert delivery connections, one monitor
+history connection, and two archive connections per client, plus two shared
+worker discovery connections. Size PostgreSQL for the number of instances and
+active clients. Other clients never inherit Sephora provider credentials. Existing
+Sephora public monitor links retain their format. New client monitor links carry
+a client ID plus a secret in the URL fragment.
 
 
 ## Shared client access and common monitor: migration 0030

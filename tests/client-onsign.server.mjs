@@ -8,13 +8,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 const name = "sephora_onsign_settings_" + crypto.randomBytes(8).toString("hex");
 const envClient = "client-env-" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
 const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + name;
 const admin = new pg.Pool({ connectionString: adminUrl.href }), pool = new pg.Pool({ connectionString: testUrl.href });
-let server, created = false, checks = 0, logs = "";
+let server, media, created = false, checks = 0, logs = "";
 const check = (condition, label) => { assert.ok(condition, label); checks++; console.log("PASS " + label); };
 try {
   await admin.query('CREATE DATABASE "' + name + '"'); created = true;
@@ -25,8 +26,9 @@ try {
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0,"127.0.0.1",resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex"), password = "OnSign-Settings-Fixture-2026!";
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, ["--require", path.resolve("tests/fixtures/client-onsign-preload.cjs"), path.resolve(".next/standalone/server.js")], {
-    windowsHide: true, stdio: ["ignore","pipe","pipe"], env: { ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT:String(port), HOSTNAME:"127.0.0.1", DATABASE_URL:testUrl.href,
+    windowsHide: true, stdio: ["ignore","pipe","pipe"], env: { ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT:String(port), HOSTNAME:"127.0.0.1", DATABASE_URL:testUrl.href,
       AUTH_URL:origin, AUTH_ADDITIONAL_ORIGINS:"", AUTH_SECRET:crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL:"settings@example.test",
       AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),
       PIXCOM_CLIENT_INTEGRATIONS:JSON.stringify({[envClient]:{onsign:{token:"new-secret",organizationId:"other-org"}}}), ONSIGN_API_TOKEN:"legacy-secret", ONSIGN_ORGANIZATION_ID:"sephora-org",
@@ -186,6 +188,7 @@ try {
   console.log(checks+" client OnSign settings integration checks passed.");
 } finally {
   if(server&&server.exitCode===null){const exit=once(server,"exit");server.kill();await exit;}
+  await media?.dispose();
   const roles=created?(await pool.query("SELECT id FROM clients WHERE id LIKE 'client-%'")).rows.map(c=>"pixcom_client_"+crypto.createHash("md5").update(c.id).digest("hex")):[];
   await closeTestPool(pool); if(created)await admin.query('DROP DATABASE "'+name+'" WITH (FORCE)');
   for(const role of roles)await admin.query('DROP ROLE IF EXISTS "'+role+'"');

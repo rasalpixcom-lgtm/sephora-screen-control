@@ -3,10 +3,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import fs from "node:fs";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 const root = process.cwd();
 const databaseName = "sephora_activity_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
@@ -29,22 +31,23 @@ const origin = "http://" + testHost + ":" + port;
 const aliasOrigin = "http://localhost:" + port;
 const token = crypto.randomBytes(32).toString("hex");
 const password = crypto.randomBytes(24).toString("base64url");
-const serverEnv = {...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT:String(port), HOSTNAME:"0.0.0.0", ALLOW_LAN_HTTP:process.env.TEST_LAN_IP ? "true" : "false", DATABASE_URL:testUrl.toString(), AUTH_URL:origin, AUTH_ADDITIONAL_ORIGINS:aliasOrigin, AUTH_SECRET:crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL:"admin@example.test", AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000), TRUST_PROXY:"true"};
-let server = spawn(process.execPath, [path.join(root, ".next/standalone/server.js")], { cwd:root, env:serverEnv, stdio:["ignore","pipe","pipe"] });
-let logs = "";
-server.stdout.on("data", data => { logs += data; }); server.stderr.on("data", data => { logs += data; });
-let ready = false;
-for (let attempt=0; attempt<60; attempt++) {
-  try { if ((await fetch(origin+"/api/health")).status === 200) { ready=true; break; } } catch {}
-  if (server.exitCode !== null) break;
-  await new Promise(resolve => setTimeout(resolve, 500));
-}
-if (!ready) { server.kill(); await pool.end(); await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)'); await adminPool.end(); throw new Error("Test server failed to start: "+logs.slice(-2000)); }
+let server, media, logs = "";
 let checks = 0;
 function check(condition, name) { assert.ok(condition, name); checks++; console.log(`PASS ${name}`); }
 async function request(route, body, cookie = "", extra = {}) { return fetch(origin + route, { method: body === undefined ? "GET" : "POST", headers: { Origin: origin, "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: "manual" }); }
 async function login(email, pw = password, ip = "192.0.2.10") { const response = await request("/api/auth/sign-in/email", { email, password: pw }, "", { "x-forwarded-for": ip }); const cookie = response.headers.getSetCookie().map((c) => c.split(";")[0]).join("; "); return { response, cookie }; }
 try {
+  media = await createTestMediaStorage();
+  const serverEnv = {...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT:String(port), HOSTNAME:"0.0.0.0", ALLOW_LAN_HTTP:process.env.TEST_LAN_IP ? "true" : "false", DATABASE_URL:testUrl.toString(), AUTH_URL:origin, AUTH_ADDITIONAL_ORIGINS:aliasOrigin, AUTH_SECRET:crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL:"admin@example.test", AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000), TRUST_PROXY:"true"};
+  server = spawn(process.execPath, [path.join(root, ".next/standalone/server.js")], { cwd:root, env:serverEnv, stdio:["ignore","pipe","pipe"] });
+  server.stdout.on("data", data => { logs += data; }); server.stderr.on("data", data => { logs += data; });
+  let ready = false;
+  for (let attempt=0; attempt<60; attempt++) {
+    try { if ((await fetch(origin+"/api/health")).status === 200) { ready=true; break; } } catch {}
+    if (server.exitCode !== null) break;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  if (!ready) throw new Error("Test server failed to start: "+logs.slice(-2000));
   check((await request("/api/activity")).status === 401, "anonymous history is blocked");
   check((await request("/api/activate", {token,password})).status === 200, "test Admin activates");
   const admin = await login("admin@example.test");
@@ -166,8 +169,12 @@ try {
     fs.rmSync(".server-runtime/activity-fixture.json",{force:true});
     fs.rmSync(".server-runtime/activity-resume",{force:true});
   }
-  server.kill();
-  if (server.exitCode === null) await new Promise(resolve => server.once("exit", resolve));
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const exit = once(server, "exit");
+    server.kill();
+    await exit;
+  }
+  await media?.dispose();
   await pool.end();
   await adminPool.query('DROP DATABASE "' + databaseName + '" WITH (FORCE)');
   await adminPool.end();

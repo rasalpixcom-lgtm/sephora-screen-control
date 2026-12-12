@@ -4,7 +4,8 @@ import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-wo
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser, requireWorkspaceAdminWriter, sameOrigin } from "@/lib/auth";
 import { database, type ServerDatabase } from "@/lib/database";
-import { cmsId, parseCmsPayload, type CmsPayload } from "@/lib/cms-support";
+import { cmsId, parseCmsPayload, restoreCmsPlaybackPeriod, sameCmsPlaybackPeriod, type CmsPayload } from "@/lib/cms-support";
+import { loadLinkedRequestDetails, type LinkedRequestDetails } from "@/lib/cms-support-server";
 import { RequestError, requestFailure } from "@/lib/request";
 import { normalizePrivatePhoto } from "@/lib/screen-photo";
 import { cmsPlaybackDay, cmsPlaybackStatuses } from "@/lib/cms-playback-status";
@@ -16,9 +17,12 @@ type RecordRow = { id: string; version: string; payload: CmsPayload; hasImage: b
 type Row = RecordRow & { image: Buffer | null };
 const recordColumns = 'id, version, payload, image IS NOT NULL AS "hasImage", created_at AS "createdAt", updated_at AS "updatedAt", updated_by AS "updatedBy"';
 const select = `SELECT ${recordColumns}, image FROM cms_updates`;
-async function recordDetails(db: ServerDatabase, record: RecordRow) {
-  const reports = await db.prepare('SELECT id, revision, created_at AS "createdAt", created_by AS "createdBy" FROM cms_reports WHERE update_id = ? ORDER BY revision DESC').bind(record.id).all();
-  return { ...record, reports: reports.results };
+async function recordDetails(db: ServerDatabase, record: RecordRow, savedLinkedDetails?: LinkedRequestDetails) {
+  const [reports, linkedDetails] = await Promise.all([
+    db.prepare('SELECT id, revision, created_at AS "createdAt", created_by AS "createdBy" FROM cms_reports WHERE update_id = ? ORDER BY revision DESC').bind(record.id).all(),
+    savedLinkedDetails ?? loadLinkedRequestDetails(db, record.id),
+  ]);
+  return { ...record, reports: reports.results, ...(linkedDetails.linkedScreenIds.length ? linkedDetails : {}) };
 }
 function createRecordId(clientId: string, userId: string, key: string) {
   const hash = createHash("sha256").update(JSON.stringify([clientId, userId, key])).digest("hex");
@@ -30,27 +34,51 @@ async function authorize(request: NextRequest) {
   if (user.role !== "admin") throw new RequestError("Admin access required.", 403);
   return user;
 }
+// At 500 rows, multibyte remarks and escaped IDs can exceed 512 KB on their own.
+const maxCmsMetadataBytes = 2 * 1024 * 1024;
+const maxCmsImageBytes = 5 * 1024 * 1024;
+const maxCmsMultipartBytes = maxCmsMetadataBytes + maxCmsImageBytes + 16 * 1024;
+const maxCmsDrainBytes = 32 * 1024 * 1024;
+
 async function readMutation(request: NextRequest) {
+  const type = request.headers.get("content-type") || "";
+  const multipart = type.toLowerCase().startsWith("multipart/form-data;");
+  if (!multipart && type.split(";")[0].trim().toLowerCase() !== "application/json") {
+    throw new RequestError("Send JSON or a content image upload.", 415);
+  }
+  const limit = multipart ? maxCmsMultipartBytes : maxCmsMetadataBytes;
+  const tooLarge = () => new RequestError(multipart ? "Upload is too large." : "Content details are too large.", 413);
   const reader = request.body?.getReader();
   if (!reader) throw new RequestError("Enter content details.");
-  const chunks: Uint8Array[] = []; let length = 0;
-  try { while (true) { const { done, value } = await reader.read(); if (done) break; length += value.byteLength; if (length > 6 * 1024 * 1024) { await reader.cancel(); throw new RequestError("Upload is too large.", 413); } chunks.push(value); } } finally { reader.releaseLock(); }
-  const type = request.headers.get("content-type") || "";
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > maxCmsDrainBytes) throw tooLarge();
+      // Drain ordinary oversize uploads without retaining them so the client can read the 413.
+      if (length <= limit) chunks.push(value);
+      else chunks.length = 0;
+    }
+  } finally { reader.releaseLock(); }
+  if (length > limit) throw tooLarge();
   let raw: string, image: File | null = null;
-  if (type.toLowerCase().startsWith("multipart/form-data;")) {
+  if (multipart) {
     let form: FormData;
     try { form = await new Response(Buffer.concat(chunks), { headers: { "Content-Type": type } }).formData(); } catch { throw new RequestError("Invalid content upload."); }
     if (Array.from(form.keys()).some(key => !["metadata", "image"].includes(key)) || form.getAll("metadata").length !== 1 || form.getAll("image").length > 1 || typeof form.get("metadata") !== "string") throw new RequestError("Send one image and content details.");
     raw = form.get("metadata") as string;
     const file = form.get("image"); if (file !== null && !(file instanceof File)) throw new RequestError("Choose a content image.");
-    image = file as File | null;
-  } else if (type.split(";")[0].trim() === "application/json") raw = Buffer.concat(chunks).toString("utf8");
-  else throw new RequestError("Send JSON or a content image upload.", 415);
-  if (Buffer.byteLength(raw) > 512000) throw new RequestError("Content details are too large.", 413);
+    if (file && file.size > maxCmsImageBytes) throw new RequestError("Choose an image up to 5 MB.", 413);
+    image = file;
+  } else raw = Buffer.concat(chunks).toString("utf8");
+  if (Buffer.byteLength(raw) > maxCmsMetadataBytes) throw new RequestError("Content details are too large.", 413);
   let body: Record<string, unknown>;
   try { body = JSON.parse(raw); } catch { throw new RequestError("Invalid content details."); }
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError("Invalid content details.");
-  return { body, image };
+  return { body, image, raw };
 }
 async function GETHandler(request: NextRequest) {
   try {
@@ -69,23 +97,27 @@ async function GETHandler(request: NextRequest) {
     }
     const search = params.get("search") || "", country = params.get("country") || "", location = params.get("location") || "", status = params.get("status") || "", start = params.get("start") || "", end = params.get("end") || "";
     const playbackStatus = params.get("playbackStatus") || "", today = cmsPlaybackDay();
-    const periodStatus = "CASE WHEN payload->>'playbackStart' > ? THEN 'Upcoming' WHEN payload->>'playbackEnd' < ? THEN 'Expired' ELSE 'Active' END";
+    const periodStatus = "CASE WHEN payload->>'withdrawn' = 'true' THEN 'Withdrawn' WHEN payload->>'playbackStart' > ? THEN 'Upcoming' WHEN payload->>'playbackEnd' < ? THEN 'Expired' ELSE 'Active' END";
     const page = Number(params.get("page") || 1);
     if ((playbackStatus !== "" && !cmsPlaybackStatuses.some(value => value === playbackStatus)) || search.length > 160 || country.length > 200 || location.length > 200 || !["", "Scheduled", "Pending", "Failed", "Not required"].includes(status) || !Number.isInteger(page) || page < 1 || page > 100000 || [start, end].some(day => day && (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day)) || (start && end && start > end)) throw new RequestError("Invalid content filters.");
     const where = " WHERE (strpos(lower(concat(payload->>'contentName',' ',payload->>'campaignName',' ',payload->>'category')), lower(?)) > 0) AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'screens') AS s WHERE (? = '' OR s->>'country' = ?) AND (? = '' OR s->>'location' = ?) AND (? = '' OR s->>'scheduling' = ?)) AND (? = '' OR payload->>'playbackEnd' >= ?) AND (? = '' OR payload->>'playbackStart' <= ?)" + ` AND (? = '' OR (${periodStatus}) = ?)`;
     const values = [search, country, country, location, location, status, status, start, start, end, end, playbackStatus, today, today, playbackStatus];
-    const count = await db.prepare("SELECT count(*)::int AS total FROM cms_updates" + where).bind(...values).first<{ total: number }>();
-    const list = await db.prepare(`SELECT id, version, ${periodStatus} AS "playbackStatus", payload->>'contentName' AS "contentName", payload->>'campaignName' AS "campaignName", payload->>'category' AS category, payload->>'playbackStart' AS "playbackStart", payload->>'playbackEnd' AS "playbackEnd", jsonb_array_length(payload->'screens') AS screens, (SELECT count(*)::int FROM jsonb_array_elements(payload->'screens') AS s WHERE s->>'scheduling' = 'Scheduled') AS scheduled, updated_at AS "updatedAt", (SELECT count(*)::int FROM cms_reports WHERE update_id = cms_updates.id) AS reports FROM cms_updates` + where + " ORDER BY updated_at DESC, id LIMIT 25 OFFSET ?").bind(today, today, ...values, (page - 1) * 25).all();
-    const countries = await db.prepare("SELECT DISTINCT s->>'country' AS name FROM cms_updates, jsonb_array_elements(payload->'screens') AS s ORDER BY name").all();
-    const locations = await db.prepare("SELECT DISTINCT s->>'location' AS name FROM cms_updates, jsonb_array_elements(payload->'screens') AS s WHERE (? = '' OR s->>'country' = ?) ORDER BY name").bind(country, country).all();
-    return reply({ updates: list.results, total: count?.total || 0, countries: countries.results.map(row => row.name), locations: locations.results.map(row => row.name) });
+    return await db.transaction(async snapshot => {
+      // Keep the count, rows, and filter options on one database snapshot.
+      await snapshot.prepare("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").run();
+      const count = await snapshot.prepare("SELECT count(*)::int AS total FROM cms_updates" + where).bind(...values).first<{ total: number }>();
+      const list = await snapshot.prepare(`SELECT id, version, ${periodStatus} AS "playbackStatus", payload->>'contentName' AS "contentName", payload->>'campaignName' AS "campaignName", payload->>'category' AS category, payload->>'playbackStart' AS "playbackStart", payload->>'playbackEnd' AS "playbackEnd", jsonb_array_length(payload->'screens') AS screens, (SELECT count(*)::int FROM jsonb_array_elements(payload->'screens') AS s WHERE s->>'scheduling' = 'Scheduled') AS scheduled, updated_at AS "updatedAt", (SELECT count(*)::int FROM cms_reports WHERE update_id = cms_updates.id) AS reports FROM cms_updates` + where + " ORDER BY updated_at DESC, id LIMIT 25 OFFSET ?").bind(today, today, ...values, (page - 1) * 25).all();
+      const countries = await snapshot.prepare("SELECT DISTINCT s->>'country' AS name FROM cms_updates, jsonb_array_elements(payload->'screens') AS s ORDER BY name").all();
+      const locations = await snapshot.prepare("SELECT DISTINCT s->>'location' AS name FROM cms_updates, jsonb_array_elements(payload->'screens') AS s WHERE (? = '' OR s->>'country' = ?) ORDER BY name").bind(country, country).all();
+      return reply({ updates: list.results, total: count?.total || 0, countries: countries.results.map(row => row.name), locations: locations.results.map(row => row.name) });
+    });
   } catch (error) { return requestFailure(error); }
 }
 async function POSTHandler(request: NextRequest) {
   if (!sameOrigin(request)) return reply({ error: "Invalid request origin." }, 403);
   try {
     const { user, lock } = await requireWorkspaceAdminWriter(request.headers);
-    const { body, image } = await readMutation(request);
+    const { body, image, raw } = await readMutation(request);
     const create = body.action === "create", finalize = body.action === "finalize";
     if (typeof body.action !== "string" || !["create", "update", "finalize"].includes(body.action)) throw new RequestError("Choose a valid content action.");
     if (!create && (!cmsId(body.id) || !cmsId(body.version))) throw new RequestError("Refresh this update before editing.");
@@ -93,20 +125,43 @@ async function POSTHandler(request: NextRequest) {
     if (createKey !== undefined && (!create || typeof createKey !== "string" || createKey.length !== 32 || !/^[a-f0-9]+$/.test(createKey))) {
       throw new RequestError("Invalid new update reference.");
     }
+    const updateKey = body.updateKey;
+    if (updateKey !== undefined && (body.action !== "update" || typeof updateKey !== "string" || updateKey.length !== 32 || !/^[a-f0-9]+$/.test(updateKey))) {
+      throw new RequestError("Invalid CMS edit reference.");
+    }
     const id = create
       ? typeof createKey === "string" ? createRecordId(activeClientId(), user.id, createKey) : crypto.randomUUID()
       : body.id;
     const imageAction = body.imageAction ?? "keep";
     if (typeof imageAction !== "string" || !["keep", "remove", "replace"].includes(imageAction) || (imageAction === "replace") !== Boolean(image) || (finalize && image)) throw new RequestError("Choose a valid content image change.");
     const prepared = image ? (await normalizePrivatePhoto(image)).full : null;
-    if (prepared && prepared.length > 5 * 1024 * 1024) throw new RequestError("Choose a smaller content image.", 413);
+    if (prepared && prepared.length > maxCmsImageBytes) throw new RequestError("Choose a smaller content image.", 413);
+    // Derive the committed version from the exact edit so an interrupted response can be replayed safely.
+    const editVersion = typeof updateKey === "string" ? createRecordId(activeClientId(), user.id, JSON.stringify([
+      "edit", raw,
+      image ? createHash("sha256").update(Buffer.from(await image.arrayBuffer())).digest("hex") : null,
+    ])) : undefined;
     return await database().transaction(async db => {
       await db.prepare(inventoryLockSql()).run();
       const previous = await db.prepare(select + " WHERE id = ? FOR UPDATE").bind(id).first<Row>();
       if (!create && !previous) throw new RequestError("Content update not found.", 404);
-      if (!create && previous && previous.version !== body.version) throw new RequestError("This update changed elsewhere. Reopen it before editing.", 409);
+      if (previous?.payload.withdrawn) throw new RequestError("This CMS draft was withdrawn when its request was returned for correction.", 409);
+      if (!create && previous && previous.version !== body.version) {
+        if (previous.version !== editVersion) throw new RequestError("This update changed elsewhere. Reopen it before editing.", 409);
+        await lock(db);
+        const record = { ...previous, image: undefined };
+        return reply({ id, version: record.version, record: await recordDetails(db, record) });
+      }
+      const linkedDetails = !create && previous ? await loadLinkedRequestDetails(db, previous.id) : undefined;
+      const linkedPlaybackPeriod = linkedDetails?.linkedPlaybackPeriod;
+      if (linkedDetails?.linkedScreenIds.length && !linkedPlaybackPeriod) {
+        throw new RequestError("Linked client requests have conflicting playback dates.", 409);
+      }
       const now = new Date().toISOString();
       if (finalize) {
+        if (linkedPlaybackPeriod && !sameCmsPlaybackPeriod(previous!.payload, linkedPlaybackPeriod)) {
+          throw new RequestError("Restore the client's playback dates before finalizing this update.", 409);
+        }
         const old = await db.prepare("SELECT id FROM cms_reports WHERE update_id = ? AND source_version = ?").bind(previous!.id, previous!.version).first<{ id: string }>();
         if (old) {
           await lock(db);
@@ -117,6 +172,7 @@ async function POSTHandler(request: NextRequest) {
         const pdf = await renderCmsPdf(previous!.payload, previous!.image, `CMS-${previous!.id.slice(0, 8).toUpperCase()} / R${revision}`, now);
         if (pdf.length > 10 * 1024 * 1024) throw new RequestError("Report is too large. Use a smaller content image.", 413);
         await lock(db);
+        await db.prepare("SELECT pg_catalog.set_config('pixcom.cms_request_report', 'validated', true)").run();
         await db.prepare("INSERT INTO cms_reports (id, update_id, revision, source_version, pdf, created_by) VALUES (?, ?, ?, ?, ?, ?)").bind(reportId, previous!.id, revision, previous!.version, pdf, user.email).run();
         await db.prepare("INSERT INTO activity_log (id, action, entity_type, entity_id, entity_name, actor, created_at) VALUES (?, 'finalized CMS report', 'cms', ?, ?, ?, ?)").bind(crypto.randomUUID(), previous!.id, previous!.payload.contentName, user.email, now).run();
         return reply({ reportId });
@@ -124,6 +180,19 @@ async function POSTHandler(request: NextRequest) {
       const inventory = await db.prepare('SELECT id, type, name, parent_id AS "parentId" FROM entities').all<{ id: string; type: string; name: string; parentId: string | null }>();
       let payload: CmsPayload;
       try { payload = parseCmsPayload(body.payload, inventory.results, previous?.payload); } catch (error) { throw new RequestError(error instanceof Error ? error.message : "Invalid content details."); }
+      if (linkedPlaybackPeriod && previous) {
+        if (!sameCmsPlaybackPeriod(payload, linkedPlaybackPeriod)) {
+          throw new RequestError("Keep the playback dates from the client request.", 409);
+        }
+        const previouslyPresent = new Set(previous.payload.screens.map(row => row.screenId));
+        const submittedScreenIds = new Set(payload.screens.map(row => row.screenId));
+        if (linkedDetails?.linkedScreenIds.some(screenId => previouslyPresent.has(screenId) && !submittedScreenIds.has(screenId))) {
+          throw new RequestError("Keep the screens linked to the client request in this update.", 409);
+        }
+        if (!sameCmsPlaybackPeriod(previous.payload, linkedPlaybackPeriod)) {
+          payload = restoreCmsPlaybackPeriod(payload, linkedPlaybackPeriod);
+        }
+      }
       const bytes = imageAction === "replace" ? prepared : !create && imageAction === "keep" ? previous?.image ?? null : null;
       await lock(db);
       if (create && previous) {
@@ -134,13 +203,13 @@ async function POSTHandler(request: NextRequest) {
         }
         return reply({ id, version: record.version, record: await recordDetails(db, record) });
       }
-      const version = crypto.randomUUID();
+      const version = editVersion ?? crypto.randomUUID();
       const saved = create
         ? await db.prepare(`INSERT INTO cms_updates (id, version, payload, image, updated_by) VALUES (?, ?, ?::jsonb, ?, ?) RETURNING ${recordColumns}`).bind(id, version, JSON.stringify(payload), bytes, user.email).first<RecordRow>()
         : await db.prepare(`UPDATE cms_updates SET version = ?, payload = ?::jsonb, image = ?, updated_at = ?, updated_by = ? WHERE id = ? RETURNING ${recordColumns}`).bind(version, JSON.stringify(payload), bytes, now, user.email, id).first<RecordRow>();
       if (!saved) throw new RequestError("Content update not found.", 404);
       await db.prepare("INSERT INTO activity_log (id, action, entity_type, entity_id, entity_name, actor, created_at) VALUES (?, ?, 'cms', ?, ?, ?, ?)").bind(crypto.randomUUID(), create ? "created CMS update" : "updated CMS update", id, payload.contentName, user.email, now).run();
-      return reply({ id, version, record: await recordDetails(db, saved) });
+      return reply({ id, version, record: await recordDetails(db, saved, linkedDetails) });
     });
   } catch (error) { return requestFailure(error); }
 }

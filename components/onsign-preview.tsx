@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { startOnSignStream, type PreviewStatus, type PreviewFreshness } from "@/lib/onsign-stream";
 
-export default function OnSignPreview({ token, name, getFreshness, onUnavailableChange }: { token: string; name: string; getFreshness: (token: string) => PreviewFreshness; onUnavailableChange?: (unavailable: boolean) => void }) {
+export default function OnSignPreview({ screenId, token, name, getFreshness, onUnavailableChange }: { screenId: string; token: string; name: string; getFreshness: (screenId: string, token: string) => PreviewFreshness; onUnavailableChange?: (unavailable: boolean) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [status, setStatus] = useState<PreviewStatus>("connecting");
   const [stale, setStale] = useState(false);
@@ -12,7 +12,7 @@ export default function OnSignPreview({ token, name, getFreshness, onUnavailable
     let disposed = false, sequence = 0;
     const decoding = new Set<() => void>();
     const stream = startOnSignStream(token, {
-      freshness: getFreshness(token),
+      freshness: getFreshness(screenId, token),
       onStatus: next => { if (!disposed) setStatus(next); },
       onStale: next => { if (!disposed) setStale(next); },
       onFrame: (bytes, rotation, isCurrent) => new Promise<void>((resolve, reject) => {
@@ -56,7 +56,7 @@ export default function OnSignPreview({ token, name, getFreshness, onUnavailable
     window.addEventListener("online", resume);
     document.addEventListener("visibilitychange", visibility);
     return () => { disposed = true; stream.dispose(); for (const cancel of decoding) cancel(); window.removeEventListener("online", resume); document.removeEventListener("visibilitychange", visibility); };
-  }, [token, getFreshness]);
+  }, [screenId, token, getFreshness]);
   return <div className="onsign-preview" data-preview-status={status}>
     <canvas ref={canvas} aria-label={`${name} live preview`} role="img" aria-hidden={stale}/>
     {stale ? <div className="onsign-preview-alert" role="status" aria-label={`${name}: preview connection lost. Preview unavailable.`}>

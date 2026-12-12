@@ -1,43 +1,30 @@
 import { activeClientName } from "./client-workspace";
-import fs from "node:fs";
-import path from "node:path";
 import PDFDocument from "pdfkit";
 import sharp from "sharp";
-import { cmsVideoUrl, cmsTime, type CmsPayload } from "./cms-support";
+import { cmsSchedulingTimeLabel, cmsVideoUrl, cmsTime, type CmsPayload } from "./cms-support";
+import { createReportText, reportBodyFont } from "./report-text";
 
-export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, reference: string, generatedAt: string, draft = false, selection?: { description: string; total: number }): Promise<Buffer> {
+export type CmsPdfSelection = { description: string; total: number; schedulingTimeLabel: ReturnType<typeof cmsSchedulingTimeLabel> };
+
+export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, reference: string, generatedAt: string, draft = false, selection?: CmsPdfSelection): Promise<Buffer> {
   const jpeg = image ? await sharp(image).flatten({ background: "#ffffff" }).jpeg({ quality: 88 }).toBuffer() : null;
   const doc = new PDFDocument({ size: "A4", layout: "portrait", margins: { top: 36, right: 36, bottom: 42, left: 36 }, bufferPages: true, info: { Title: `CMS Upload Report - ${payload.contentName}`, Author: `${activeClientName()} Screen Control` } });
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => { doc.on("data", chunk => chunks.push(Buffer.from(chunk))); doc.on("end", () => resolve(Buffer.concat(chunks))); doc.on("error", reject); });
-  const font = [path.join(process.cwd(), "report-font.ttf"), path.join(process.cwd(), "node_modules/next/dist/compiled/@vercel/og/Geist-Regular.ttf"), path.join(process.cwd(), ".next/standalone/report-font.ttf")].find(file => fs.existsSync(file));
+  const font = reportBodyFont();
   if (font) doc.registerFont("Report", font);
   const regular = font ? "Report" : "Helvetica";
+  const reportText = createReportText(doc, { Report: font });
   const left = 36, width = doc.page.width - 72;
   const ink = "#222222", muted = "#606660", line = "#dce0dc";
   const statusNote = '* Note: "Scheduled" means content is uploaded and scheduled in the CMS. Offline devices must reconnect and download new content before playback. "Playback verified" means playback was checked by our support team.';
   // Measure wrapped lines explicitly so long names cannot escape their cells.
   function lines(value: string, available: number, size: number, face = regular) {
-    doc.font(face).fontSize(size);
-    const output: string[] = [];
-    for (const paragraph of value.split("\n")) {
-      let current = "";
-      for (const word of paragraph.split(/\s+/)) {
-        if (current && doc.widthOfString(current + " " + word) > available) { output.push(current); current = ""; }
-        for (const char of (current ? " " : "") + word) {
-          if (current && doc.widthOfString(current + char) > available) { output.push(current); current = ""; }
-          current += char;
-        }
-      }
-      output.push(current);
-    }
-    return output;
+    return reportText.wrap(value, available, size, face);
   }
   const height = (value: string, w: number, size: number) => lines(value, w, size).length * size * 1.4;
   function text(value: string, x: number, y: number, w: number, size = 9, color = ink, face = regular) {
-    const wrapped = lines(value, w, size, face);
-    wrapped.forEach((item, i) => doc.font(face).fontSize(size).fillColor(color).text(item, x, y + i * size * 1.4, { width: w, lineBreak: false, characterSpacing: 0, wordSpacing: 0 }));
-    return y + wrapped.length * size * 1.4;
+    return y + reportText.draw(value, x, y, w, size, color, face);
   }
   // Reserve the note on every page before laying out tables and remarks.
   const noteTop = doc.page.height - 58 - height(statusNote, width, 7.5);
@@ -47,16 +34,16 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     doc.rect(0, 0, doc.page.width, doc.page.height).fill("#f3f4f3");
     doc.rect(0, 0, doc.page.width, 60).fill("#111111");
     let brand = activeClientName().toUpperCase(), brandSize = 12;
-    doc.font(regular).fontSize(brandSize);
-    while (brandSize > 8 && doc.widthOfString(brand) > 105) doc.fontSize(--brandSize);
-    while (brand.length && doc.widthOfString(brand + "…") > 105) brand = brand.slice(0, -1);
+    while (brandSize > 8 && reportText.measure(brand, brandSize, regular) > 105) brandSize--;
+    while (brand.length && reportText.measure(brand + "…", brandSize, regular) > 105) brand = [...brand].slice(0, -1).join("");
     if (brand !== activeClientName().toUpperCase()) brand += "…";
     text(brand, left, 23, 105, brandSize, "#ffffff");
     doc.moveTo(left + 110, 19).lineTo(left + 110, 41).strokeColor("#79807b").lineWidth(.6).stroke();
     text("CMS UPLOAD REPORT", left + 127, 20, width - 127, 18, "#ffffff", "Helvetica-Bold");
     const label = `${draft ? "DRAFT PREVIEW | " : ""}${reference} | ${cmsTime(generatedAt)}`;
     const end = text(label, left, 74, width, 8, muted);
-    return (continued ? text(payload.contentName, left, end + 7, width, 10) : end) + 16;
+    const heading = lines(payload.contentName, width, 10).length > 2 ? "Content update continued" : payload.contentName;
+    return (continued ? text(heading, left, end + 7, width, 10) : end) + 16;
   }
   function card(x: number, at: number, w: number, h: number, radius: number) {
     doc.save().fillOpacity(.045).roundedRect(x - 2, at + 3, w + 4, h + 3, radius + 2).fill("#111111").restore();
@@ -80,17 +67,38 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     doc.restore();
   }
   let y = pageHead();
+  function ensureRoom(space: number) {
+    if (y + space <= bottom) return;
+    doc.addPage();
+    y = pageHead(true);
+  }
+  function drawField(label: string, value: string, size = 9) {
+    const wrapped = lines(value, width, size);
+    const lineHeight = size * 1.4;
+    for (let i = 0; i < wrapped.length; i++) {
+      const needsLabel = Boolean(label && (i === 0 || y + lineHeight > bottom));
+      ensureRoom(lineHeight + (needsLabel ? 14 : 0));
+      if (needsLabel) y = text(label, left, y, width, 8, muted) + 2;
+      reportText.drawLine(wrapped[i], left, y, size, ink, regular);
+      y += lineHeight;
+    }
+    y += 10;
+  }
   const approvalWidth = (width - 20) / 2;
   const approvals = [["Approved by", payload.approvedBy || "Not recorded"], ["Resized by", payload.resizedBy || "Not recorded"]];
   const approvalLabelWidth = 68;
   const approvalHeight = Math.max(...approvals.map(([, value]) => height(value, approvalWidth - approvalLabelWidth - 12, 8.5))) + 14;
-  approvals.forEach(([label, value], i) => {
-    const x = left + i * (approvalWidth + 20);
-    text(label, x, y + 7, approvalLabelWidth - 6, 8, muted);
-    doc.roundedRect(x + approvalLabelWidth, y, approvalWidth - approvalLabelWidth, approvalHeight, 4).fill("#f0f2f0");
-    text(value, x + approvalLabelWidth + 6, y + 7, approvalWidth - approvalLabelWidth - 12, 8.5);
-  });
-  y += approvalHeight + 18;
+  if (y + approvalHeight > bottom) {
+    for (const [label, value] of approvals) drawField(label, value);
+  } else {
+    approvals.forEach(([label, value], i) => {
+      const x = left + i * (approvalWidth + 20);
+      text(label, x, y + 7, approvalLabelWidth - 6, 8, muted);
+      doc.roundedRect(x + approvalLabelWidth, y, approvalWidth - approvalLabelWidth, approvalHeight, 4).fill("#f0f2f0");
+      text(value, x + approvalLabelWidth + 6, y + 7, approvalWidth - approvalLabelWidth - 12, 8.5);
+    });
+    y += approvalHeight + 18;
+  }
   const padding = 16, imageWidth = jpeg ? 190 : 0, imageHeight = 140;
   const detailWidth = width - padding * 2 - (jpeg ? imageWidth + 18 : 0);
   const iconWidth = 16, labelWidth = jpeg ? 93 : 122, valueWidth = detailWidth - iconWidth - labelWidth - 8;
@@ -98,30 +106,41 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     ["Campaign", payload.campaignName], ["Screen category", payload.category],
     ["Received", cmsTime(payload.receivedAt)],
     ["Missing files received", payload.missingReceivedAt ? cmsTime(payload.missingReceivedAt) : ""],
-    ["Scheduling completed", payload.scheduledAt ? cmsTime(payload.scheduledAt) : "Not recorded"],
+    [selection?.schedulingTimeLabel ?? cmsSchedulingTimeLabel(payload.screens), payload.scheduledAt ? cmsTime(payload.scheduledAt) : "Not recorded"],
     ["Playback period", `${date(payload.playbackStart)} to ${date(payload.playbackEnd)}`],
   ].filter(([, value]) => value);
   const titleHeight = height(payload.contentName, detailWidth - 10, 16);
   const fieldHeights = fields.map(([label, value]) => Math.max(height(label, labelWidth, 8), height(value, valueWidth, 9)) + 8);
   const cardHeight = padding * 2 + Math.max(titleHeight + 15 + fieldHeights.reduce((a, b) => a + b, 0), jpeg ? imageHeight : 0);
-  card(left, y, width, cardHeight, 10);
-  doc.roundedRect(left, y, width, cardHeight, 10).strokeColor(line).lineWidth(.6).stroke();
-  doc.rect(left + padding, y + padding + 1, 3, 17).fill("#d72e47");
-  text(payload.contentName, left + padding + 10, y + padding, detailWidth - 10, 16);
-  let detailY = y + padding + height(payload.contentName, detailWidth - 10, 16) + 15;
-  fields.forEach(([label, value], i) => {
-    detailIcon(label, left + padding, detailY + 1);
-    text(label, left + padding + iconWidth, detailY, labelWidth, 8, muted);
-    text(value, left + padding + iconWidth + labelWidth + 8, detailY, valueWidth, 9);
-    detailY += fieldHeights[i];
-    if (i < fields.length - 1) doc.moveTo(left + padding + iconWidth, detailY - 4).lineTo(left + padding + detailWidth, detailY - 4).strokeColor(line).lineWidth(.4).stroke();
-  });
-  if (jpeg) {
-    const imageX = left + width - padding - imageWidth, imageY = y + padding;
-    doc.roundedRect(imageX, imageY, imageWidth, imageHeight, 7).fillAndStroke("#ffffff", line);
-    doc.image(jpeg, imageX + 5, imageY + 5, { fit: [imageWidth - 10, imageHeight - 10], align: "center", valign: "center" });
+  if (y + cardHeight > bottom) {
+    drawField("", payload.contentName, 16);
+    for (const [label, value] of fields) drawField(label, value);
+    if (jpeg) {
+      ensureRoom(imageHeight);
+      doc.roundedRect(left, y, imageWidth, imageHeight, 7).fillAndStroke("#ffffff", line);
+      doc.image(jpeg, left + 5, y + 5, { fit: [imageWidth - 10, imageHeight - 10], align: "center", valign: "center" });
+      y += imageHeight + 16;
+    }
+  } else {
+    card(left, y, width, cardHeight, 10);
+    doc.roundedRect(left, y, width, cardHeight, 10).strokeColor(line).lineWidth(.6).stroke();
+    doc.rect(left + padding, y + padding + 1, 3, 17).fill("#d72e47");
+    text(payload.contentName, left + padding + 10, y + padding, detailWidth - 10, 16);
+    let detailY = y + padding + height(payload.contentName, detailWidth - 10, 16) + 15;
+    fields.forEach(([label, value], i) => {
+      detailIcon(label, left + padding, detailY + 1);
+      text(label, left + padding + iconWidth, detailY, labelWidth, 8, muted);
+      text(value, left + padding + iconWidth + labelWidth + 8, detailY, valueWidth, 9);
+      detailY += fieldHeights[i];
+      if (i < fields.length - 1) doc.moveTo(left + padding + iconWidth, detailY - 4).lineTo(left + padding + detailWidth, detailY - 4).strokeColor(line).lineWidth(.4).stroke();
+    });
+    if (jpeg) {
+      const imageX = left + width - padding - imageWidth, imageY = y + padding;
+      doc.roundedRect(imageX, imageY, imageWidth, imageHeight, 7).fillAndStroke("#ffffff", line);
+      doc.image(jpeg, imageX + 5, imageY + 5, { fit: [imageWidth - 10, imageHeight - 10], align: "center", valign: "center" });
+    }
+    y += cardHeight + 16;
   }
-  y += cardHeight + 16;
   const videoUrl = cmsVideoUrl(payload.videoUrl);
   if (videoUrl) {
     if (y + 24 + 13 > bottom) { doc.addPage(); y = pageHead(true); }
@@ -173,8 +192,9 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     summary.parts.forEach(part => text(part.label, x + 10 + part.x, y + 25 + part.y, summaryInner - part.x, 9, part.color));
   });
   y += summaryHeight + 14;
-  if (payload.remarks) {
-    for (const item of lines(`Remarks: ${payload.remarks}`, width, 9)) {
+  for (const [label, value] of [["Request notes", payload.requestNotes], ["Remarks", payload.remarks]]) {
+    if (!value) continue;
+    for (const item of lines(`${label}: ${value}`, width, 9)) {
       if (y + 13 > bottom) { doc.addPage(); y = pageHead(true); }
       y = text(item, left, y, width, 9);
     }
@@ -200,9 +220,9 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     return at + h;
   }
   // Use familiar short labels only in the PDF; stored inventory names stay intact.
-  const countryLabels: Record<string, string> = { "united arab emirates": "UAE", "saudi arabia": "KSA" };
+  const countryLabels = new Map([["united arab emirates", "UAE"], ["saudi arabia", "KSA"]]);
   const rows = payload.screens.map(row => {
-    const country = countryLabels[row.country.trim().toLowerCase()] || row.country;
+    const country = countryLabels.get(row.country.trim().toLowerCase()) ?? row.country;
     const values = [[country, row.region].filter(Boolean).join("\n"), row.location, row.screenName];
     const statusHeights = [row.network, row.scheduling, row.playback].map((value, j) => height(value, columns[j + 3] - 22, 8) + 8);
     const mainHeight = Math.max(38, ...values.map((value, j) => height(value, columns[j] - 12, 8.5) + 16), ...statusHeights.map(h => h + 16));
@@ -215,7 +235,26 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     const first = index;
     let tableHeight = 30;
     while (index < rows.length && y + tableHeight + rows[index].rowHeight <= bottom) { tableHeight += rows[index].rowHeight; index++; }
-    if (index === first) throw new Error("A screen row is too long to fit on the report page.");
+    if (index === first) {
+      // Give an exceptionally tall row the full page width and keep its text across breaks.
+      const { row, values } = rows[index++];
+      const fields = [...values, row.network, row.scheduling, row.playback, row.remarks];
+      const labels = [...headings, "Remarks"];
+      y = text("Screen result", left, y, width, 10, ink, "Helvetica-Bold") + 6;
+      for (const [fieldIndex, value] of fields.entries()) {
+        if (!value) continue;
+        for (const item of lines(`${labels[fieldIndex]}: ${value}`, width, 9)) {
+          if (y + 13 > bottom) {
+            doc.addPage();
+            y = text("Screen result continued", left, pageHead(true), width, 10, ink, "Helvetica-Bold") + 6;
+          }
+          reportText.drawLine(item, left, y, 9, ink, regular);
+          y += 13;
+        }
+        y += 6;
+      }
+      continue;
+    }
     const tableTop = y;
     card(left, tableTop, width, tableHeight, 7);
     doc.save().roundedRect(left, tableTop, width, tableHeight, 7).clip();

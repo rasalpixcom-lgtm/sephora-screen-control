@@ -10,11 +10,12 @@ import {createRequire} from 'node:module';
 import {build} from 'esbuild';
 import pg from 'pg';
 import {migrate} from '../scripts/migrate-postgres.mjs';
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import {owned,seed} from './fixtures/client-ownership.mjs';
 const name='sephora_scope_test_'+crypto.randomBytes(8).toString('hex');
 const url=new URL(process.env.DATABASE_URL),adminUrl=new URL(url);adminUrl.pathname='/postgres';url.pathname='/'+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}),pool=new pg.Pool({connectionString:url.href});
-let created=false,lib,server,checks=0;
+let created=false,lib,server, media,checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log('PASS '+label)};
 const jsonRows=async(db,table,ignored=[])=>
  (await db.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${table}" t`,[ignored])).rows.map(r=>JSON.stringify(r.row)).sort();
@@ -28,9 +29,13 @@ try{
  await pool.query(seed.replaceAll("'cms'", "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'").replaceAll("'report'", "'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'"));
  const before=new Map();for(const t of owned)before.set(t,await jsonRows(pool,t));
  await migrate(pool);await migrate(pool);
+ const addedColumns={
+  email_alert_queue:['pending_recipients','accepted_recipients'],
+  email_alert_settings:['recovery_enabled_at'],
+  whatsapp_alert_settings:['recovery_enabled_at'],
+ };
  for(const t of owned){
-  const addedColumns=t==='email_alert_queue'?['pending_recipients','accepted_recipients']:[];
-  check(JSON.stringify(before.get(t))===JSON.stringify(await jsonRows(pool,t,addedColumns)),t+': migration preserves every original value');
+  check(JSON.stringify(before.get(t))===JSON.stringify(await jsonRows(pool,t,addedColumns[t]??[])),t+': migration preserves every original value');
  }
  const runtimeUrl=new URL(url);runtimeUrl.searchParams.set('options','-c role='+encodeURIComponent((await pool.query('SELECT current_user AS name')).rows[0].name));
  process.env.DATABASE_URL=runtimeUrl.href;process.env.ONSIGN_API_TOKEN='';process.env.ALERT_EMAIL_USER='';process.env.ALERT_EMAIL_APP_PASSWORD='';process.env.ULTRAMSG_TOKEN='';
@@ -90,7 +95,8 @@ try{
  await pool.query("INSERT INTO client_memberships(client_id,user_id,role) VALUES('sephora','user','admin')");
  const password='Query-scope-fixture-password-2026!';await pool.query("UPDATE auth_account SET password=$1 WHERE user_id='user'",[await lib.hashPassword(password)]);
  const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));const origin=`http://127.0.0.1:${port}`;
- server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{windowsHide:true,stdio:'ignore',env:{...process.env,COMPLAINT_ALERTS_ENABLED:'false',HOSTNAME:'127.0.0.1',PORT:String(port),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),EMAIL_ALERT_WORKER_DISABLED:'true',WHATSAPP_ALERT_WORKER_DISABLED:'true',PREVIEW_WORKER_DISABLED:'true',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''}});
+ media = await createTestMediaStorage();
+ server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{windowsHide:true,stdio:'ignore',env:{...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:'false',HOSTNAME:'127.0.0.1',PORT:String(port),AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),EMAIL_ALERT_WORKER_DISABLED:'true',WHATSAPP_ALERT_WORKER_DISABLED:'true',PREVIEW_WORKER_DISABLED:'true',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''}});
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+'/api/health')).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,200));}check(ready,'production server health verifies the scoped role and migration');
  const login=await fetch(origin+'/api/auth/sign-in/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:'admin@example.test',password})});check(login.ok,'global authentication still works with the restricted role');const cookie=login.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');
  const routes=['/api/screen-notes?screenId=screen','/api/screen-hardware?screenId=screen','/api/screen-ppm-inspection?screenId=screen','/api/screen-remote-access?screenId=screen','/api/screen-gallery?screenId=screen','/api/screen-photo?screenId=screen','/api/location-photo?id=22222222-2222-4222-8222-222222222222&locationId=store','/api/cms-support?id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','/api/cms-support/pdf?reportId=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'];
@@ -99,7 +105,8 @@ try{
  console.log(checks+' query/worker isolation checks passed on disposable PostgreSQL.');
 }finally{
  if(server&&server.exitCode===null){const exit=once(server,'exit');server.kill();await exit;}
- if(lib)await lib.getPool().end();await pool.end();try {
+ await media?.dispose();
+ if(lib)await Promise.all([lib.getPool().end(),lib.getPool("sephora","alert-delivery").end()]);await pool.end();try {
   // Allow killed standalone connections to close; do not force-terminate a
   // connection while its pg Pool is draining.
   if(created)for(let attempt=0;;attempt++){

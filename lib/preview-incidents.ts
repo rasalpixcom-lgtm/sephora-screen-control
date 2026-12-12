@@ -2,6 +2,8 @@ import { activeClientId } from "./client-workspace";
 import crypto from "node:crypto";
 import { getPool } from "./database";
 import { onSignToken } from "./onsign-stream";
+import { previewSourceFingerprint } from "./preview-source";
+export { previewSourceFingerprint } from "./preview-source";
 
 export type PreviewResult = {
   screenId: string;
@@ -9,10 +11,6 @@ export type PreviewResult = {
   received: boolean;
   checkedAt: number;
 };
-
-export function previewSourceFingerprint(token: string) {
-  return crypto.createHash("sha256").update(token).digest("hex");
-}
 
 export async function recordPreviewResult(result: PreviewResult) {
   const client = await getPool().connect();
@@ -72,25 +70,33 @@ export async function recordPreviewResult(result: PreviewResult) {
   } finally { client.release(); }
 }
 
-export async function reconcilePreviewInventory(at = new Date()) {
-  const client = await getPool().connect();
-  try {
-    const open = await client.query<{ screen_id:string }>(
-      "SELECT screen_id FROM preview_incident WHERE resolved_at IS NULL",
-    );
-    for (const candidate of open.rows) {
+export async function reconcilePreviewInventory(at = new Date(), stillRunning: () => boolean = () => true) {
+  const pool = getPool();
+  const open = await pool.query<{ screen_id: string; source_fingerprint: string; live_url: string | null }>(`
+    SELECT i.screen_id, i.source_fingerprint, e.live_url
+    FROM preview_incident i LEFT JOIN entities e
+      ON e.id = i.screen_id AND e.client_id = i.client_id AND e.type = 'screen'
+    WHERE i.resolved_at IS NULL
+  `);
+  for (const candidate of open.rows) {
+    if (!stillRunning()) break;
+    const observedToken = candidate.live_url ? onSignToken(candidate.live_url) : null;
+    // Most incidents keep their source. Only recheck and lock rows that may need closing.
+    if (observedToken && previewSourceFingerprint(observedToken) === candidate.source_fingerprint) continue;
+    const client = await pool.connect();
+    try {
       await client.query("BEGIN");
-      const screen = (await client.query<{live_url:string | null}>("SELECT live_url FROM entities WHERE id = $1 FOR SHARE", [candidate.screen_id])).rows[0];
+      const screen = (await client.query<{live_url:string | null}>("SELECT live_url FROM entities WHERE id = $1 AND type = 'screen' FOR SHARE", [candidate.screen_id])).rows[0];
       await client.query("SELECT pg_advisory_xact_lock(724019,hashtext($1))", [`${activeClientId()}:${candidate.screen_id}`]);
       const incident = (await client.query<{id:string; source_fingerprint:string}>("SELECT id, source_fingerprint FROM preview_incident WHERE screen_id = $1 AND resolved_at IS NULL FOR UPDATE", [candidate.screen_id])).rows[0];
       const token = screen?.live_url ? onSignToken(screen.live_url) : null;
       if (incident && (!token || previewSourceFingerprint(token) !== incident.source_fingerprint)) {
-        await client.query("UPDATE preview_incident SET resolved_at = $2, resolution_reason = 'configuration_changed' WHERE id = $1", [incident.id, at]);
+        await client.query("UPDATE preview_incident SET resolved_at = GREATEST($2::timestamptz, last_checked_at), resolution_reason = 'configuration_changed' WHERE id = $1", [incident.id, at]);
       }
       await client.query("COMMIT");
-    }
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally { client.release(); }
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally { client.release(); }
+  }
 }

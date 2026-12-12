@@ -1,6 +1,6 @@
 import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-workspace";
 import { currentUser, lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
-import { database } from "@/lib/database";
+import { database, DatabaseCommitUnknown } from "@/lib/database";
 import { discardPreparedScreenPhoto, prepareScreenPhoto, readScreenMutation, readScreenPhoto, removeScreenPhoto } from "@/lib/screen-photo";
 import { RequestError, requestFailure } from "@/lib/request";
 import { validPhotoCategory, photoCategoryApplies, photoCategoriesForScreen } from "@/lib/screen-gallery-shared";
@@ -42,7 +42,7 @@ async function GETHandler(request: Request) {
 
 async function PUTHandler(request: Request) {
   if (!sameOrigin(request)) return reply({ error: "Invalid request origin." }, 403);
-  let prepared: string | null = null, obsolete: string | null = null, committed = false;
+  let prepared: string | null = null, obsolete: string | null = null, committed = false, commitUnknown = false;
   try {
     const session = await sessionUser(request.headers);
     const user = session ? await sessionWorkspaceUser(request.headers, session) : null;
@@ -71,9 +71,12 @@ async function PUTHandler(request: Request) {
     });
     committed = true;
     return result;
-  } catch (error) { return requestFailure(error); }
+  } catch (error) {
+    commitUnknown = error instanceof DatabaseCommitUnknown;
+    return requestFailure(error);
+  }
   finally {
-    if (!committed && prepared) await discardPreparedScreenPhoto(prepared);
+    if (!committed && !commitUnknown && prepared) await discardPreparedScreenPhoto(prepared);
     if (committed && obsolete) await removeScreenPhoto(obsolete);
   }
 }

@@ -10,6 +10,7 @@ import { once } from "node:events";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import {owned, seed} from "./fixtures/client-ownership.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 const globalTables = ["auth_user", "auth_account", "auth_session", "auth_verification", "auth_bootstrap", "auth_rate_limit"];
 const migrationName = "0024_client_ownership.sql";
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
@@ -18,7 +19,12 @@ const resources = [];
 let checks = 0;
 const check = (condition, label) => { assert.ok(condition, label); checks++; console.log("PASS " + label); };
 async function rows(pool, table, legacy = false) {
-  const addedColumns = { auth_user: ["controller_client_ids"], email_alert_queue: ["client_id", "pending_recipients", "accepted_recipients"] };
+  const addedColumns = {
+    auth_user: ["controller_client_ids"],
+    email_alert_queue: ["client_id", "pending_recipients", "accepted_recipients"],
+    email_alert_settings: ["client_id", "recovery_enabled_at"],
+    whatsapp_alert_settings: ["client_id", "recovery_enabled_at"],
+  };
   const ignored = legacy ? addedColumns[table] ?? ["client_id"] : [];
   return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${table}" t`, [ignored])).rows.map(result => JSON.stringify(result.row)).sort();
 }
@@ -45,18 +51,21 @@ async function legacyStructure(pool) {
     WHERE n.nspname='public' AND c.relkind='r' AND a.attname<>'client_id'
       AND NOT (c.relname='auth_user' AND a.attname='controller_client_ids')
       AND NOT (c.relname='email_alert_queue' AND a.attname IN ('pending_recipients','accepted_recipients'))
+      AND NOT (c.relname IN ('email_alert_settings','whatsapp_alert_settings') AND a.attname='recovery_enabled_at')
     ORDER BY c.relname,a.attnum`)).rows;
 }
 async function checkReadiness(pool) {
   const probe=net.createServer();await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
   const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
   const origin=`http://127.0.0.1:${port}`;
-  const server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{windowsHide:true,stdio:'ignore',env:{...process.env,
-    COMPLAINT_ALERTS_ENABLED:'false',
-    PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:pool.options.connectionString,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',
-    AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'ownership@example.test',
-    ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''}});
+  const media = await createTestMediaStorage();
+  let server;
   try {
+    server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{windowsHide:true,stdio:'ignore',env:{...process.env,...media.env,
+      COMPLAINT_ALERTS_ENABLED:'false',
+      PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:pool.options.connectionString,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',
+      AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'ownership@example.test',
+      ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''}});
     let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+'/api/health')).status===200){ready=true;break;}}catch{}await new Promise(resolve=>setTimeout(resolve,200));}
     check(ready,'health accepts a fully migrated database');
     const status=async()=>(await fetch(origin+'/api/health')).status;
@@ -89,11 +98,13 @@ async function checkReadiness(pool) {
     await pool.query("DELETE FROM clients WHERE id='sephora'");
     check(await status()===503,'health refuses a missing Sephora client');
   } finally {
-    if(server.exitCode===null){const exit=once(server,'exit');server.kill();await exit;}
+    if(server && server.exitCode===null && server.signalCode===null){const exit=once(server,'exit');server.kill();await exit;}
+    await media.dispose();
   }
 }
 try {
   const upgraded = await createDb(); await oldMigrations(upgraded); await upgraded.query(seed);
+  await upgraded.query("UPDATE whatsapp_alert_settings SET enabled=true,recovery_email=true,updated_at='2026-01-01T00:00:00Z'");
   const before = new Map(); for (const t of [...owned,...globalTables,"server_migrations"]) before.set(t, await rows(upgraded,t));
   const structureBefore = await legacyStructure(upgraded);
   const originalTables = new Set(structureBefore.map(column => column.table_name));
@@ -103,8 +114,15 @@ try {
   check(JSON.stringify(structureBefore) === JSON.stringify(preservedStructure), "all original column types, defaults and nullability preserved");
   check((await upgraded.query("SELECT 1 FROM email_alert_queue WHERE pending_recipients IS NOT NULL OR accepted_recipients IS NOT NULL")).rowCount === 0,
     "existing email queue rows retain their unknown recipient outcomes");
+  check((await upgraded.query("SELECT 1 FROM email_alert_settings WHERE NOT enabled AND recovery_enabled_at IS NULL")).rowCount === 1,
+    "disabled alert settings start without a recovery cutoff");
+  check((await upgraded.query("SELECT 1 FROM whatsapp_alert_settings WHERE enabled AND recovery_email AND recovery_enabled_at = updated_at")).rowCount === 1,
+    "migration preserves the previous cutoff for enabled recoveries");
   const constraintsAfter=(await upgraded.query("SELECT conname,pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY conname")).rows;
-  check(constraintsBefore.filter(old=>!['display_state_pkey','monitor_access_pkey','email_alert_settings_pkey','whatsapp_alert_settings_pkey'].includes(old.conname)).every(old=>constraintsAfter.some(current=>current.conname===old.conname && current.definition===old.definition)),'all original constraints preserved except the four client-specific singleton primary keys');
+  const changedConstraints = new Set(['display_state_pkey','monitor_access_pkey','email_alert_settings_pkey','whatsapp_alert_settings_pkey','auth_user_supported_roles']);
+  check(constraintsBefore.filter(old=>!changedConstraints.has(old.conname)).every(old=>constraintsAfter.some(current=>current.conname===old.conname && current.definition===old.definition)), 'legacy constraints are preserved except for intentional client scoping and role changes');
+  check(constraintsAfter.some(current=>current.conname==='auth_user_supported_roles' && current.definition.includes("'client_uploader'")) &&
+    constraintsAfter.some(current=>current.conname==='auth_user_client_uploader_assignment_check'), 'uploader role requires a client assignment');
   const client = (await upgraded.query("SELECT id,slug,name FROM clients")).rows;
   check(client.length===1 && client[0].id==='sephora' && client[0].name==='Sephora' && client[0].slug==='sephora','exactly one Sephora client created');
   const members=(await upgraded.query("SELECT client_id,user_id,role FROM client_memberships ORDER BY user_id")).rows;

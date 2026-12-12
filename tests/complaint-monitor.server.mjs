@@ -5,9 +5,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import net from "node:net";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const base = new URL(process.env.DATABASE_URL);
 assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.port === "55432", "Use the isolated local development PostgreSQL service");
@@ -36,6 +38,7 @@ const screenMap = {
   104: "fixture-sephora-store",
 };
 const endpoint = "/api/monitor-complaint-alerts";
+const complaintReceiptLock = 724023;
 const voicePath = "/api/controller-complaint-voice";
 const complaintMigrations = ["0039_complaint_alerts.sql", "0040_common_monitor_complaint_voice.sql"];
 const common = { Authorization: `Bearer ${commonKey}` };
@@ -45,7 +48,7 @@ const allClientsCredentials = { ...common, "X-Monitor-Alert-Key": allClientsAler
 const pilotTarget = { clientId: "sephora", screenId: screenMap[101] };
 const allClientsTarget = { clientId: "fixture-other", screenId: "fixture-other-screen" };
 let created = false;
-let server;
+let server, media;
 let origin;
 let logs = "";
 
@@ -94,6 +97,7 @@ async function startServer(enabled, fixtureEvents = [], mode = "") {
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
+      ...media.env,
       NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}`,
       PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, DATABASE_SSL: "false",
       AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: randomBytes(48).toString("hex"),
@@ -161,8 +165,8 @@ async function signIn(email) {
   return { Cookie: response.headers.getSetCookie().map(cookie => cookie.split(";")[0]).join("; ") };
 }
 
-async function addAlert({ eventId = randomUUID(), complaintId = 1, clientId = 11, storeId = 21, screenId = 101, screenName = "Fixture Main LED" } = {}) {
-  const { rows } = await pool.query(
+async function addAlert({ eventId = randomUUID(), complaintId = 1, clientId = 11, storeId = 21, screenId = 101, screenName = "Fixture Main LED" } = {}, connection = pool) {
+  const { rows } = await connection.query(
     `INSERT INTO complaint_alerts(event_id, complaint_id, occurred_at, priority, source_client_id, client_name,
        source_store_id, store_name, source_screen_id, screen_name, issue_label)
      VALUES ($1, $2, now(), 'high', $3, 'Sephora', $4, 'Fixture Store', $5, $6, 'Blank display')
@@ -173,6 +177,7 @@ async function addAlert({ eventId = randomUUID(), complaintId = 1, clientId = 11
 }
 
 try {
+  media = await createTestMediaStorage();
   await admin.query(`CREATE DATABASE "${databaseName}"`);
   created = true;
   await migrate(pool);
@@ -255,6 +260,111 @@ try {
   assert.deepEqual(await (await expectStatus(`${endpoint}?after=0`, credentials, 200)).json(), {
     alerts: [], cursor: "0", voiceEnabled: true,
   });
+
+  const writer = await pool.connect();
+  let pendingStart, initialReceipt;
+  try {
+    await writer.query("BEGIN");
+    await writer.query("SELECT pg_advisory_xact_lock($1::bigint)", [complaintReceiptLock]);
+    initialReceipt = await addAlert({}, writer);
+    pendingStart = expectStatus(`${endpoint}?track=1`, credentials, 200);
+    void pendingStart.catch(() => {});
+    let awaitingCommit = false;
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const { rows: [lock] } = await pool.query(`SELECT EXISTS (
+        SELECT 1 FROM pg_locks WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+          AND classid=0 AND objid=$1::oid AND objsubid=1 AND mode='ShareLock' AND NOT granted
+      ) AS waiting`, [complaintReceiptLock]);
+      if (lock.waiting) { awaitingCommit = true; break; }
+      await delay(25);
+    }
+    assert.ok(awaitingCommit, "Tracked startup must wait for the receipt already being committed");
+    await writer.query("COMMIT");
+  } catch (error) {
+    await writer.query("ROLLBACK");
+    throw error;
+  } finally {
+    writer.release();
+  }
+  const committedStart = await (await pendingStart).json();
+  assert.deepEqual(committedStart.alerts, []);
+  assert.equal(committedStart.cursor, initialReceipt.cursor);
+  assert.equal(committedStart.anchor, initialReceipt.eventId);
+  const nextLiveReceipt = await addAlert();
+  const afterStartup = new URLSearchParams({ track: "1", after: committedStart.cursor, anchor: committedStart.anchor, since: committedStart.polledAt });
+  const firstLiveBatch = await (await expectStatus(`${endpoint}?${afterStartup}`, credentials, 200)).json();
+  assert.deepEqual(firstLiveBatch.alerts.map(item => item.eventId), [nextLiveReceipt.eventId]);
+  await pool.query("DELETE FROM complaint_alerts WHERE event_id=ANY($1::uuid[])", [[initialReceipt.eventId, nextLiveReceipt.eventId]]);
+  console.log("PASS tracked startup sets its live cursor after an in-flight receipt commits and delivers the next receipt");
+
+  const trackedEmpty = await (await expectStatus(`${endpoint}?track=1`, credentials, 200)).json();
+  assert.deepEqual({ ...trackedEmpty, polledAt: null }, { alerts: [], cursor: "0", voiceEnabled: true, anchor: null, polledAt: null });
+  assert.ok(Number.isFinite(Date.parse(trackedEmpty.polledAt)));
+  const emptyCursor = new URLSearchParams({ track: "1", after: trackedEmpty.cursor, since: trackedEmpty.polledAt });
+  assert.deepEqual(await (await expectStatus(`${endpoint}?${emptyCursor}`, credentials, 200)).json(), trackedEmpty);
+
+  const restoredOld = await addAlert();
+  await pool.query("UPDATE complaint_alerts SET received_at=$2::timestamptz - interval '1 day' WHERE event_id=$1",
+    [restoredOld.eventId, trackedEmpty.polledAt]);
+  const recoveredEmpty = await (await expectStatus(`${endpoint}?${emptyCursor}`, credentials, 200)).json();
+  assert.deepEqual(recoveredEmpty.alerts, []);
+  assert.equal(recoveredEmpty.cursor, restoredOld.cursor);
+  assert.equal(recoveredEmpty.anchor, restoredOld.eventId);
+
+  const boundaryReceipt = await addAlert();
+  await pool.query("UPDATE complaint_alerts SET received_at=$2 WHERE event_id=$1", [boundaryReceipt.eventId, trackedEmpty.polledAt]);
+  const afterRecovery = new URLSearchParams({ track: "1", after: recoveredEmpty.cursor, anchor: recoveredEmpty.anchor, since: recoveredEmpty.polledAt });
+  const continued = await (await expectStatus(`${endpoint}?${afterRecovery}`, credentials, 200)).json();
+  assert.deepEqual(continued.alerts.map(item => item.eventId), [boundaryReceipt.eventId]);
+
+  const restoredHigher = await addAlert();
+  await pool.query("UPDATE complaint_alerts SET received_at=$2::timestamptz - interval '1 day' WHERE event_id=$1",
+    [restoredHigher.eventId, trackedEmpty.polledAt]);
+  const fromEmpty = await (await expectStatus(`${endpoint}?${emptyCursor}`, credentials, 200)).json();
+  assert.deepEqual(fromEmpty.alerts.map(item => item.eventId), [boundaryReceipt.eventId]);
+  assert.equal(fromEmpty.cursor, restoredHigher.cursor);
+  assert.equal(fromEmpty.anchor, restoredHigher.eventId);
+  const afterBoundary = new URLSearchParams({ track: "1", after: fromEmpty.cursor, anchor: fromEmpty.anchor, since: fromEmpty.polledAt });
+  assert.deepEqual((await (await expectStatus(`${endpoint}?${afterBoundary}`, credentials, 200)).json()).alerts, []);
+  await pool.query("DELETE FROM complaint_alerts WHERE event_id=ANY($1::uuid[])", [[restoredOld.eventId, boundaryReceipt.eventId, restoredHigher.eventId]]);
+  console.log("PASS a tracked empty feed skips restored receipts and retains new receipts at its original cutoff");
+
+  const firstPageReceipts = [];
+  for (let index = 0; index < 50; index++) firstPageReceipts.push(await addAlert());
+  const restoredSecondPage = await addAlert();
+  const recentSecondPage = await addAlert();
+  const restoredTail = await addAlert();
+  await pool.query("UPDATE complaint_alerts SET received_at=$2::timestamptz - interval '1 day' WHERE event_id=ANY($1::uuid[])",
+    [[restoredSecondPage.eventId, restoredTail.eventId], trackedEmpty.polledAt]);
+
+  const recoveryPage = await (await expectStatus(`${endpoint}?${emptyCursor}`, credentials, 200)).json();
+  assert.deepEqual(recoveryPage.alerts.map(item => item.eventId), firstPageReceipts.map(item => item.eventId));
+  assert.equal(recoveryPage.recovering, true);
+  assert.equal(recoveryPage.polledAt, trackedEmpty.polledAt);
+  assert.equal(recoveryPage.voiceEnabled, true);
+  const continuation = new URLSearchParams({ track: "1", after: recoveryPage.cursor, anchor: recoveryPage.anchor, since: recoveryPage.polledAt, recover: "1" });
+
+  const invalidated = new URLSearchParams(continuation);
+  invalidated.set("after", "9007199254740999");
+  const resetPage = await (await expectStatus(`${endpoint}?${invalidated}`, credentials, 200)).json();
+  assert.deepEqual(resetPage, { ...recoveryPage, reset: true }, "an invalidated recovery anchor can move back to the restored cursor");
+
+  const recoveredPage = await (await expectStatus(`${endpoint}?${continuation}`, credentials, 200)).json();
+  assert.deepEqual(recoveredPage.alerts.map(item => item.eventId), [recentSecondPage.eventId]);
+  assert.equal(recoveredPage.recovering, undefined);
+  assert.equal(recoveredPage.cursor, restoredTail.cursor);
+  assert.equal(recoveredPage.anchor, restoredTail.eventId);
+  const afterPagination = new URLSearchParams({ track: "1", after: recoveredPage.cursor, anchor: recoveredPage.anchor, since: recoveredPage.polledAt });
+  const caughtUp = await (await expectStatus(`${endpoint}?${afterPagination}`, credentials, 200)).json();
+  assert.deepEqual(caughtUp.alerts, []);
+  const nextReceipt = await addAlert();
+  const livePage = await (await expectStatus(`${endpoint}?${afterPagination}`, credentials, 200)).json();
+  assert.deepEqual(livePage.alerts.map(item => item.eventId), [nextReceipt.eventId]);
+  assert.equal(livePage.recovering, undefined);
+  const paginatedTestEvents = [...firstPageReceipts, restoredSecondPage, recentSecondPage, restoredTail, nextReceipt];
+  await pool.query("DELETE FROM complaint_alerts WHERE event_id=ANY($1::uuid[])", [paginatedTestEvents.map(item => item.eventId)]);
+  console.log("PASS recovery keeps the receipt cutoff across a 50-row batch, skips older restored rows and resumes live delivery");
+
   const { rows: [controllerSession] } = await pool.query(
     "SELECT s.id FROM auth_session s JOIN auth_user u ON u.id=s.user_id WHERE u.email=$1",
     [controllerEmail],
@@ -310,6 +420,17 @@ try {
   const next = await addAlert({ complaintId: 2 });
   const later = await (await expectStatus(`${endpoint}?after=${encodeURIComponent(first.cursor)}`, credentials, 200)).json();
   assert.deepEqual(later.alerts.map(item => item.eventId), [next.eventId]);
+  const trackedResponse = await (await expectStatus(`${endpoint}?track=1`, credentials, 200)).json();
+  assert.equal(trackedResponse.anchor, next.eventId);
+  const incoming = await addAlert({ complaintId: 3 });
+  const restoreCursor = new URLSearchParams({ track: "1", after: "9007199254740999",
+    anchor: trackedResponse.anchor, since: trackedResponse.polledAt });
+  const restarted = await (await expectStatus(`${endpoint}?${restoreCursor}`, credentials, 200)).json();
+  assert.equal(restarted.reset, true);
+  assert.equal(restarted.cursor, incoming.cursor);
+  assert.equal(restarted.anchor, incoming.eventId);
+  assert.ok(restarted.alerts.some(item => item.eventId === incoming.eventId));
+  await pool.query("DELETE FROM complaint_alerts WHERE event_id=$1", [incoming.eventId]);
   console.log("PASS Pilot alerts are deduplicated, restricted to mapped Sephora screens and include the matching tile target");
 
   await pool.query("UPDATE common_monitor_display SET client_id='fixture-other' WHERE id='main'");
@@ -413,6 +534,7 @@ try {
   throw error;
 } finally {
   await stopServer();
+  await media?.dispose();
   await closeTestPool(pool);
   if (created) await admin.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
   await closeTestPool(admin);

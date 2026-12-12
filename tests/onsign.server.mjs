@@ -8,18 +8,16 @@ import fs from "node:fs";
 import pg from "pg";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const databaseName = "sephora_onsign_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
 const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + databaseName;
 const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
 const pool = new pg.Pool({ connectionString: testUrl.toString() });
-let server, logs = "", created = false, checks = 0;
+let server, media, logs = "", created = false, checks = 0;
 const uiFinished = path.resolve(".server-runtime/onsign-ui-finished");
-const photoDirectory = path.resolve(".server-runtime", databaseName + "-photos");
-const locationPhotoDirectory = path.resolve(".server-runtime", databaseName + "-location-photos");
-const screenClientDirectory = path.join(photoDirectory, "clients/client-sephora");
-const locationClientDirectory = path.join(locationPhotoDirectory, "clients/client-sephora");
 const check = (value, message) => { assert.ok(value, message); checks++; console.log("PASS " + message); };
 try {
   await adminPool.query(`CREATE DATABASE "${databaseName}"`); created = true;
@@ -28,13 +26,15 @@ try {
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex"), password = "OnSign-UI-Test-2026!";
+  media = await createTestMediaStorage();
+  const photoDirectory = media.env.SCREEN_PHOTO_DIR;
+  const screenClientDirectory = path.join(photoDirectory, "clients/client-sephora");
+  const locationClientDirectory = path.join(media.env.LOCATION_PHOTO_DIR, "clients/client-sephora");
   server = spawn(process.execPath, ["--require", path.resolve("tests/fixtures/onsign-preload.cjs"), path.resolve(".next/standalone/server.js")], {
-    cwd: process.cwd(), env: { ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), AUTH_URL: origin,
+    cwd: process.cwd(), env: { ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), AUTH_URL: origin,
       AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "onsign-admin@example.test",
       AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
-      ONSIGN_API_TOKEN: "onsign-test-token", ONSIGN_ORGANIZATION_ID: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
-      SCREEN_PHOTO_DIR: photoDirectory,
-      LOCATION_PHOTO_DIR: locationPhotoDirectory,
+      PIXCOM_CLIENT_INTEGRATIONS: "", ONSIGN_API_TOKEN: "onsign-test-token", ONSIGN_ORGANIZATION_ID: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
     }, stdio: ["ignore", "pipe", "pipe"],
   });
   server.stdout.on("data", chunk => { logs += chunk; }); server.stderr.on("data", chunk => { logs += chunk; });
@@ -69,6 +69,7 @@ try {
   const filteredInventory=await request('/api/reports/screens/pdf?os='+encodeURIComponent('v:Windows 10 x86_64')+'&ssid=v:DSI&connectivity=v:Connected',undefined,cookie);
   check(filteredInventory.ok&&filteredInventory.headers.get('content-type')==='application/pdf',"screen PDF accepts combined OnSign filters");
   check((await request('/api/reports/screens/pdf?connectivity=v:Invalid',undefined,cookie)).status===400,"screen PDF rejects invalid OnSign filter values");
+  fs.mkdirSync(".server-runtime", { recursive: true });
   fs.writeFileSync(path.resolve(".server-runtime/onsign-filtered-inventory.pdf"), Buffer.from(await filteredInventory.arrayBuffer()));
   const photoBytes = await sharp({ create: { width: 1600, height: 1000, channels: 3, background: "#d9e9e4" } }).composite([{ input: Buffer.from('<svg width="1600" height="1000"><rect x="480" y="180" width="640" height="520" rx="18" fill="#172823"/><rect x="505" y="205" width="590" height="470" fill="#2b8c71"/><text x="800" y="430" text-anchor="middle" fill="white" font-size="52" font-family="Arial">SCREEN PHOTO</text><text x="800" y="510" text-anchor="middle" fill="white" font-size="30" font-family="Arial">TEST FIXTURE</text><rect x="775" y="700" width="50" height="100" fill="#172823"/><rect x="650" y="800" width="300" height="25" fill="#172823"/></svg>') }]).png().withMetadata({ orientation: 6 }).toBuffer();
   fs.mkdirSync(photoDirectory, { recursive: true });
@@ -78,6 +79,12 @@ try {
     return fetch(origin + "/api/state", { method: "POST", headers: { Cookie: session, Origin: originHeader }, body: form });
   };
   const photoUpdate = { action: "update", type: "screen", id: screen.id, name: screen.name, parentId: location.id, liveUrl: screen.liveUrl, photoAction: "replace", photoExpectedKey: null, expectedVersion: screen.editVersion };
+  async function confirmDeletion(id) {
+    const current = await request("/api/state?activity=none", undefined, cookie);
+    assert.ok(current.ok);
+    const item = (await current.json()).entities.find(entity => entity.id === id);
+    return request("/api/state", { action: "delete", id, expectedDeleteVersion: item.deletePreview.version }, cookie);
+  }
   check((await upload(photoUpdate, photoBytes, "image/png", "")).status === 401, "photo upload requires authentication");
   check((await upload(photoUpdate, photoBytes, "image/png", cookie, "https://attacker.test")).status === 403, "cross-origin photo upload is blocked");
   check((await upload(photoUpdate, Buffer.from("<svg/>"), "image/png")).status === 400, "disguised vector files are rejected before image decoding");
@@ -195,7 +202,7 @@ try {
   check(replacedLed.ok && !fs.existsSync(path.join(screenClientDirectory, ledKeys[2] + ".webp")), "LED photo replacement cleans previous files");
   ledKeys[2] = replacedLedKey;
   check((await galleryChange("media_player", ledKeys[3], "remove")).ok && !fs.existsSync(path.join(screenClientDirectory, ledKeys[3] + ".webp")), "LED photo removal deletes its files");
-  check((await request("/api/state", { action: "delete", id: photoOnly.id }, cookie)).ok && !fs.existsSync(path.join(screenClientDirectory, frontKey + ".webp")) && !fs.existsSync(path.join(screenClientDirectory, issuesKey + ".webp")) && !fs.existsSync(path.join(screenClientDirectory, retainedConnection + ".webp")) && ledKeys.every(photoKey => !fs.existsSync(path.join(screenClientDirectory, photoKey + ".webp"))), "screen deletion removes common, LED, Video Wall and hidden LCD photos");
+  check((await confirmDeletion(photoOnly.id)).ok && !fs.existsSync(path.join(screenClientDirectory, frontKey + ".webp")) && !fs.existsSync(path.join(screenClientDirectory, issuesKey + ".webp")) && !fs.existsSync(path.join(screenClientDirectory, retainedConnection + ".webp")) && ledKeys.every(photoKey => !fs.existsSync(path.join(screenClientDirectory, photoKey + ".webp"))), "screen deletion removes common, LED, Video Wall and hidden LCD photos");
   const locationUpload = (metadata, count = 1, session = cookie, originHeader = origin, bytes = photoBytes, type = "image/png") => {
     const form = new FormData(); form.set("metadata", JSON.stringify(metadata));
     for (let index = 0; index < count; index++) form.set(`locationPhoto${index}`, new Blob([bytes], { type }), `location-${index}.png`);
@@ -295,7 +302,7 @@ try {
   check((await request(photoUrl(), undefined, controllerCookie)).status === 403 && (await upload({ ...photoUpdate, photoExpectedKey: key }, photoBytes, "image/png", controllerCookie)).status === 403, "Controller accounts cannot view or upload private screen photos");
   check((await request(locationPhotoUrl(gallery[0].id), undefined, controllerCookie)).status === 403 && (await locationUpload(locationUpdate([{ uploadIndex: 0, label: "Blocked" }]), 1, controllerCookie)).status === 403, "Controller accounts cannot view or upload private location photos");
   check((await request("/api/state", undefined, controllerCookie).then(response => response.json())).locationPhotos.length === 0, "Controller state omits private location photo metadata");
-  check((await request("/api/state", { action: "delete", id: photoLocation.id }, cookie)).ok && !fs.existsSync(path.join(locationClientDirectory, gallery[0].id + ".webp")), "deleting a location removes its gallery files");
+  check((await confirmDeletion(photoLocation.id)).ok && !fs.existsSync(path.join(locationClientDirectory, gallery[0].id + ".webp")), "deleting a location removes its gallery files");
   check((await request("/api/onsign?screenId=" + location.id, undefined, cookie)).status === 404, "locations cannot expose device information");
   await assert.rejects(() => pool.query("UPDATE entities SET onsign_player_id = 'bad id' WHERE id = $1", [screen.id])); checks++;
   check(true, "database enforces player ID constraints");
@@ -318,13 +325,8 @@ try {
   }
 } finally {
   if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
-  await pool.end();
+  await media?.dispose();
+  await closeTestPool(pool);
   if (created) await adminPool.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
-  await adminPool.end();
-  // Resolve and check this exact disposable fixture directory before recursive removal.
-  const runtimeRoot = path.resolve(".server-runtime") + path.sep;
-  if (!photoDirectory.startsWith(runtimeRoot) || !path.basename(photoDirectory).startsWith(databaseName)) throw new Error("Unsafe test cleanup path");
-  fs.rmSync(photoDirectory, { recursive: true, force: true });
-  if (!locationPhotoDirectory.startsWith(runtimeRoot) || !path.basename(locationPhotoDirectory).startsWith(databaseName)) throw new Error("Unsafe location photo test cleanup path");
-  fs.rmSync(locationPhotoDirectory, { recursive: true, force: true });
+  await closeTestPool(adminPool);
 }

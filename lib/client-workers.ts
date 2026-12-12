@@ -1,5 +1,5 @@
 import { getPool } from "./database";
-import { clientDatabaseRole, runWithWorkspace, validClientId } from "./client-workspace";
+import { clientDatabaseRole, runWithWorkspace, validClientId, workspaceRoleUsableSql } from "./client-workspace";
 import { startPreviewHealthChecks } from "./preview-health-server";
 import { startEmailAlertWorker } from "./email-alert-server";
 import { startWhatsAppAlertWorker } from "./whatsapp-alert-server";
@@ -9,10 +9,11 @@ export function startClientWorkers() {
   shared.pixcomClientWorkerDiscovery = true;
   const tick = async () => {
     try {
-      const clients = (await getPool("sephora").query<{ id: string; name: string }>("SELECT id,name FROM clients WHERE archived_at IS NULL ORDER BY id")).rows;
+      const discovery = getPool("sephora", "worker-discovery");
+      const clients = (await discovery.query<{ id: string; name: string }>("SELECT id,name FROM clients WHERE archived_at IS NULL ORDER BY id")).rows;
       for (const client of clients) {
         if (!validClientId(client.id)) continue;
-        const ready = await getPool("sephora").query("SELECT 1 FROM pg_roles WHERE rolname=$1 AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcanlogin AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolinherit AND NOT rolreplication", [clientDatabaseRole(client.id)]);
+        const ready = await discovery.query(`SELECT 1 FROM pg_roles r WHERE r.rolname=$1 AND (${workspaceRoleUsableSql("r")})`, [clientDatabaseRole(client.id)]);
         if (ready.rowCount) runWithWorkspace(client, () => { startPreviewHealthChecks(); startEmailAlertWorker(); startWhatsAppAlertWorker(); });
       }
     } catch { console.error("Client workers unavailable"); }

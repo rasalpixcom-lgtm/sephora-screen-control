@@ -3,12 +3,12 @@ import { hashPassword } from "@/lib/password";
 import { auditUser, lockFullAdmin, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { isFullAdmin, roles, validPassword, type Role } from "@/lib/auth-policy";
 import { database, type ServerDatabase } from "@/lib/database";
+import { parseLoginId } from "@/lib/login-id.mjs";
 import { readObject, RequestError, requestFailure } from "@/lib/request";
 
 export const runtime = "nodejs";
 const noStore = { "Cache-Control": "no-store" };
 const bad = (error: string, status = 400) => Response.json({ error }, { status, headers: noStore });
-const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function managementSession(headers: Headers) {
   const session = await sessionUser(headers);
@@ -34,6 +34,12 @@ function parseClientIds(value: unknown) {
   return value;
 }
 
+function checkRoleClientAccess(role: Role, clientIds: string[] | null) {
+  if (role === "client_uploader" && !clientIds?.length) {
+    throw new RequestError("Assign at least one client to a Client Uploader.");
+  }
+}
+
 async function checkActiveClients(db: ServerDatabase, clientIds: string[] | null | undefined) {
   if (!clientIds?.length) return;
   const { results } = await db.prepare("SELECT id FROM clients WHERE id = ANY(?::text[]) AND archived_at IS NULL").bind(clientIds).all();
@@ -45,8 +51,8 @@ async function listUsers(db = database()) {
     'SELECT u.id, u.name, u.email, u.role, u.disabled, u.controller_client_ids AS "clientIds", ' +
     'EXTRACT(EPOCH FROM u.updated_at)::text AS "editVersion", ' +
     "(SELECT COUNT(*)::int FROM auth_session s WHERE s.user_id = u.id AND s.expires_at > ?) AS sessions " +
-    "FROM auth_user u WHERE u.role IN ('admin', 'controller') ORDER BY u.created_at",
-  ).bind(new Date()).all()).results;
+    "FROM auth_user u WHERE u.role = ANY(?::text[]) ORDER BY u.created_at",
+  ).bind(new Date(), roles).all()).results;
 }
 
 async function GETHandler(request: Request) {
@@ -75,22 +81,24 @@ async function POSTHandler(request: Request) {
       const now = new Date();
 
       if (body.action === "create") {
-        const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+        const email = parseLoginId(body.email);
         const name = typeof body.name === "string" ? body.name.trim() : "";
-        if (!emailPattern.test(email) || email.length > 254 || !name || name.length > 80 || !roles.includes(body.role as Role)) {
+        const role = body.role as Role;
+        if (!email || !name || name.length > 80 || !roles.includes(role)) {
           throw new RequestError("Enter a name, email-style login ID, and role.");
         }
         if (!validPassword(body.password)) throw new RequestError("Use a password between 12 and 128 characters.");
         const clientIds = parseClientIds(body.clientIds) ?? null;
+        checkRoleClientAccess(role, clientIds);
         if (await transaction.prepare("SELECT id FROM auth_user WHERE email = ?").bind(email).first()) {
           throw new RequestError("This login ID already has an account.");
         }
         await checkActiveClients(transaction, clientIds);
         const id = crypto.randomUUID();
         const password = await hashPassword(body.password);
-        await transaction.prepare("INSERT INTO auth_user (id, name, email, email_verified, created_at, updated_at, role, disabled, controller_client_ids) VALUES (?, ?, ?, false, ?, ?, ?, false, ?::text[])").bind(id, name, email, now, now, body.role, clientIds).run();
+        await transaction.prepare("INSERT INTO auth_user (id, name, email, email_verified, created_at, updated_at, role, disabled, controller_client_ids) VALUES (?, ?, ?, false, ?, ?, ?, false, ?::text[])").bind(id, name, email, now, now, role, clientIds).run();
         await transaction.prepare("INSERT INTO auth_account (id, account_id, provider_id, user_id, password, created_at, updated_at) VALUES (?, ?, 'credential', ?, ?, ?, ?)").bind(crypto.randomUUID(), id, id, password, now, now).run();
-        await auditUser("created " + body.role + " account", email, actor.email, transaction);
+        await auditUser("created " + role + " account", email, actor.email, transaction);
         return listUsers(transaction);
       }
 
@@ -119,21 +127,23 @@ async function POSTHandler(request: Request) {
         if (!roles.includes(role) || typeof disabled !== "boolean") throw new RequestError("Choose a valid role and status.");
         const requestedClientIds = parseClientIds(body.clientIds);
         const clientIds = requestedClientIds === undefined ? target.clientIds : requestedClientIds;
+        checkRoleClientAccess(role, clientIds);
         const remainsFullAdmin = !disabled && isFullAdmin(role, clientIds);
         if (target.id === actor.id && !remainsFullAdmin) throw new RequestError("You cannot remove your own All clients Admin access.");
         if (!target.disabled && isFullAdmin(target.role, target.clientIds) && !remainsFullAdmin) {
           const other = await transaction.prepare("SELECT 1 FROM auth_user WHERE id <> ? AND role = 'admin' AND NOT disabled AND controller_client_ids IS NULL LIMIT 1").bind(target.id).first();
           if (!other) throw new RequestError("Keep at least one enabled All clients Admin.");
         }
-        const email = body.email === undefined ? target.email : typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+        // Existing accounts may have a legacy login ID. Validate replacements and allow other edits.
+        const email = body.email === undefined || body.email === target.email ? target.email : parseLoginId(body.email);
         const name = body.name === undefined ? null : typeof body.name === "string" ? body.name.trim() : "";
-        if (!emailPattern.test(email) || email.length > 254 || (name !== null && (!name || name.length > 80))) {
+        if (email === null || (name !== null && (!name || name.length > 80))) {
           throw new RequestError("Enter a valid name and email-style login ID.");
         }
         if (await transaction.prepare("SELECT id FROM auth_user WHERE email = ? AND id <> ?").bind(email, target.id).first()) {
           throw new RequestError("This login ID already has an account.");
         }
-        await checkActiveClients(transaction, requestedClientIds);
+        await checkActiveClients(transaction, role === "client_uploader" && target.role !== role ? clientIds : requestedClientIds);
         await transaction.prepare(
           "UPDATE auth_user SET name = COALESCE(?, name), email = ?, role = ?, disabled = ?, " +
           "updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond'), " +

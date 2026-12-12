@@ -97,7 +97,7 @@ function fixture({ enableSpeech = true } = {}) {
     requests.push({ url, options });
     return new Promise(resolve => replies.push(resolve));
   };
-  const context = vm.createContext({ module: { exports: {} }, window, hooks, testFetch, AbortController, encodeURIComponent });
+  const context = vm.createContext({ module: { exports: {} }, window, hooks, testFetch, AbortController, URLSearchParams });
   vm.runInContext(source("alerts"), context);
   const onTargetChange = value => { target = value ? [value.clientId, value.screenId] : null; };
   function render() {
@@ -136,7 +136,7 @@ function fixture({ enableSpeech = true } = {}) {
 }
 
 const overlay = fixture();
-assert.equal(overlay.requests[0].url, "/api/monitor-complaint-alerts");
+assert.equal(overlay.requests[0].url, "/api/monitor-complaint-alerts?track=1");
 assert.equal(overlay.requests[0].options.headers.Authorization, `Bearer ${key}`);
 assert.equal(overlay.requests[0].options.headers["X-Monitor-Alert-Key"], alertKey);
 assert.equal(overlay.button(), undefined);
@@ -216,7 +216,7 @@ await unavailable.reply(404);
 assert.equal(unavailable.message(), undefined, "A wall opened while alerts are disabled stays hidden");
 await unavailable.advance(3_000);
 assert.equal(unavailable.requests.length, 2);
-assert.equal(unavailable.requests.at(-1).url, "/api/monitor-complaint-alerts");
+assert.equal(unavailable.requests.at(-1).url, "/api/monitor-complaint-alerts?track=1");
 await unavailable.reply(200, { cursor: "5", voiceEnabled: true, alerts: [event("5", "Previous")] });
 assert.equal(unavailable.message(), "", "The first successful response still starts at the live cursor");
 await unavailable.advance(3_000);
@@ -269,5 +269,48 @@ unmounted.cleanup();
 assert.equal(unmounted.requests[0].options.signal.aborted, true);
 await unmounted.reply(200, { cursor: "5", alerts: [] });
 assert.equal(unmounted.message(), undefined, "A response after unmount cannot reopen the overlay");
+
+const restored = fixture();
+const polledAt = "2026-12-08T10:00:00.000Z";
+await restored.reply(200, { cursor: "50", anchor: "prior-event", polledAt, alerts: [] });
+await restored.advance(3_000);
+const restoreParams = new URL(restored.requests.at(-1).url, "http://localhost").searchParams;
+assert.equal(restoreParams.get("after"), "50");
+assert.equal(restoreParams.get("anchor"), "prior-event");
+assert.equal(restoreParams.get("since"), polledAt);
+await restored.reply(200, { cursor: "7", anchor: "new-event", polledAt, reset: true, recovering: true,
+  alerts: [event("7", "New complaint after restore", "high")] });
+assert.equal(restored.priority(), "high");
+await restored.advance(3_000);
+const recoveryParams = new URL(restored.requests.at(-1).url, "http://localhost").searchParams;
+assert.equal(recoveryParams.get("after"), "7");
+assert.equal(recoveryParams.get("anchor"), "new-event");
+assert.equal(recoveryParams.get("since"), polledAt);
+assert.equal(recoveryParams.get("recover"), "1");
+const caughtUpAt = "2026-12-08T10:00:06.000Z";
+await restored.reply(200, { cursor: "8", anchor: "latest-event", polledAt: caughtUpAt, alerts: [] });
+await restored.advance(3_000);
+const liveParams = new URL(restored.requests.at(-1).url, "http://localhost").searchParams;
+assert.equal(liveParams.get("after"), "8");
+assert.equal(liveParams.get("since"), caughtUpAt);
+assert.equal(liveParams.has("recover"), false);
+restored.cleanup();
+
+const pendingAtRestore = fixture({ enableSpeech: false });
+await pendingAtRestore.reply(200, { cursor: "50", anchor: "prior", polledAt, alerts: [] });
+await pendingAtRestore.advance(3_000);
+await pendingAtRestore.reply(200, { cursor: "52", anchor: "queued", polledAt,
+  alerts: [event("51", "Current complaint"), event("52", "Waiting complaint")] });
+await pendingAtRestore.advance(3_000);
+await pendingAtRestore.reply(200, { cursor: "8", anchor: "new", polledAt, reset: true,
+  alerts: [event("7", "Waiting complaint"), event("8", "New complaint")] });
+assert.match(pendingAtRestore.message(), /Current complaint/);
+await pendingAtRestore.advance(7_000);
+assert.match(pendingAtRestore.message(), /Waiting complaint/);
+await pendingAtRestore.advance(10_000);
+assert.match(pendingAtRestore.message(), /New complaint/);
+await pendingAtRestore.advance(10_000);
+assert.equal(pendingAtRestore.message(), "");
+pendingAtRestore.cleanup();
 
 console.log("Complaint alert UI checks passed: fragment isolation, replay, deduplication, queue, shared voice settings, speech fallback, feed recovery, authorization, and optional screen targets.");

@@ -48,10 +48,13 @@ async function GETHandler(request: Request) {
     for (const item of snapshot.sharedPhotos) sharedPhotos.push(await photo(item.label || `Location photo ${item.position + 1}`, item.id, true));
     const report: ScreenDetailsReport = { ...snapshot.screen, hardware: snapshot.hardware, ppm: snapshot.ppm, locationDetails: snapshot.locationDetails, screenPhotos, locationPhotos: sharedPhotos, includeLocationPhotos };
     const pdf = await renderScreenDetailsPdf(report);
-    const name = snapshot.screen.name.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, "-").trim().slice(0, 100).replace(/[. ]+$/, "") || "screen";
+    const safeName = snapshot.screen.name.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, "-").trim();
+    const name = Array.from(safeName).slice(0, 100).join("").replace(/[. ]+$/, "") || "screen";
     const filename = `${name} - Screen Details.pdf`;
+    const fallbackFilename = filename.replace(/[^\x20-\x7e]/g, "_");
+    const encodedFilename = encodeURIComponent(filename).replace(/[!'()*]/g, value => "%" + value.charCodeAt(0).toString(16).toUpperCase());
     return new Response(new Uint8Array(pdf), { headers: {
-      "Content-Type": "application/pdf", "Content-Disposition": `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      "Content-Type": "application/pdf", "Content-Disposition": `attachment; filename="${fallbackFilename}"; filename*=UTF-8''${encodedFilename}`,
       "Cache-Control": "private, no-store", Vary: "Cookie", "X-Content-Type-Options": "nosniff",
     } });
   } catch (error) { return requestFailure(error); }

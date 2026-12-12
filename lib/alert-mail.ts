@@ -54,8 +54,11 @@ export async function sendAlertMail(mail:AlertMail):Promise<MailResult> {
       ...(logo?{attachments:[{filename:"pixcom.png",content:logo,contentType:"image/png",cid:"pixcom-alert-logo",contentDisposition:"inline" as const}]}:{})});
     return {accepted:result.accepted ?? [],rejected:result.rejected ?? []};
   } catch (cause) {
-    const error=cause as {code?:string;command?:string;responseCode?:number;syscall?:string};
-    const knownFailure=!!error.responseCode||error.code==="EAUTH"||error.code==="EDNS"||error.syscall==="connect";
+    const error=cause as {code?:string;timeoutType?:string;responseCode?:number;syscall?:string};
+    // Nodemailer marks setup phases explicitly. A generic socket timeout can occur after DATA.
+    const setupTimeout=error.code==="ETIMEDOUT"
+      && (error.timeoutType==="CONNECT_TIMEOUT"||error.timeoutType==="GREETING_TIMEOUT"||error.timeoutType==="UPGRADE_TIMEOUT");
+    const knownFailure=setupTimeout||!!error.responseCode||error.code==="EAUTH"||error.code==="EDNS"||error.syscall==="connect";
     const uncertain=!knownFailure;
     throw new AlertMailError(uncertain?"uncertain":error.code==="EAUTH"?"authentication":error.responseCode?"rejected":"connection",uncertain);
   } finally {transport.close();}

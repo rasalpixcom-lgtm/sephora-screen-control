@@ -6,6 +6,10 @@ export type EmailAlertDelivery = { id:string; kind:"unavailable"|"recovery"|"tes
 export type ManualAlertPreview = { screenCount:number; recipientCount:number; confirmationToken:string };
 export type EmailAlertSnapshot = { settings:EmailAlertSettings; sender:{configured:boolean; address:string|null}; deliveries:EmailAlertDelivery[] };
 export class EmailAlertInputError extends Error {}
+export const alertSettingsChangedCode = "alert_settings_changed";
+export function validAlertSettingsRevision(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
+}
 export function validEmail(value:unknown): value is string {
   return typeof value === "string" && value.length <= 254 && /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/.test(value) && !value.split("@")[0].includes("..") && !value.startsWith(".") && !value.split("@")[0].endsWith(".");
 }
@@ -22,7 +26,7 @@ export function parseEmailAlertSettings(body:Record<string,unknown>):EmailAlertS
     recipients.push(email);
   }
   if (body.enabled && !recipients.length) throw new EmailAlertInputError("Add at least one recipient before enabling alerts.");
-  if (typeof body.revision!=="string" || !/^[a-f0-9-]{36}$/i.test(body.revision)) throw new EmailAlertInputError("Reload the alert settings and try again.");
+  if (!validAlertSettingsRevision(body.revision)) throw new EmailAlertInputError("Reload the alert settings and try again.");
   return {enabled:body.enabled,thresholdMinutes:Number(body.thresholdMinutes),groupingMinutes:Number(body.groupingMinutes),recoveryEmail:body.recoveryEmail,recipients,revision:body.revision};
 }
 export const deliveryErrorMessages:Record<string,string> = {

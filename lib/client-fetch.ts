@@ -1,7 +1,7 @@
 // Avoid leaving a form or monitoring poll stuck indefinitely during an outage.
-export async function clientFetch(input: RequestInfo | URL, options?: RequestInit) {
+export async function clientFetch(input: RequestInfo | URL, options?: RequestInit, timeoutMs = 15000) {
   const callerSignal = options?.signal === undefined && input instanceof Request ? input.signal : options?.signal;
-  const timeoutSignal = AbortSignal.timeout(15000);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
   const headers = workspaceRequestHeaders(input, options?.headers);
   try { return await fetch(input, { ...options, headers, signal }); }

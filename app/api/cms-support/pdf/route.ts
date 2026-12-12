@@ -2,8 +2,9 @@ import { withWorkspace } from "@/lib/client-workspace";
 import { NextRequest } from "next/server";
 import { currentUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import { cmsId, type CmsPayload } from "@/lib/cms-support";
-import { renderCmsPdf } from "@/lib/cms-pdf";
+import { cmsId, cmsSchedulingTimeLabel, sameCmsPlaybackPeriod, type CmsPayload } from "@/lib/cms-support";
+import { loadLinkedRequestDetails } from "@/lib/cms-support-server";
+import { renderCmsPdf, type CmsPdfSelection } from "@/lib/cms-pdf";
 import { RequestError, requestFailure } from "@/lib/request";
 import { cmsResultFilterDescription, filterCmsResults, parseCmsResultFilters } from "@/lib/cms-result-filters";
 export const runtime = "nodejs";
@@ -25,16 +26,27 @@ async function GETHandler(request: NextRequest) {
       pdf = report.pdf; filename = `cms-${report.update_id.slice(0, 8)}-r${report.revision}.pdf`;
     } else {
       if (!cmsId(id)) throw new RequestError("Choose a content update.");
-      const row = await database().prepare("SELECT payload, image, version FROM cms_updates WHERE id = ?").bind(id).first<{ payload: CmsPayload; image: Buffer | null; version: string }>();
+      const db = database();
+      const row = await db.prepare("SELECT payload, image, version FROM cms_updates WHERE id = ?").bind(id).first<{ payload: CmsPayload; image: Buffer | null; version: string }>();
       if (!row) throw new RequestError("Content update not found.", 404);
-      let payload = row.payload, selection;
+      if (row.payload.withdrawn) throw new RequestError("This CMS draft was withdrawn when its request was returned for correction.", 409);
+      const { linkedScreenIds, linkedPlaybackPeriod } = await loadLinkedRequestDetails(db, id);
+      if (linkedScreenIds.length && !linkedPlaybackPeriod) throw new RequestError("Linked client requests have conflicting playback dates.", 409);
+      if (linkedPlaybackPeriod && !sameCmsPlaybackPeriod(row.payload, linkedPlaybackPeriod)) {
+        throw new RequestError("Restore the client's playback dates before exporting this update.", 409);
+      }
+      let payload = row.payload;
+      let selection: CmsPdfSelection | undefined;
       if (filtered) {
         if (params.get("version") !== row.version) throw new RequestError("This update has changed. Refresh it before exporting.", 409);
         let filters;
         try { filters = parseCmsResultFilters(params); } catch (error) { throw new RequestError(error instanceof Error ? error.message : "Invalid filters."); }
         const screens = filterCmsResults(payload.screens, filters);
         if (!screens.length) throw new RequestError("No screens match these filters.");
-        selection = { description: cmsResultFilterDescription(filters), total: payload.screens.length };
+        selection = {
+          description: cmsResultFilterDescription(filters), total: payload.screens.length,
+          schedulingTimeLabel: cmsSchedulingTimeLabel(payload.screens),
+        };
         payload = { ...payload, screens };
       }
       pdf = await renderCmsPdf(payload, row.image, `CMS-${id.slice(0, 8).toUpperCase()}`, new Date().toISOString(), true, selection);

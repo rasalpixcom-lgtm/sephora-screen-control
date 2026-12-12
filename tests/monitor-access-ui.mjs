@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { build } from "esbuild";
+import { startOnSignStream, WARNING_DELAY_MS } from "../lib/onsign-stream.ts";
 
 const mocks = {
   react: "export const useState=h=>testHooks.state(h),useRef=h=>testHooks.ref(h),useEffect=fn=>testHooks.effect(fn),useCallback=fn=>fn,useMemo=fn=>fn();",
-  "react/jsx-runtime": "export const jsx=(type,props)=>({type,props}),jsxs=jsx,Fragment='fragment';",
+  "react/jsx-runtime": "export const jsx=(type,props,key)=>({type,props,key}),jsxs=jsx,Fragment='fragment';",
   "lucide-react": "export const ChevronLeft='icon',ChevronRight='icon',CircleHelp='icon',Expand='icon',MapPin='icon',Monitor='icon',Pause='icon',Play='icon',Plus='icon',UserRound='icon',Settings2='icon',SlidersHorizontal='icon',Trash2='icon',X='icon';",
   "next/link": "export default 'link';",
   "@/components/ui/dialog": "export const Dialog='dialog',DialogContent='dialog-content',DialogDescription='dialog-description',DialogHeader='dialog-header',DialogTitle='dialog-title';",
@@ -47,7 +48,7 @@ async function monitor({ commonMonitor = false, monitorKey = "" } = {}) {
     return new Promise(resolve => { reply = resolve; });
   };
   const context = vm.createContext({
-    module: { exports: {} }, testHooks, testFetch, queueMicrotask,
+    module: { exports: {} }, testHooks, testFetch, queueMicrotask, URL,
     window: { location: { search: "?client=fixture" }, setInterval(callback) { poll = callback; } },
   });
   vm.runInContext(bundle.outputFiles[0].text, context);
@@ -62,6 +63,19 @@ async function monitor({ commonMonitor = false, monitorKey = "" } = {}) {
   return {
     requests,
     poll: () => poll(),
+    goToPage(label) {
+      const button = elements(render()).find(node => node.props["aria-label"] === label);
+      assert.ok(button, `Missing wall pager button: ${label}`);
+      button.props.onClick();
+    },
+    previews() {
+      return elements(render()).filter(node => node.props.screen).flatMap(card => {
+        const preview = elements(card.type(card.props)).find(node => node.type === "onsign-preview");
+        if (!preview) return [];
+        const { screenId, token, getFreshness } = preview.props;
+        return [{ key: card.key, screenId, token, freshness: getFreshness(screenId, token) }];
+      });
+    },
     async settle(status, body) {
       assert.ok(reply, "An outstanding poll must exist");
       reply({ status, ok: status < 300, async json() {
@@ -107,3 +121,67 @@ dedicated.poll();
 assert.deepEqual(await dedicated.settle(401), { screens: [], rotating: false, alert: "This monitor link is missing or inactive. Ask an Admin for the current link." });
 
 console.log("10 monitoring wall access UI checks passed.");
+
+const sharedPreviewUrl = "https://app.onsign.tv/embed/shared-source";
+const sameSourceWall = {
+  ...wall,
+  entities: wall.entities.map((screen, index) => index < 2 ? { ...screen, liveUrl: sharedPreviewUrl } : screen),
+};
+const rotating = await monitor({ commonMonitor: true });
+await rotating.settle(200, sameSourceWall);
+let now = 0, nextTimer = 0;
+const timers = new Map(), warnings = [];
+const environment = {
+  createSocket: () => ({ binaryType: "", readyState: 0, close() {}, send() {} }),
+  now: () => now,
+  setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, at: now + delay }); return id; },
+  clearTimeout(id) { timers.delete(id); },
+};
+function advance(ms) {
+  const end = now + ms;
+  for (;;) {
+    const next = [...timers].filter(([, task]) => task.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+    if (!next) break;
+    const [id, task] = next;
+    now = task.at;
+    timers.delete(id);
+    task.callback();
+  }
+  now = end;
+}
+const mountPreviews = previews => previews.map(({ screenId, token, freshness }) => startOnSignStream(token, {
+  freshness, onStatus() {}, async onFrame() {}, onStale(stale) { if (stale) warnings.push(screenId); },
+}, environment));
+const firstPage = rotating.previews();
+const firstVisit = mountPreviews(firstPage);
+advance(20000);
+rotating.goToPage("Next set");
+firstVisit.forEach(stream => stream.dispose());
+assert.deepEqual(rotating.previews(), []);
+assert.deepEqual(firstPage.map(preview => preview.freshness.missingMs), [20000, 20000]);
+advance(10000);
+rotating.goToPage("Previous set");
+const nextPage = rotating.previews();
+assert.deepEqual(nextPage.map(preview => preview.screenId), ["screen-0", "screen-1"]);
+for (const [index, preview] of nextPage.entries()) assert.equal(preview.freshness, firstPage[index].freshness);
+const nextVisit = mountPreviews(nextPage);
+advance(WARNING_DELAY_MS - 20000 - 1);
+assert.deepEqual(warnings, [], "Two cards sharing a preview source still wait 60 visible seconds each");
+advance(1);
+assert.deepEqual(warnings, ["screen-0", "screen-1"]);
+nextVisit.forEach(stream => stream.dispose());
+
+rotating.poll();
+await rotating.settle(200, {
+  ...sameSourceWall, entities: [{ ...sameSourceWall.entities[0], liveUrl: "https://app.onsign.tv/embed/replacement" }, ...sameSourceWall.entities.slice(1)],
+});
+const changedSource = rotating.previews();
+assert.equal(changedSource[0].freshness.missingMs, 0, "Replacing one preview resets only that screen's timer");
+assert.equal(changedSource[1].freshness, firstPage[1].freshness);
+
+rotating.poll();
+await rotating.settle(200, { ...sameSourceWall, clientId: "next-client" });
+const switchedClient = rotating.previews();
+assert.notEqual(switchedClient[1].key, changedSource[1].key, "A client switch remounts a screen with the same ID and token");
+assert.deepEqual(switchedClient.map(preview => preview.freshness.missingMs), [0, 0]);
+console.log("Monitoring wall timers stay independent across shared sources, rotation, source changes, and client switches.");

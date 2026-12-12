@@ -13,14 +13,42 @@ const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname='/postgres';
 const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname='/'+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}), pool=new pg.Pool({connectionString:testUrl.href});
 const photoDir=await fs.mkdtemp(path.resolve('.server-runtime/client-selection-photos-'));
-let server,created=false,logs='',checks=0;
+const videoDir=path.join(photoDir,'videos');
+const pendingClient = 'pending-' + name.slice(-16);
+const runtimeRole = clientId => 'pixcom_client_' + crypto.createHash('md5').update(clientId).digest('hex');
+const pendingRole = runtimeRole(pendingClient);
+const appLogin = name + '_app';
+const appPassword = crypto.randomBytes(24).toString('hex');
+const appUrl = new URL(testUrl);
+appUrl.username = appLogin;
+appUrl.password = appPassword;
+appUrl.searchParams.delete('user');
+appUrl.searchParams.delete('password');
+let server,created=false,appLoginCreated=false,pendingRoleCreated=false,logs='',checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log('PASS '+label)};
+const grantAppRole = role => admin.query(`GRANT "${role}" TO "${appLogin}"`);
 
 try {
+ await fs.mkdir(videoDir);
+ await fs.writeFile(path.join(videoDir,'.content-video-active'),'');
  await admin.query(`CREATE DATABASE "${name}"`);created=true;await migrate(pool);await migrate(pool);
+ await admin.query(`CREATE ROLE "${appLogin}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${appPassword}'`);
+ appLoginCreated = true;
+ await admin.query(`GRANT CONNECT ON DATABASE "${name}" TO "${appLogin}"`);
+ await grantAppRole('pixcom_sephora_runtime');
  const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
  const origin=`http://127.0.0.1:${port}`,token=crypto.randomBytes(32).toString('hex'),password='CMS-UI-Test-2026!';
- server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,COMPLAINT_ALERTS_ENABLED:'false',SCREEN_PHOTO_DIR:path.join(photoDir,'screen'),LOCATION_PHOTO_DIR:path.join(photoDir,'location'),PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'cms-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',PIXCOM_CLIENT_INTEGRATIONS:'{"sephora":{},"other":{}}',EMAIL_ALERT_WORKER_DISABLED:'true',WHATSAPP_ALERT_WORKER_DISABLED:'true',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},windowsHide:true,stdio:['ignore','pipe','pipe']});
+ const env = {
+  ...process.env,
+  DATABASE_URL:appUrl.href, PORT:String(port), HOSTNAME:'127.0.0.1', AUTH_URL:origin, AUTH_ADDITIONAL_ORIGINS:'',
+  AUTH_SECRET:crypto.randomBytes(48).toString('hex'), AUTH_ADMIN_EMAIL:'cms-admin@example.test',
+  AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'), AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),
+  SCREEN_PHOTO_DIR:path.join(photoDir,'screen'), LOCATION_PHOTO_DIR:path.join(photoDir,'location'),
+  CONTENT_VIDEO_DIR:videoDir, CONTENT_VIDEO_DEFAULT_DIR:'', CONTENT_VIDEO_ARCHIVE_DIR:'',
+  PIXCOM_CLIENT_INTEGRATIONS:'{"sephora":{},"other":{}}', COMPLAINT_ALERTS_ENABLED:'false', PREVIEW_WORKER_DISABLED:'true',
+  EMAIL_ALERT_WORKER_DISABLED:'true', WHATSAPP_ALERT_WORKER_DISABLED:'true',
+ };
+ server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env,windowsHide:true,stdio:['ignore','pipe','pipe']});
  server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+'/api/health')).ok){ready=true;break}}catch{} await new Promise(r=>setTimeout(r,250));}
  assert.ok(ready,'server health: '+logs.slice(-2000));
@@ -34,6 +62,8 @@ try {
  await pool.query("INSERT INTO clients(id,slug,name) VALUES('other','other','Other Client'),('unassigned','unassigned','Private Client')");
  await pool.query("SELECT pixcom_provision_client('other')");
  await pool.query("SELECT pixcom_provision_client('unassigned')");
+ await grantAppRole(runtimeRole('other'));
+ await grantAppRole(runtimeRole('unassigned'));
  await pool.query("INSERT INTO client_memberships(client_id,user_id,role) VALUES('other',$1,'admin')",[adminId]);
  const select=async(id,session=cookie)=>{const r=await request('/api/workspaces',{clientId:id},session);assert.ok(r.ok,await r.clone().text());return session+'; '+r.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');};
  check((await fetch(origin+'/workspaces',{redirect:'manual'})).status===307,'picker requires sign in');
@@ -117,9 +147,121 @@ try {
  check((await request('/api/state',{action:'create',type:'country',name:'No elevation'},only)).status===403,'client membership cannot elevate global controller');
  check((await request('/api/workspaces',{clientId:'sephora'},onlyCookie)).status===200,'Controller can select Sephora without assignment');
  check((await pool.query("SELECT count(*)::int AS n FROM entities WHERE name IN ('Stale tab','Foreign edit','Denied','No elevation')")).rows[0].n===0,'all rejected writes leave original data unchanged');
+
+ await pool.query("INSERT INTO clients (id,slug,name) VALUES ($1,$1,'Pending workspace')", [pendingClient]);
+ // A role left from another database in the cluster has no grants here yet.
+ await admin.query(`CREATE ROLE "${pendingRole}" NOLOGIN NOINHERIT`);
+ pendingRoleCreated = true;
+ const rejectedSelection = await request('/api/workspaces', {clientId:pendingClient}, cookie);
+ check(rejectedSelection.status === 409 && !rejectedSelection.headers.getSetCookie().some(value => value.startsWith('pixcom-workspace=')),
+   'an existing runtime role without database grants cannot be selected');
+ check((await request('/api/health')).ok, 'a pending role without local grants does not block readiness');
+
+ const pendingEmail = 'pending-uploader@example.test';
+ check((await request('/api/users', {action:'create',name:'Pending uploader',email:pendingEmail,role:'client_uploader',clientIds:[pendingClient],password}, cookie)).ok,
+   'a Client Uploader can be assigned while the workspace awaits provisioning');
+ const pendingLogin = await request('/api/auth/sign-in/email', {email:pendingEmail,password});
+ assert.ok(pendingLogin.ok);
+ const pendingCookie = pendingLogin.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
+ const pendingPicker = await fetch(origin + '/workspaces', {headers:{Cookie:pendingCookie},redirect:'manual'});
+ check(pendingPicker.ok && (await pendingPicker.text()).includes('Pending workspace'), 'the sole uploader stays in the picker until provisioning');
+ const pendingRequest = await request('/api/content-requests', undefined, pendingCookie);
+ check(pendingRequest.status === 403 && /needs server setup/.test((await pendingRequest.json()).error),
+   'direct Content Requests access returns a clear setup error');
+ await pool.query('SELECT pixcom_provision_client($1)', [pendingClient]);
+ await grantAppRole(pendingRole);
+ const readyPicker = await fetch(origin + '/workspaces', {headers:{Cookie:pendingCookie},redirect:'manual'});
+ check(readyPicker.status === 307 && readyPicker.headers.get('location') === '/content-requests'
+   && (await request('/api/content-requests', undefined, pendingCookie)).ok, 'applying the grants opens the workspace for the same uploader session');
+ const workspaceGrants = [
+    ['clients', 'SELECT'], ['server_migrations', 'SELECT'], ['entities', 'SELECT'],
+    ['content_requests', 'SELECT'], ['content_requests', 'INSERT'], ['content_requests', 'UPDATE'],
+    ['content_media', 'SELECT'], ['content_media', 'INSERT'], ['content_media', 'UPDATE'], ['content_media', 'DELETE'],
+    ['content_request_cms_targets', 'SELECT'], ['content_request_cms_targets', 'INSERT'], ['content_request_cms_targets', 'DELETE'],
+   ['content_media_folders', 'SELECT'], ['content_media_folders', 'INSERT'],
+   ['content_media_folder_entries', 'SELECT'], ['content_media_folder_entries', 'INSERT'],
+ ];
+ for (const [table, privilege] of workspaceGrants) {
+   await pool.query(`REVOKE ${privilege} ON public.${table} FROM "${pendingRole}"`);
+   try {
+     const denied = await request('/api/workspaces', {clientId:pendingClient}, pendingCookie);
+     const library = await request('/api/content-media?folder=metadata', undefined, pendingCookie);
+     check(denied.status === 409 && !denied.headers.getSetCookie().some(value => value.startsWith('pixcom-workspace='))
+       && library.status === 403 && /needs server setup/.test((await library.json()).error),
+     `workspace access detects missing ${privilege} on ${table}`);
+     check((await fetch(origin + '/api/health')).status === 503, `health detects missing ${privilege} on ${table} in a non-Sephora workspace`);
+   } finally {
+     await pool.query(`GRANT ${privilege} ON public.${table} TO "${pendingRole}"`);
+   }
+ }
+ check((await fetch(origin + '/api/health')).ok && (await request('/api/content-media?folder=metadata', undefined, pendingCookie)).ok,
+   'restoring the workspace grants recovers health and Media Library access for the same uploader session');
+ await pool.query(`REVOKE SELECT ON public.clients, public.server_migrations FROM "${pendingRole}"`);
+ try {
+   const { rows: [permissions] } = await pool.query(`SELECT
+     pg_has_role($1::name, r.oid, 'SET') AS "canSetRole",
+     has_table_privilege(r.oid, 'public.clients', 'SELECT') AS "canReadClients",
+     has_table_privilege(r.oid, 'public.server_migrations', 'SELECT') AS "canReadMigrations",
+     has_table_privilege(r.oid, 'public.content_media', 'INSERT') AS "canInsertMedia"
+     FROM pg_roles r WHERE r.rolname=$2`, [appLogin, pendingRole]);
+   assert.deepEqual(permissions, { canSetRole: true, canReadClients: false, canReadMigrations: false, canInsertMedia: true },
+     'the runtime role retains membership and local scope grants when both base reads are revoked');
+   check((await request('/api/health')).status === 503, 'health detects partial provisioning after both base reads are revoked');
+   check((await request('/api/workspaces', {clientId:pendingClient}, pendingCookie)).status === 409,
+     'selection rejects the partially provisioned workspace after both base reads are revoked');
+ } finally {
+   await pool.query(`GRANT SELECT ON public.clients, public.server_migrations TO "${pendingRole}"`);
+ }
+ check((await request('/api/health')).ok && (await request('/api/workspaces', {clientId:pendingClient}, pendingCookie)).ok,
+   'restoring both base reads recovers readiness and workspace access');
+ await admin.query(`REVOKE "${pendingRole}" FROM "${appLogin}"`);
+ try {
+   const { rows: [permissions] } = await pool.query(`SELECT pg_has_role($1::name, runtime_role.oid, 'SET') AS "canSetRole",
+     has_table_privilege(runtime_role.oid, 'public.content_media', 'INSERT') AS "canInsert"
+     FROM pg_roles runtime_role WHERE runtime_role.rolname=$2`, [appLogin, pendingRole]);
+   assert.deepEqual(permissions, { canSetRole: false, canInsert: true }, 'the runtime role retains its table grants after membership is revoked');
+   check((await request('/api/health')).status === 503, 'health detects missing membership in a provisioned workspace role');
+   check((await request('/api/workspaces', {clientId:pendingClient}, pendingCookie)).status === 409,
+     'selection also rejects the provisioned workspace while membership is missing');
+ } finally {
+   await grantAppRole(pendingRole);
+ }
+ check((await request('/api/health')).ok && (await request('/api/workspaces', {clientId:pendingClient}, pendingCookie)).ok,
+   'restoring workspace membership recovers health and selection for the same session');
+ const savedWorkspace = await select(pendingClient);
+ check((await request('/api/state', undefined, savedWorkspace)).ok, 'saved workspace opens inventory before runtime role drift');
+ const monitorFixture = await request('/api/monitor-link', {action:'create'}, savedWorkspace);
+ assert.ok(monitorFixture.ok);
+ const monitorKey = new URL((await monitorFixture.json()).link).hash.slice(5);
+ const readScopedWall = () => fetch(origin + '/api/monitor-state?client=' + pendingClient,
+   { headers: { Authorization: 'Bearer ' + monitorKey } });
+ check((await readScopedWall()).ok, 'private monitor opens its workspace before runtime role drift');
+ // This fixture changes a role attribute without granting elevated capabilities or role memberships.
+ await admin.query(`ALTER ROLE "${pendingRole}" INHERIT`);
+ try {
+   check((await request('/api/health')).status === 503, 'health rejects a provisioned role with unexpected attributes');
+   check((await request('/api/workspaces', {clientId:pendingClient}, cookie)).status === 409,
+     'fresh workspace selection rejects the altered role');
+   check((await request('/api/state', undefined, savedWorkspace)).status === 503,
+     'saved workspace inventory rejects the altered role even with a warm connection');
+   check((await readScopedWall()).status === 503, 'the existing private monitor link also rejects the altered role');
+ } finally {
+   await admin.query(`ALTER ROLE "${pendingRole}" NOINHERIT`);
+ }
+ check((await request('/api/health')).ok && (await request('/api/state', undefined, savedWorkspace)).ok
+   && (await readScopedWall()).ok, 'restoring safe role attributes restores health, saved sessions, and monitor links');
+  await pool.query('REVOKE UPDATE ON public.content_media FROM pixcom_sephora_runtime');
+  try {
+    check((await fetch(origin + '/api/health')).status === 503, 'health detects a missing write grant on the default runtime role');
+  } finally {
+    await pool.query('GRANT UPDATE ON public.content_media TO pixcom_sephora_runtime');
+  }
  console.log(checks+' client selection integration checks passed.');
 } finally {
  if(server && server.exitCode===null){const exit=once(server,'exit');server.kill();await exit;}
  await fs.rm(photoDir,{recursive:true,force:true});
- await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);await admin.end();
+ await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+ if(appLoginCreated)await admin.query(`DROP ROLE "${appLogin}"`);
+ if(pendingRoleCreated)await admin.query(`DROP ROLE "${pendingRole}"`);
+ await admin.end();
 }

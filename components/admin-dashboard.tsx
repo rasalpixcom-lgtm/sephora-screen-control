@@ -16,7 +16,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 
-import type { Activity, Display, Entity, EntityType, LocationPhoto, Member } from "@/lib/store";
+import type { Activity, Display, Entity, EntityType, InventoryDeletePreview, LocationPhoto, Member } from "@/lib/store";
 
 import { ThemeToggle } from "@/components/theme-toggle";
 
@@ -30,6 +30,7 @@ import ActivityPanel from "@/components/activity-panel";
 import LocationPicker from "@/components/location-picker";
 import PreviewReportsPanel from "@/components/preview-reports-panel";
 import CmsSupportPanel from "@/components/cms-support-panel";
+import ContentRequestsPanel from "@/components/content-requests-panel";
 import EmailAlertPanel from "@/components/email-alert-panel";
 import WhatsAppAlertPanel from "@/components/whatsapp-alert-panel";
 import SettingsTabs from "@/components/settings-tabs";
@@ -51,11 +52,11 @@ import type { SharedGeographyPlace, SharedPlaceType } from "@/lib/shared-geograp
 
 type State = { locationDetails: Record<string, LocationDetails>; entities: Entity[]; members: Member[]; locationPhotos: LocationPhoto[]; display: Display; activity: Activity[] };
 
-export type Section = "dashboard" | "screens" | "countries" | "regions" | "locations" | "groups" | "activity" | "cms-support" | "reports" | "settings";
+export type Section = "dashboard" | "screens" | "countries" | "regions" | "locations" | "groups" | "activity" | "cms-support" | "content-requests" | "reports" | "settings";
 
 const empty: State = { locationDetails: {}, entities: [], members: [], locationPhotos: [], display: { selection: {}, autoAdvance: true, intervalSeconds: 10, updatedAt: "" }, activity: [] };
 
-const sectionNames: Record<Section, string> = { dashboard: "Dashboard", screens: "Screens", countries: "Countries", regions: "Regions", locations: "Locations", groups: "Groups", activity: "Activity", "cms-support": "CMS Support", reports: "Reports", settings: "Settings" };
+const sectionNames: Record<Section, string> = { dashboard: "Dashboard", screens: "Screens", countries: "Countries", regions: "Regions", locations: "Locations", groups: "Groups", activity: "Activity", "cms-support": "CMS Support", "content-requests": "Content Requests", reports: "Reports", settings: "Settings" };
 
 const typeNames: Record<EntityType, string> = { country: "Country", region: "Region", store: "Location", screen: "Screen", group: "Group" };
 
@@ -73,6 +74,7 @@ const navigation = [
 
   { id: "activity", icon: ClipboardList },
   { id: "cms-support", icon: FileText },
+  { id: "content-requests", icon: FileText },
   { id: "reports", icon: FileText },
 
   { id: "settings", icon: Settings2 },
@@ -95,7 +97,7 @@ function parentNames(item: Entity, entities: Entity[]) {
 
 
 
-export default function AdminDashboard({ section, accountEmail, screenDetails, clientId = "sephora", clientName = "Sephora", clientLogoKey, canManageSystem = false }: { section: Section; accountEmail: string | null; clientId?: string; clientName?: string; clientLogoKey?:string|null; screenDetails?: { screen: Entity; location: string }; canManageSystem?: boolean }) {
+export default function AdminDashboard({ section, accountEmail, accountId, screenDetails, clientId = "sephora", clientName = "Sephora", clientLogoKey, canManageSystem = false }: { section: Section; accountEmail: string | null; accountId?: string; clientId?: string; clientName?: string; clientLogoKey?:string|null; screenDetails?: { screen: Entity; location: string }; canManageSystem?: boolean }) {
 
   const [state, setState] = useState<State>(empty);
   const [usersRefreshKey, setUsersRefreshKey] = useState(0);
@@ -138,7 +140,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
   const openingCopy = useRef(false);
 
 
-  const [deleteTarget, setDeleteTarget] = useState<Entity | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<(Pick<Entity, "id" | "name" | "type"> & InventoryDeletePreview) | null>(null);
 
   const entities = state.entities;
   const countryLocationCounts = useMemo(() => locationCountsByCountry(entities), [entities]);
@@ -340,7 +342,11 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
     if (next.duplicatedGroupId) openGroup(next.duplicatedGroupId);
   }
 
-  function openDelete(item: Entity) { setError(""); setDeleteTarget(item); }
+  function openDelete(item: Entity) {
+    if (!item.deletePreview) { setError("Refresh inventory before deleting this item."); return; }
+    const { id, name, type, deletePreview } = item;
+    setError(""); setDeleteTarget({ id, name, type, ...deletePreview });
+  }
 
   const dialogError = error ? <div className="adm-error" role="alert">{error}</div> : null;
 
@@ -380,6 +386,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
 
     activity: "Recent changes to screens, groups, and the monitoring wall.",
     "cms-support": "Record content updates and prepare client upload reports.",
+    "content-requests": "Review client video requests and follow scheduling progress.",
     reports: "View unavailable previews and export reports.",
 
     settings: "Email and WhatsApp alerts, preview links, and account settings.",
@@ -461,6 +468,7 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
         {section === "activity" && <ActivityPanel refreshKey={usersRefreshKey}/>}
         {section === "reports" && <PreviewReportsPanel entities={entities} refreshKey={usersRefreshKey}/>}
         {section === "cms-support" && <CmsSupportPanel entities={entities} members={state.members} refreshKey={usersRefreshKey}/>}
+        {section === "content-requests" && <ContentRequestsPanel admin adminAccountId={accountId} clientId={clientId}/>}
 
 
         {section === "settings" && <SettingsTabs email={<EmailAlertPanel/>} whatsapp={<WhatsAppAlertPanel/>} monitoring={<><MonitorLinkPanel refreshKey={usersRefreshKey}/>{canManageSystem && <MonitorLinkPanel common refreshKey={usersRefreshKey}/>}<section className="adm-panel adm-monitor-overview"><div className="adm-overview-heading"><Monitor size={20}/><div><h2>Monitor overview</h2><p>The wall follows your Controller selection and rotates through additional screens.</p></div></div><div className="adm-monitor-stats"><div><span>Preview links</span><strong>{byType("screen").filter(item => !!item.liveUrl).length} of {byType("screen").length} configured</strong></div><div><span>Page rotation</span><strong>{state.display.autoAdvance ? `Every ${state.display.intervalSeconds} seconds` : "Paused"}</strong></div></div><p className="adm-overview-note">Manage preview links in <Link href="/admin/screens">Screens</Link> and rotation in <Link href="/controller">Controller</Link>. Preview links do not confirm whether a physical screen is online.</p></section></>} account={<ChangePassword modal/>}/>}
@@ -550,7 +558,25 @@ export default function AdminDashboard({ section, accountEmail, screenDetails, c
       document.getElementById(`manage-group-screens-${assignmentGroup.id}`)?.focus();
     }}/>}
 
-    <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && !busy && setDeleteTarget(null)}><AlertDialogContent className="adm-dialog"><AlertDialogHeader><AlertDialogTitle>Delete {deleteTarget?.name}?</AlertDialogTitle><AlertDialogDescription>{deleteTarget?.type === "group" ? "This removes the group. Its screens remain in your network." : deleteTarget?.type === "screen" ? "This removes the screen and its group assignments." : deleteTarget?.type === "region" ? "This also removes all locations and screens in this region. Its country remains in your network." : deleteTarget?.type === "store" ? "This also removes all screens in this location. Its region and country remain in your network." : "This also removes all regions, locations, and screens in this country."} This cannot be undone.</AlertDialogDescription></AlertDialogHeader>{dialogError}<AlertDialogFooter><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel><AlertDialogAction disabled={busy} onClick={async (event) => { event.preventDefault(); if (deleteTarget && !busy && await mutate({ action: "delete", id: deleteTarget.id })) setDeleteTarget(null); }}>{busy ? "Deleting..." : "Delete"}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && !busy && setDeleteTarget(null)}>
+      <AlertDialogContent className="adm-dialog">
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete {deleteTarget?.name}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            {deleteTarget?.type === "group" ? "This removes the group. Its screens remain in your network." : deleteTarget?.type === "screen" ? "This removes the screen and its group assignments." : deleteTarget?.type === "region" ? "This also removes all locations and screens in this region. Its country remains in your network." : deleteTarget?.type === "store" ? "This also removes all screens in this location. Its region and country remain in your network." : "This also removes all regions, locations, and screens in this country."}
+            {deleteTarget && deleteTarget.descendants > 0 && ` ${deleteTarget.descendants} additional inventory ${deleteTarget.descendants === 1 ? "item" : "items"} will be deleted.`} This cannot be undone.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {dialogError}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+          <AlertDialogAction disabled={busy} onClick={async (event) => {
+            event.preventDefault();
+            if (deleteTarget && !busy && await mutate({ action: "delete", id: deleteTarget.id, expectedDeleteVersion: deleteTarget.version })) setDeleteTarget(null);
+          }}>{busy ? "Deleting..." : "Delete"}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
 
   </SidebarProvider>;
 

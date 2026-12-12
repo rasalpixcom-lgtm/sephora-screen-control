@@ -1,8 +1,9 @@
-import { withWorkspace } from "@/lib/client-workspace";
+import { withWorkspace, workspaceGrantsSql, workspaceHasLocalGrantsSql, workspaceRoleUsableSql } from "@/lib/client-workspace";
 import { clientIntegrations } from "@/lib/client-integrations";
 import { complaintAlertSettings } from "@/lib/complaint-alerts-settings";
 import { database } from "@/lib/database";
 import { assertAuthConfig } from "@/lib/auth";
+import { archiveVideoStorageConfigured, checkActiveVideoStorage, checkArchiveVideoStorage } from "@/lib/content-media-storage";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 async function GETHandler() {
@@ -19,9 +20,7 @@ async function GETHandler() {
         SELECT 1 FROM public.clients client JOIN pg_roles runtime_role
           ON runtime_role.rolname = CASE WHEN client.id = 'sephora' THEN 'pixcom_sephora_runtime' ELSE 'pixcom_client_' || md5(client.id) END
         WHERE client.archived_at IS NULL
-          -- Runtime roles are cluster-wide; provisioning also grants these base reads in this database.
-          AND (has_table_privilege(runtime_role.oid, 'public.clients', 'SELECT')
-            OR has_table_privilege(runtime_role.oid, 'public.server_migrations', 'SELECT'))
+          AND ${workspaceHasLocalGrantsSql("runtime_role.oid")}
           AND NOT (
             has_schema_privilege(runtime_role.oid, 'public', 'USAGE')
             AND has_table_privilege(runtime_role.oid, 'public.shared_geography_places', 'SELECT')
@@ -34,12 +33,60 @@ async function GETHandler() {
     }
     await db.prepare("SELECT id, type, name, parent_id, archived_at FROM shared_geography_places LIMIT 0").all();
     await db.prepare("SELECT client_id, entity_id, place_id FROM client_geography_links LIMIT 0").all();
+    const contentMigrationNames = [
+      "0044_client_uploader_role.sql", "0045_content_media.sql", "0046_content_requests.sql",
+      "0047_content_request_assignee.sql", "0048_content_media_archive.sql", "0049_content_media_archive_digest.sql",
+      "0051_content_request_release.sql", "0052_archive_health.sql", "0053_content_media_upload_checkpoint.sql",
+      "0054_archive_health_restore.sql", "0055_cms_request_rollback_guard.sql",
+      "0056_content_request_correction_draft.sql", "0057_active_content_storage_health.sql",
+      "0058_copied_content_storage_health.sql", "0060_content_media_folders.sql", "0061_archive_workspace_health.sql",
+    ];
+    const contentMigrations = await db.prepare(`SELECT count(*)::int AS applied FROM server_migrations WHERE name = ANY(?::text[])`)
+      .bind(contentMigrationNames).first<{ applied: number }>();
+    if (contentMigrations?.applied !== contentMigrationNames.length) throw new Error("Content request migrations are missing");
+    await db.prepare("SELECT id, status, received_bytes, archive_state, archive_sha256 FROM content_media LIMIT 0").all();
+    await db.prepare("SELECT client_id, id, name FROM content_media_folders LIMIT 0").all();
+    await db.prepare("SELECT client_id, folder_id, media_id FROM content_media_folder_entries LIMIT 0").all();
+    await db.prepare("SELECT id, version, status, assigned_to, correction_draft FROM content_requests LIMIT 0").all();
+    await db.prepare("SELECT request_id, screen_id, cms_id FROM content_request_cms_targets LIMIT 0").all();
+    const workspaceAccess = await db.prepare(`SELECT (${workspaceGrantsSql("current_user")})
+        AND NOT EXISTS (
+          SELECT 1 FROM public.clients client JOIN pg_roles runtime_role
+            ON runtime_role.rolname = CASE WHEN client.id = 'sephora' THEN 'pixcom_sephora_runtime' ELSE 'pixcom_client_' || md5(client.id) END
+          WHERE client.archived_at IS NULL
+            AND ${workspaceHasLocalGrantsSql("runtime_role.oid")}
+            AND NOT (
+              (${workspaceRoleUsableSql("runtime_role")})
+              AND (${workspaceGrantsSql("runtime_role.oid")})
+            )
+        ) AS ready`).first<{ ready: boolean }>();
+    if (!workspaceAccess?.ready) throw new Error("Workspace database permissions are missing");
+    const readSamples = async () => (await db.prepare(`SELECT client_id AS "clientId", media_id AS id,
+      received_bytes::float8 AS bytes, complete, false AS copied FROM public.pixcom_content_active_storage_samples()
+      UNION ALL
+      SELECT client_id, media_id, received_bytes::float8, true, true
+      FROM public.pixcom_content_copied_storage_checks()
+      ORDER BY "clientId", id`).all<{ clientId: string; id: string; bytes: number; complete: boolean; copied: boolean }>()).results;
+    const samples = await readSamples();
+    try {
+      await checkActiveVideoStorage(samples);
+    } catch (error) {
+      // Archive, discard or another upload can change the representative file.
+      const refreshed = await readSamples();
+      if (JSON.stringify(refreshed) === JSON.stringify(samples)) throw error;
+      await checkActiveVideoStorage(refreshed);
+    }
+    const archive = await db.prepare('SELECT client_id AS "clientId" FROM public.pixcom_content_archive_workspaces()')
+      .all<{ clientId: string }>();
+    if (archiveVideoStorageConfigured() || archive.results.length) {
+      await checkArchiveVideoStorage(archive.results.map(row => row.clientId));
+    }
     if (complaintAlertSettings()) {
       const migrations = await db.prepare(`SELECT count(*)::int AS applied FROM server_migrations
-        WHERE name IN ('0039_complaint_alerts.sql','0040_common_monitor_complaint_voice.sql')`).first<{ applied: number }>();
-      if (migrations?.applied !== 2) throw new Error("Complaint alert migrations are missing");
+        WHERE name IN ('0039_complaint_alerts.sql','0040_common_monitor_complaint_voice.sql','0059_complaint_alert_receipt_time.sql')`).first<{ applied: number }>();
+      if (migrations?.applied !== 3) throw new Error("Complaint alert migrations are missing");
       await db.prepare(`SELECT id, event_id, complaint_id, occurred_at, priority, source_client_id, client_name,
-        source_store_id, store_name, source_screen_id, screen_name, issue_label FROM complaint_alerts LIMIT 0`).all();
+        source_store_id, store_name, source_screen_id, screen_name, issue_label, received_at FROM complaint_alerts LIMIT 0`).all();
       await db.prepare("SELECT complaint_voice_enabled FROM common_monitor_display WHERE id='main'").first();
       const access = await db.prepare(`SELECT has_table_privilege('public.complaint_alerts','INSERT')
         AND has_sequence_privilege('public.complaint_alerts_id_seq','USAGE')
@@ -60,8 +107,9 @@ async function GETHandler() {
     await db.prepare("SELECT id, generation FROM common_monitor_access LIMIT 1").first();
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0032_common_monitor_display.sql'").first()) throw new Error("Common wall migration is missing");
     if (!await db.prepare("SELECT client_id FROM common_monitor_display WHERE id='main'").first()) throw new Error("Common wall selection is missing");
-    const identity = await db.prepare("SELECT current_user AS name, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user").first<{name: string; rolsuper: boolean; rolbypassrls: boolean}>();
-    if (identity?.name !== "pixcom_sephora_runtime" || identity.rolsuper || identity.rolbypassrls) throw new Error("Unsafe runtime database identity");
+    const identity = await db.prepare(`SELECT 1 FROM pg_roles r
+      WHERE r.rolname=current_user AND current_user='pixcom_sephora_runtime' AND (${workspaceRoleUsableSql("r")})`).first();
+    if (!identity) throw new Error("Unsafe runtime database identity");
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0026_sephora_query_isolation.sql'").first()) throw new Error("Query isolation migration is missing");
     await db.prepare("SELECT client_id, user_id, role FROM client_memberships LIMIT 1").first();
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0025_client_permissions.sql'").first()) throw new Error("Client permissions migration is missing");
@@ -89,12 +137,13 @@ async function GETHandler() {
     await db.prepare("SELECT client_id, screen_id, teamviewer_id, anydesk_id, version, updated_at FROM screen_remote_access LIMIT 1").first();
     await db.prepare("SELECT client_id, id, version, payload FROM cms_updates LIMIT 1").first();
     await db.prepare("SELECT client_id, id, update_id, source_version FROM cms_reports LIMIT 1").first();
-    await db.prepare("SELECT client_id, id FROM email_alert_settings LIMIT 1").first();
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0050_alert_recovery_cutoff.sql'").first()) throw new Error("Recovery alert cutoff migration is missing");
+    await db.prepare("SELECT client_id, id, recovery_enabled_at FROM email_alert_settings LIMIT 1").first();
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0043_email_alert_recipient_progress.sql'").first()) throw new Error("Email alert recipient progress migration is missing");
     await db.prepare("SELECT client_id, id, pending_recipients, accepted_recipients FROM email_alert_queue LIMIT 1").first();
     await db.prepare("SELECT client_id, id FROM email_alert_delivery LIMIT 1").first();
     if(!await db.prepare("SELECT name FROM server_migrations WHERE name = '0007_manual_email_alerts.sql'").first())throw new Error("Manual alert migration is missing");
-    await db.prepare("SELECT client_id, id FROM whatsapp_alert_settings LIMIT 1").first();
+    await db.prepare("SELECT client_id, id, recovery_enabled_at FROM whatsapp_alert_settings LIMIT 1").first();
     await db.prepare("SELECT client_id, id FROM whatsapp_alert_queue LIMIT 1").first();
     await db.prepare("SELECT client_id, id FROM whatsapp_alert_delivery LIMIT 1").first();
     if(!await db.prepare("SELECT name FROM server_migrations WHERE name = '0008_whatsapp_alerts.sql'").first())throw new Error("WhatsApp alert migration is missing");

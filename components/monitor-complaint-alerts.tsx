@@ -49,14 +49,16 @@ function validAlert(value: unknown): value is Alert {
 
 function readBatch(value: unknown, after: string | null) {
   if (!value || typeof value !== "object") return null;
-  const { alerts, cursor, voiceEnabled } = value as Record<string, unknown>;
+  const { alerts, cursor, voiceEnabled, reset, anchor, polledAt, recovering } = value as Record<string, unknown>;
   if (!validCursor(cursor) || !Array.isArray(alerts)) return null;
-  const status = { cursor, voiceEnabled: voiceEnabled === true };
+  const status = { cursor, voiceEnabled: voiceEnabled === true,
+    anchor: typeof anchor === "string" ? anchor : null, polledAt: typeof polledAt === "string" ? polledAt : null,
+    reset: reset === true, recovering: recovering === true };
   // The first request establishes the live position. Never present its contents.
   if (after === null) return { ...status, alerts: [] };
-  if (compareCursors(cursor, after) < 0 || !alerts.every(validAlert)) return null;
+  if ((!status.reset && compareCursors(cursor, after) < 0) || !alerts.every(validAlert)) return null;
   if (alerts.some(alert => compareCursors(alert.cursor, cursor) > 0)) return null;
-  return { ...status, alerts: alerts.filter(alert => compareCursors(alert.cursor, after) > 0)
+  return { ...status, alerts: alerts.filter(alert => status.reset || compareCursors(alert.cursor, after) > 0)
     .sort((first, second) => compareCursors(first.cursor, second.cursor)) };
 }
 
@@ -88,6 +90,9 @@ export default function MonitorComplaintAlerts({ monitorKey, alertKey, onTargetC
     const supportsSpeech = typeof synthesis?.speak === "function" && typeof synthesis?.cancel === "function"
       && typeof window.SpeechSynthesisUtterance === "function";
     let cursor: string | null = null;
+    let anchor: string | null = null;
+    let polledAt: string | null = null;
+    let recovering = false;
     let active: Presentation | null = null;
     let voiceEnabled = false;
     let pollTimer: number | undefined;
@@ -178,7 +183,15 @@ export default function MonitorComplaintAlerts({ monitorKey, alertKey, onTargetC
 
     async function poll() {
       try {
-        const query = cursor === null ? "" : `?after=${encodeURIComponent(cursor)}`;
+        const params = new URLSearchParams();
+        if (cursor === null || polledAt) params.set("track", "1");
+        if (cursor !== null) params.set("after", cursor);
+        if (anchor && polledAt) {
+          params.set("anchor", anchor);
+          if (recovering) params.set("recover", "1");
+        }
+        if (polledAt) params.set("since", polledAt);
+        const query = `?${params}`;
         const response = await clientFetch(`/api/monitor-complaint-alerts${query}`, {
           cache: "no-store",
           signal: lifecycle.signal,
@@ -197,6 +210,9 @@ export default function MonitorComplaintAlerts({ monitorKey, alertKey, onTargetC
         const batch = readBatch(await response.json(), cursor);
         if (!batch || lifecycle.signal.aborted) return;
         cursor = batch.cursor;
+        anchor = batch.anchor;
+        polledAt = batch.polledAt;
+        recovering = batch.recovering;
         setVisible(true);
         voiceEnabled = batch.voiceEnabled;
         if (!voiceEnabled && active?.speech) {

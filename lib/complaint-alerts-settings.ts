@@ -1,5 +1,7 @@
 import { validClientId } from "./client-workspace";
 
+export const complaintReceiptLock = 724023;
+
 type ScreenTarget = { clientId: string; screenId: string };
 type ComplaintAlertSettings = { origin: string; token: string; monitorKeyHash: string } & (
   | { mode: "pilot"; sourceClientId: number; sourceStoreId: number; screenMap: Map<number, string> }

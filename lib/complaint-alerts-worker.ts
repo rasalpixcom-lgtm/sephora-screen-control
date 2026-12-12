@@ -1,5 +1,5 @@
 import { collectComplaintAlerts, type ComplaintAlertEvent } from "./complaint-alerts-collector";
-import { complaintAlertSettings } from "./complaint-alerts-settings";
+import { complaintAlertSettings, complaintReceiptLock } from "./complaint-alerts-settings";
 import { getPool, ServerDatabase } from "./database";
 
 const shared = globalThis as typeof globalThis & { pixcomComplaintAlertWorker?: boolean };
@@ -9,7 +9,7 @@ const maximumBackoffMs = 60000;
 async function saveComplaintAlert(alert: ComplaintAlertEvent) {
   await new ServerDatabase(getPool("sephora")).transaction(async db => {
     // Assign cursor positions in commit order, including across server processes.
-    await db.prepare("SELECT pg_advisory_xact_lock(724023)").run();
+    await db.prepare("SELECT pg_advisory_xact_lock(?::bigint)").bind(complaintReceiptLock).run();
     await db.prepare(`INSERT INTO complaint_alerts (
       event_id, complaint_id, occurred_at, priority, source_client_id, client_name,
       source_store_id, store_name, source_screen_id, screen_name, issue_label

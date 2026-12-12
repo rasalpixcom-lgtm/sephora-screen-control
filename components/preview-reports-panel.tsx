@@ -87,9 +87,11 @@ export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:En
     finally { setDownloading(false); }
   }
   const filtered=filters.duration!==initial.duration||!!filters.countryId||!!filters.regionId||!!filters.locationId||!!filters.q;
-  const busy=loading||draft.q!==filters.q||dataQuery!==queryParams(filters,page).toString();
+  const matchesQuery = draft.q === filters.q && dataQuery === queryParams(filters,page).toString();
+  const report = matchesQuery && !error ? data : null;
+  const busy = loading || (!error && !matchesQuery);
   return <section ref={panel} className="adm-panel adm-report-panel" aria-label="Preview availability report">
-    <div className="adm-report-intro"><div><h2>Unavailable previews</h2></div><button className="adm-primary-btn" disabled={busy||downloading||!!error||!data} onClick={()=>void download()}><Download size={16}/>{downloading?"Creating PDF...":"Download PDF"}</button></div>
+    <div className="adm-report-intro"><div><h2>Unavailable previews</h2></div><button className="adm-primary-btn" disabled={busy||downloading||!report} onClick={()=>void download()}><Download size={16}/>{downloading?"Creating PDF...":"Download PDF"}</button></div>
     <form className="adm-report-filters" onSubmit={event=>event.preventDefault()}>
       <label className="adm-report-duration">Unavailable for<select value={draft.duration} onChange={event=>changeDropdown({duration:event.target.value})}>{REPORT_DURATION_OPTIONS.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
       <LocationPicker label="Country" value={draft.countryId} placeholder="All countries" options={[{id:"",name:"All countries"},...countries]} onChange={countryId=>changeDropdown({countryId,regionId:"",locationId:""})}/>
@@ -100,11 +102,11 @@ export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:En
     </form>
     {error&&<div className="adm-error" role="alert"><span>{error}</span><button onClick={()=>setRetry(value=>value+1)}>Retry</button></div>}
     {downloadError&&<div className="adm-error" role="alert">{downloadError}</div>}
-    <div className="adm-report-meta"><strong>{error?"Report unavailable":busy?"Checking...":`${data?.total||0} ${data?.total===1?"screen":"screens"}`}</strong><span>Longest unavailable first · Times shown in GST (UTC+4)</span></div>
-    <div className="adm-table-wrap" aria-busy={busy}><table className="adm-table adm-report-table"><thead><tr><th>Screen</th><th>Location</th><th>Unavailable duration</th><th>Last check</th></tr></thead><tbody>{!error&&data?.entries.map(row=>{
-      const delayed=Date.parse(data.generatedAt)-Date.parse(row.lastCheckedAt)>5*60000;
-      return <tr key={row.incidentId}><td><strong>{row.screenName}</strong>{delayed&&<small className="adm-report-delayed">Verification delayed</small>}</td><td>{row.locationName}<small>{row.regionName} · {row.countryName}</small></td><td><strong className="adm-report-duration-value">{duration(row.unavailableSince,data.generatedAt)}</strong><small>Since {time(row.unavailableSince)}</small></td><td>{time(row.lastCheckedAt)}</td></tr>;
-    })}</tbody></table>{busy&&!data&&<div className="adm-empty" role="status">Loading report...</div>}{!error&&data&&!data.entries.length&&<div className="adm-empty">{busy?"Updating report...":filtered?"No screens match these filters.":"No previews have been unavailable for 20 minutes."}</div>}</div>
-    <footer className="adm-activity-pagination"><span aria-live="polite">{!busy&&!error&&data?.total?`Showing ${(data.page-1)*data.pageSize+1}-${Math.min(data.page*data.pageSize,data.total)} of ${data.total}`:""}</span><nav aria-label="Report pages"><button className="adm-secondary-btn" disabled={busy||!!error||!data||data.page<=1} onClick={()=>navigate((data?.page||1)-1)}><ChevronLeft size={16}/> Previous</button><span>{data?`${data.page} / ${data.pages}`:"1 / 1"}</span><button className="adm-secondary-btn" disabled={busy||!!error||!data||data.page>=data.pages} onClick={()=>navigate((data?.page||1)+1)}>Next <ChevronRight size={16}/></button></nav></footer>
+    <div className="adm-report-meta"><strong>{error?"Report unavailable":busy?"Checking...":`${report?.total||0} ${report?.total===1?"screen":"screens"}`}</strong><span>Longest unavailable first · Times shown in GST (UTC+4)</span></div>
+    <div className="adm-table-wrap" aria-busy={busy}><table className="adm-table adm-report-table"><thead><tr><th>Screen</th><th>Location</th><th>Unavailable duration</th><th>Last check</th></tr></thead><tbody>{report?.entries.map(row=>{
+      const delayed=Date.parse(report.generatedAt)-Date.parse(row.lastCheckedAt)>5*60000;
+      return <tr key={row.incidentId}><td><strong>{row.screenName}</strong>{delayed&&<small className="adm-report-delayed">Verification delayed</small>}</td><td>{row.locationName}<small>{row.regionName} · {row.countryName}</small></td><td><strong className="adm-report-duration-value">{duration(row.unavailableSince,report.generatedAt)}</strong><small>Since {time(row.unavailableSince)}</small></td><td>{time(row.lastCheckedAt)}</td></tr>;
+    })}</tbody></table>{!error&&busy&&!report&&<div className="adm-empty" role="status">Loading report...</div>}{report&&!report.entries.length&&<div className="adm-empty">{busy?"Updating report...":filtered?"No screens match these filters.":"No previews have been unavailable for 20 minutes."}</div>}</div>
+    <footer className="adm-activity-pagination"><span aria-live="polite">{!busy&&report?.total?`Showing ${(report.page-1)*report.pageSize+1}-${Math.min(report.page*report.pageSize,report.total)} of ${report.total}`:""}</span><nav aria-label="Report pages"><button className="adm-secondary-btn" disabled={busy||!report||report.page<=1} onClick={()=>report&&navigate(report.page-1)}><ChevronLeft size={16}/> Previous</button><span>{report?`${report.page} / ${report.pages}`:""}</span><button className="adm-secondary-btn" disabled={busy||!report||report.page>=report.pages} onClick={()=>report&&navigate(report.page+1)}>Next <ChevronRight size={16}/></button></nav></footer>
   </section>;
 }

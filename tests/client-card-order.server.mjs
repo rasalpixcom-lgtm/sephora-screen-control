@@ -9,6 +9,7 @@ import { once } from "node:events";
 import pg from "pg";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const base = new URL(process.env.DATABASE_URL);
@@ -22,7 +23,7 @@ const adminEmail = "card-order-admin@example.test", controllerEmail = "card-orde
 const password = "Client-Card-Order-Fixture-2026!";
 const fixtureNames = ["Acqua di Parma", "Axel Arigato", "Etisalat digital stores", "Etisalat internal screens", "Faces", "Jeddah Airport", "Kids Around", "Kilian Paris", "LOccitane", "Make Up For Ever", "Malabar", "Michael Kors", "NARS", "Tory Burch", "Tumi", "Valentino", "Zara"];
 const fixtures = fixtureNames.map((label, index) => ({ id: "card-" + String(index + 1).padStart(2, "0"), name: label }));
-let created = false, server, runtime, logs = "", checks = 0;
+let created = false, server, media, runtime, logs = "", checks = 0;
 const check = (value, label) => { assert.ok(value, label); checks++; console.log("PASS " + label); };
 async function snapshot(excluded = [], previousSchema = false) {
   const result = {};
@@ -31,7 +32,8 @@ async function snapshot(excluded = [], previousSchema = false) {
     let row = "to_jsonb(t)";
     if (previousSchema && tablename === "auth_user") row += " - 'controller_client_ids'";
     if (previousSchema && tablename === "common_monitor_display") row += " - 'complaint_voice_enabled'";
-    result[tablename] = JSON.stringify((await pool.query(`SELECT ${row} AS row FROM "${tablename.replaceAll('"', '""')}" t ORDER BY to_jsonb(t)::text`)).rows);
+    if (previousSchema && ["email_alert_settings", "whatsapp_alert_settings"].includes(tablename)) row += " - 'recovery_enabled_at'";
+    result[tablename] = JSON.stringify((await pool.query(`SELECT ${row} AS row FROM "${tablename.replaceAll('"', '""')}" t ORDER BY (${row})::text`)).rows);
   }
   return result;
 }
@@ -85,10 +87,9 @@ try {
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex");
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
-    SCREEN_PHOTO_DIR: path.resolve(".server-runtime", name + "-screen-photos"),
-    LOCATION_PHOTO_DIR: path.resolve(".server-runtime", name + "-location-photos"),
+    ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
     AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: adminEmail, AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
     PIXCOM_CLIENT_INTEGRATIONS: '{"sephora":{}}', PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
     ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
@@ -282,6 +283,7 @@ try {
   throw error;
 } finally {
   if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+  await media?.dispose();
   if (runtime) await closeTestPool(runtime);
   await closeTestPool(pool);
   if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);

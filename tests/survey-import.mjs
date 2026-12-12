@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { build } from "esbuild";
 const compiled = await build({ entryPoints: ["lib/survey-import.ts"], bundle: true, format: "esm", platform: "node", write: false });
-const { parseSurveyText, surveyWarnings } = await import("data:text/javascript;base64," + Buffer.from(compiled.outputFiles[0].text).toString("base64"));
+const { parseSurveyText, selectedSurveyWarnings, surveyGeneralWarnings, surveyWarningsForPpm } = await import("data:text/javascript;base64," + Buffer.from(compiled.outputFiles[0].text).toString("base64"));
 const fixture = name => fs.readFile(new URL(`./fixtures/survey-${name}.txt`, import.meta.url), "utf8");
 const ledText = await fixture("led"), lcdText = await fixture("lcd"), wallText = await fixture("video-wall");
 const led = parseSurveyText(ledText), lcd = parseSurveyText(lcdText), wall = parseSurveyText(wallText);
@@ -39,8 +39,15 @@ for (const [copy, section] of [[lcdText, "lcd"], [wallText, "video_wall"]]) {
 assert.equal(wall.hardware.video_wall.display_qty, "25");
 assert.equal(wall.hardware.video_wall.total_width_mm, "6500");
 assert.equal(wall.hardware.video_wall.resolution, undefined);
-assert.ok(surveyWarnings(led, led.source.split(" — ")[0], "LED", led.ppm).some(text => text.includes("resolution")));
-assert.ok(surveyWarnings(wall, "Another screen", "LED", wall.ppm).length >= 3);
+assert.ok(surveyGeneralWarnings(led, led.source.split(" — ")[0], "LED").some(text => text.includes("resolution")));
+assert.ok(surveyWarningsForPpm(surveyGeneralWarnings(wall, "Another screen", "LED"), wall.ppm).length >= 3);
+const warningContext = {
+  generalWarnings: [], ppmStatus: { overallStatus: "Fail", network_cables: "Fail" },
+  rows: ["overallStatus", "network_cables"].map(key => ({ id: `ppm.${key}`, section: "ppm", key, incoming: "Pass" })),
+};
+assert.deepEqual(selectedSurveyWarnings(warningContext, []), []);
+assert.match(selectedSurveyWarnings(warningContext, ["ppm.overallStatus"])[0], /overall status is Pass.*inspection check is Fail/);
+assert.deepEqual(selectedSurveyWarnings(warningContext, ["ppm.overallStatus", "ppm.network_cables"]), []);
 assert.deepEqual(parseSurveyText(lcdText.replace(/\n/g, "\r\n")), lcd);
 const multiline = lcdText.replace("Defects / findings:", "Defects / findings: First line\nSecond line: details\n\nThird paragraph").replace("Corrective action:", "Corrective action:\nInspect network\nContact: IT team");
 assert.equal(parseSurveyText(multiline).ppm.findings, "First line\nSecond line: details\n\nThird paragraph");

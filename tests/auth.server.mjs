@@ -7,6 +7,7 @@ import net from "node:net";
 import fs from "node:fs";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 const root = process.cwd();
 const databaseName = "sephora_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
@@ -14,7 +15,6 @@ const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
 await adminPool.query('CREATE DATABASE "' + databaseName + '"');
 const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + databaseName;
 const pool = new pg.Pool({ connectionString: testUrl.toString() });
-await migrate(pool);
 function statement(sql, values = []) {
   const execute = () => { let index = 0; return pool.query(sql.replace(/\?/g, () => "$" + ++index), values); };
   return { bind: (...params) => statement(sql, params), first: async () => (await execute()).rows[0], all: async () => ({ results: (await execute()).rows }), run: execute };
@@ -29,22 +29,79 @@ const origin = "http://" + testHost + ":" + port;
 const aliasOrigin = "http://localhost:" + port;
 const token = crypto.randomBytes(32).toString("hex");
 const password = crypto.randomBytes(24).toString("base64url");
-const serverEnv = {...process.env, COMPLAINT_ALERTS_ENABLED: "false", PORT:String(port), HOSTNAME:"0.0.0.0", ALLOW_LAN_HTTP:process.env.TEST_LAN_IP ? "true" : "false", DATABASE_URL:testUrl.toString(), AUTH_URL:origin, AUTH_ADDITIONAL_ORIGINS:aliasOrigin, ONSIGN_API_TOKEN:"", AUTH_SECRET:crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL:"admin@example.test", AUTH_BOOTSTRAP_HASH:crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000), TRUST_PROXY:"true"};
-let server = spawn(process.execPath, [path.join(root, ".next/standalone/server.js")], { cwd:root, env:serverEnv, stdio:["ignore","pipe","pipe"] });
-let logs = "";
-server.stdout.on("data", data => { logs += data; }); server.stderr.on("data", data => { logs += data; });
-let ready = false;
-for (let attempt=0; attempt<60; attempt++) {
-  try { if ((await fetch(origin+"/api/health")).status === 200) { ready=true; break; } } catch {}
-  if (server.exitCode !== null) break;
-  await new Promise(resolve => setTimeout(resolve, 500));
+const videoDir = path.join(root, ".server-runtime", `${databaseName}-videos`);
+const serverEnv = {
+  ...process.env,
+  PORT: String(port), HOSTNAME: "0.0.0.0", ALLOW_LAN_HTTP: process.env.TEST_LAN_IP ? "true" : "false",
+  DATABASE_URL: testUrl.toString(), AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: aliasOrigin,
+  AUTH_SECRET: crypto.randomBytes(48).toString("hex"), TRUST_PROXY: "true",
+  AUTH_ADMIN_EMAIL: "  Admin@Example.Test  ", AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"),
+  AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
+  CONTENT_VIDEO_DIR: videoDir, CONTENT_VIDEO_DEFAULT_DIR: "", CONTENT_VIDEO_ARCHIVE_DIR: "",
+  PIXCOM_CLIENT_INTEGRATIONS: '{"sephora":{}}', COMPLAINT_ALERTS_ENABLED: "false", PREVIEW_WORKER_DISABLED: "true",
+  EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
+};
+const invalidLoginId = "legacy..account@example.test";
+const browserInvalidLoginId = "admin@pixcom-.test";
+let server, logs = "";
+function startServer(env = serverEnv) {
+  const child = spawn(process.execPath, [path.join(root, ".next/standalone/server.js")], { cwd:root, env, stdio:["ignore","pipe","pipe"] });
+  child.stdout.on("data", data => { logs += data; }); child.stderr.on("data", data => { logs += data; });
+  return child;
 }
-if (!ready) { server.kill(); await pool.end(); await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)'); await adminPool.end(); throw new Error("Test server failed to start: "+logs.slice(-2000)); }
+async function waitForServer(child) {
+  for (let attempt = 0; attempt < 60 && child.exitCode === null; attempt++) {
+    try { if ((await fetch(origin + "/api/health")).status === 200) return true; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  return false;
+}
+async function stopServer() {
+  if (server && server.exitCode === null && server.signalCode === null) {
+    await new Promise(resolve => { server.once("exit", resolve); server.kill(); });
+  }
+}
 let checks = 0;
 function check(condition, name) { assert.ok(condition, name); checks++; console.log(`PASS ${name}`); }
 async function request(route, body, cookie = "", extra = {}) { return fetch(origin + route, { method: body === undefined ? "GET" : "POST", headers: { Origin: origin, "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}), ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: "manual" }); }
 async function login(email, pw = password, ip = "192.0.2.10") { const response = await request("/api/auth/sign-in/email", { email, password: pw }, "", { "x-forwarded-for": ip }); const cookie = response.headers.getSetCookie().map((c) => c.split(";")[0]).join("; "); return { response, cookie }; }
+async function restartServer(overrides = {}) {
+  await stopServer();
+  server = startServer({ ...serverEnv, ...overrides });
+  assert.ok(await waitForServer(server), "Test server failed to restart: " + logs.slice(-2000));
+}
+async function setupUnavailable() {
+  const response = await request("/activate");
+  const html = await response.text();
+  return response.ok && html.includes("First Admin setup unavailable") && !html.includes("<form")
+    && !html.toLowerCase().includes("admin@example.test") && !html.includes(browserInvalidLoginId);
+}
 try {
+  await migrate(pool);
+  await fs.promises.mkdir(videoDir, { recursive: true });
+  await fs.promises.writeFile(path.join(videoDir, ".content-video-active"), "", { flag: "wx" });
+  await restartServer({ AUTH_ADMIN_EMAIL: browserInvalidLoginId });
+  check((await request("/api/health")).status === 200, "readiness allows a missing archive directory before any archive exists");
+  await pool.query("INSERT INTO clients (id, slug, name, archived_at) VALUES ('archive-health-fixture','archive-health-fixture','Archive health fixture',now())");
+  await pool.query(`INSERT INTO content_media (id, client_id, uploaded_by, upload_key, name, size, received_bytes, status, width, height, archive_state)
+    VALUES ('archive-health-video','archive-health-fixture','uploader','archive-health-upload','archived.mp4',1,1,'ready',1920,1080,'archived')`);
+  try {
+    const scoped = await pool.connect();
+    try {
+      await scoped.query("BEGIN; SET LOCAL ROLE pixcom_sephora_runtime");
+      const { rows: [archiveCheck] } = await scoped.query(`SELECT ARRAY(SELECT client_id FROM public.pixcom_content_archive_workspaces()) AS workspaces,
+        EXISTS (SELECT 1 FROM content_media WHERE archive_state IS NOT NULL) AS visible`);
+      check(archiveCheck.workspaces.join() === "archive-health-fixture" && !archiveCheck.visible,
+        "archive readiness sees the archived workspace ID while its media rows remain private");
+    } finally {
+      try { await scoped.query("ROLLBACK"); } finally { scoped.release(); }
+    }
+    check((await request("/api/health")).status === 503, "readiness rejects a missing archive directory when only a disabled workspace has an archive");
+  } finally {
+    await pool.query("DELETE FROM content_media WHERE id='archive-health-video'");
+    await pool.query("DELETE FROM clients WHERE id='archive-health-fixture'");
+  }
+  check((await request("/api/health")).status === 200, "readiness recovers after the archive fixture is removed");
   check((await request("/api/onsign")).status === 401, "anonymous OnSign details are blocked");
   check((await request("/api/state")).status === 401, "anonymous inventory is blocked");
   check((await request("/api/preview-health")).status === 401, "anonymous preview health is blocked");
@@ -56,7 +113,31 @@ try {
   check((await request("/api/monitor-link")).status === 401, "monitor link management requires login");
   check((await request("/api/auth/sign-up/email", { email: "intruder@example.test", password, name: "Intruder", role: "admin" })).status === 404, "public registration is unavailable");
   check((await request("/api/auth/get-session")).status === 404, "unused raw session endpoint is unavailable");
-  check((await request("/activate")).status === 200 && (await (await request("/activate")).text()).includes("admin@example.test"), "first Admin form shows the configured login ID");
+  check(await setupUnavailable(), "a login ID rejected by the browser sign-in form hides the activation form");
+  const invalidSetup = await request("/api/activate", { token, password }, "", { "x-forwarded-for": "192.0.2.51" });
+  const { rows: [setupState] } = await pool.query(`SELECT EXISTS (SELECT 1 FROM auth_bootstrap) AS used,
+    EXISTS (SELECT 1 FROM auth_user UNION ALL SELECT 1 FROM auth_account) AS created`);
+  check(invalidSetup.status === 503 && !setupState.used && !setupState.created, "an invalid bootstrap login leaves the one-time token and account tables unused");
+  await restartServer({ AUTH_BOOTSTRAP_HASH: "" });
+  check(await setupUnavailable(), "a removed bootstrap credential hides the public setup form and login ID");
+  await restartServer({ AUTH_BOOTSTRAP_EXPIRES: "1" });
+  check(await setupUnavailable(), "an expired bootstrap credential hides the public setup form and login ID");
+  await restartServer();
+  const setupPage = await request("/activate");
+  const setupHtml = await setupPage.text();
+  check(setupPage.ok && setupHtml.includes("<form") && setupHtml.includes("Create the first Admin")
+    && !setupHtml.toLowerCase().includes("admin@example.test") && !setupHtml.includes(token)
+    && !setupHtml.includes(serverEnv.AUTH_BOOTSTRAP_HASH), "enabled setup renders the form without publishing the configured login or bootstrap credential");
+
+  const existingUser = crypto.randomUUID();
+  await pool.query(`INSERT INTO auth_user (id, name, email, email_verified, created_at, updated_at, role, disabled)
+    VALUES ($1, 'Existing account fixture', 'imported@example.test', false, now(), now(), 'controller', true)`, [existingUser]);
+  try { check(await setupUnavailable(), "an existing account closes setup even if no setup link has been used"); }
+  finally { await pool.query("DELETE FROM auth_user WHERE id=$1", [existingUser]); }
+  await pool.query("INSERT INTO auth_bootstrap (id) VALUES ('main')");
+  try { check(await setupUnavailable(), "a used setup link cannot expose the form on an empty database"); }
+  finally { await pool.query("DELETE FROM auth_bootstrap WHERE id='main'"); }
+
   check((await request("/api/activate", { token, password }, "", { Origin: "https://attacker.test" })).status === 403, "cross-origin setup is rejected");
   check((await request("/api/activate", { token: "0".repeat(64), password })).status === 400, "incorrect setup tokens are rejected");
   check((await request("/api/activate", { token, password: "short" })).status === 400, "first Admin setup rejects weak passwords");
@@ -64,7 +145,10 @@ try {
   const setup = competingSetups.find((response) => response.status === 200);
   if (!setup) console.error("Setup response statuses:", competingSetups.map(response => response.status));
   check(competingSetups.filter((response) => response.status === 200).length === 1 && Number((await db.prepare("SELECT COUNT(*) AS count FROM auth_user").first()).count) === 1, "concurrent setup creates exactly one first Admin");
-  check(setup?.status === 200, "first Admin setup succeeds");
+  const setupResult = await setup?.json();
+  check(setupResult?.success === true && setupResult.loginId === "admin@example.test"
+    && setup.headers.get("cache-control") === "no-store", "only successful activation returns the canonical sign-in ID in a non-cacheable response");
+  check(await setupUnavailable(), "completing first Admin setup immediately closes the public form");
   check((await request("/api/activate", { token, password })).status === 400, "setup token cannot be reused");
   const admin = await login("admin@example.test"); check(admin.response.status === 200 && admin.cookie.includes("session_token"), "Admin receives a session cookie");
   const sessionTokens = (await pool.query("SELECT token FROM auth_session")).rows.map(row => row.token);
@@ -121,11 +205,33 @@ try {
   async function editEntity(id, changes) {
     return saveEntityDraft(await currentEntity(id), changes);
   }
+  function confirmDeletion(item, cookie = admin.cookie) {
+    return request("/api/state", { action: "delete", id: item.id, expectedDeleteVersion: item.deletePreview.version }, cookie);
+  }
   const country = await createEntity("country", "Test country");
   check((await request("/api/state", { action: "create", type: "country", name: country.name, id: country.id }, admin.cookie)).status === 400, "a supplied ID cannot bypass duplicate-name validation during creation");
   const region = await createEntity("region", "Test region", country.id);
   const location = await createEntity("store", "Test mall", region.id);
   const screen = await createEntity("screen", "Test screen", location.id, "https://example.test/preview");
+  const importedScreenId = crypto.randomUUID();
+  const importedScreenName = "  Imported screen ".padEnd(100, "x") + " 📺  ";
+  await pool.query(`INSERT INTO entities (id,type,name,parent_id,created_at)
+    VALUES ($1,'screen',$2,$3,$4)`, [importedScreenId, importedScreenName, location.id, new Date().toISOString()]);
+  const legacyScreenSave = await editEntity(importedScreenId, { screenType: "LCD" });
+  const savedLegacyScreen = (await legacyScreenSave.json()).entities?.find(item => item.id === importedScreenId);
+  check(legacyScreenSave.ok && savedLegacyScreen?.screenType === "LCD" && savedLegacyScreen.name === importedScreenName,
+    "an imported screen can change its type and preserve its exact long name");
+  check((await editEntity(importedScreenId, { name: importedScreenName.trim(), screenType: "LED" })).status === 400,
+    "an edit still rejects a different name over 80 characters even if only outer whitespace was removed");
+  check((await request("/api/state", { action: "create", type: "screen", name: importedScreenName, parentId: location.id }, admin.cookie)).status === 400,
+    "new inventory cannot use a legacy-length name");
+  check((await editEntity(importedScreenId, { name: screen.name })).status === 400,
+    "renaming an imported screen still rejects a duplicate name");
+  const shortenedScreen = await editEntity(importedScreenId, { name: "  Renamed imported screen  " });
+  const savedShortenedScreen = (await shortenedScreen.json()).entities?.find(item => item.id === importedScreenId);
+  check(shortenedScreen.ok && savedShortenedScreen?.name === "Renamed imported screen" && savedShortenedScreen.screenType === "LCD",
+    "renaming an imported screen to an allowed name trims it and keeps the saved type");
+  assert.ok((await confirmDeletion(await currentEntity(importedScreenId))).ok);
   const locationFields = {address:"Unit 12",gps_lat:"25.123",gps_lng:"55.456",contact_name:"Test contact",contact_phone:"+971 50 123 4567",contact_email:"contact@example.test",working_hours:"10:00-22:00",access_notes:"Use loading bay\nCall reception"};
   const editLocation = extra => editEntity(location.id, extra);
   check(!(await (await request("/api/state",undefined,admin.cookie)).json()).locationDetails[location.id], "existing locations start without invented survey details");
@@ -146,7 +252,7 @@ try {
   const secondLocationBody = await secondLocation.json();
   const secondLocationId = secondLocationBody.entities.find(item=>item.name === "Location details fixture").id;
   check(secondLocation.status === 200 && secondLocationBody.locationDetails[secondLocationId].fields.address === "Second store" && secondLocationBody.locationDetails[location.id].fields.address === "Unit 12","new location details save independently from existing locations");
-  await request("/api/state",{action:"delete",id:secondLocationId},admin.cookie);
+  assert.ok((await confirmDeletion(secondLocationBody.entities.find(item => item.id === secondLocationId))).ok);
   check(Number((await pool.query("SELECT count(*) FROM location_details WHERE location_id=$1",[secondLocationId])).rows[0].count) === 0,"deleting a location cascades its shared details");
   const onSignConfig = await request("/api/onsign", undefined, admin.cookie);
   check(onSignConfig.status === 200 && (await onSignConfig.json()).configured === false, "OnSign remains optional without a token");
@@ -179,7 +285,7 @@ try {
   const typedCreate = await request("/api/state", { action: "create", type: "screen", name: "Typed screen", parentId: location.id, screenType: "LCD" }, admin.cookie);
   const typedScreen = (await typedCreate.json()).entities.find(item => item.name === "Typed screen");
   check(typedCreate.status === 200 && typedScreen?.screenType === "LCD", "new screens accept an explicit screen type");
-  await request("/api/state", { action: "delete", id: typedScreen.id }, admin.cookie);
+  assert.ok((await confirmDeletion(await currentEntity(typedScreen.id))).ok);
   const hardwareWrite = (fields, version, session = admin.cookie) => fetch(origin + "/api/screen-hardware", { method: "PUT", headers: { Origin: origin, "Content-Type": "application/json", Cookie: session }, body: JSON.stringify({ screenId: screen.id, section: "ledDisplay", fields, version }) });
   check(Object.keys((await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections).length === 0 && (await hardwareWrite(retainedHardware, null)).status === 400, "unspecified screens expose no hardware sections and reject hardware writes");
   await editScreen({ screenType: "LED" });
@@ -324,7 +430,7 @@ try {
   const shortCountryResponse = await request("/api/state",{action:"create",type:"country",name:"Short named country",shortName:"  KSA  "},admin.cookie);
   const shortCountry = (await shortCountryResponse.json()).entities.find(item=>item.name==="Short named country");
   check(shortCountryResponse.status===200 && shortCountry.shortName==="KSA", "new countries can be created with an optional trimmed short name");
-  await request("/api/state",{action:"delete",id:shortCountry.id},admin.cookie);
+  assert.ok((await confirmDeletion(await currentEntity(shortCountry.id))).ok);
   const updateCountry = shortName => editEntity(country.id, { shortName });
   check((await updateCountry("  TST  ")).status === 200, "Admin can save a trimmed optional country short name");
   let countryData = (await (await request("/api/state",undefined,admin.cookie)).json()).entities.find(item=>item.id===country.id);
@@ -363,6 +469,35 @@ try {
   check((await saveEntityDraft(newerScreen, { liveUrl: "https://example.test/updated" }, inventoryAdmin.cookie)).ok,
     "an Admin can reopen the current inventory and save");
 
+  const deleteLocation = await createEntity("store", "Delete confirmation fixture", region.id);
+  const emptyDelete = await currentEntity(deleteLocation.id, inventoryAdmin.cookie);
+  check(emptyDelete.deletePreview.descendants === 0 &&
+    (await request("/api/state", { action: "delete", id: deleteLocation.id }, inventoryAdmin.cookie)).status === 409,
+  "an inventory delete requires a confirmation snapshot, including for a location with no descendants");
+  const addedScreen = await createEntity("screen", "New descendant after preview", deleteLocation.id);
+  check((await confirmDeletion(emptyDelete, inventoryAdmin.cookie)).status === 409 &&
+    (await currentEntity(addedScreen.id)).parentId === deleteLocation.id,
+  "a stale confirmation cannot delete a newly added screen");
+  const beforeRename = await currentEntity(deleteLocation.id, inventoryAdmin.cookie);
+  check(beforeRename.deletePreview.descendants === 1 && (await editEntity(deleteLocation.id, { name: "Renamed delete fixture" })).ok &&
+    (await confirmDeletion(beforeRename, inventoryAdmin.cookie)).status === 409,
+  "renaming the target invalidates the original confirmation");
+  const beforeMove = await currentEntity(deleteLocation.id, inventoryAdmin.cookie);
+  assert.ok((await editEntity(addedScreen.id, { parentId: location.id })).ok);
+  const replacementScreen = await createEntity("screen", "Replacement descendant", deleteLocation.id);
+  const freshDelete = await currentEntity(deleteLocation.id, inventoryAdmin.cookie);
+  check(freshDelete.deletePreview.descendants === beforeMove.deletePreview.descendants &&
+    (await confirmDeletion(beforeMove, inventoryAdmin.cookie)).status === 409 &&
+    (await currentEntity(replacementScreen.id)).parentId === deleteLocation.id,
+  "a subtree change invalidates the confirmation even when the descendant count is unchanged");
+  const deletedSubtree = await confirmDeletion(freshDelete, inventoryAdmin.cookie);
+  assert.ok(deletedSubtree.ok);
+  const afterFreshDelete = (await deletedSubtree.json()).entities;
+  check(!afterFreshDelete.some(item => [deleteLocation.id, replacementScreen.id].includes(item.id)) &&
+    afterFreshDelete.some(item => item.id === addedScreen.id && item.parentId === location.id),
+  "confirming the current subtree deletes its exact contents and preserves the screen that moved out");
+  assert.ok((await confirmDeletion(await currentEntity(addedScreen.id))).ok);
+
   const { id: inventoryWriterId } = await db.prepare("SELECT id FROM auth_user WHERE email = ?").bind("admin2@example.test").first();
   const formBeforeRevocation = await currentEntity(screen.id, inventoryAdmin.cookie);
   const locker = await pool.connect();
@@ -396,6 +531,11 @@ try {
   check(controller.response.status === 200 && viewer.response.status === 200, "staff credentials work without email verification");
   check(!Object.keys((await (await request("/api/state",undefined,controller.cookie)).json()).locationDetails).length,"Controller inventory excludes store contacts and access notes");
   check((await request("/api/state",{action:"update",type:"store",id:location.id,name:location.name,parentId:region.id,locationDetails:{address:"forbidden"}},controller.cookie)).status === 403,"Controller cannot modify shared location details");
+  // Exercise background discovery before inserting the OnSign-shaped history fixtures.
+  const { rows: previewSources } = await pool.query("SELECT live_url AS url FROM entities WHERE live_url IS NOT NULL");
+  assert.ok(previewSources.every(({url}) => new URL(url).hostname.endsWith(".test")),
+    "Background discovery must run only against reserved test hostnames");
+  await restartServer({ PREVIEW_WORKER_DISABLED: "false", PREVIEW_HEALTH_DISABLED: "false" });
   const healthResponse = await request("/api/preview-health", undefined, controller.cookie);
   const healthSnapshot = await healthResponse.json();
   check(healthResponse.status === 200 && Array.isArray(healthSnapshot.checks), "Controller can read background preview checks");
@@ -411,21 +551,26 @@ try {
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
   check(checkedScreen?.status === "unsupported", "background checker discovers saved screens and distinguishes unsupported links");
+  await restartServer();
   const durations = (await db.prepare("SELECT u.role, EXTRACT(EPOCH FROM (s.expires_at - s.created_at)) * 1000 AS duration FROM auth_session s JOIN auth_user u ON s.user_id = u.id").all()).results;
   check(durations.length > 0 && durations.every((s) => s.duration > 100 * 365 * 24 * 3600 * 1000), "staff sessions have no practical application expiry");
-  check(admin.response.headers.getSetCookie().some(value => /session_token=/.test(value) && /Max-Age=34560000/i.test(value)), "login issues a persistent browser cookie within the 400-day browser limit");
   await pool.query("UPDATE auth_session SET created_at=now()-interval '10 days',updated_at=now()-interval '10 days'");
   for (const [role, loginSession] of [["Admin",admin],["Controller",controller]]) {
-    const response = await request("/api/session",undefined,loginSession.cookie);
-    const renewed = response.headers.getSetCookie().find(value => /session_token=/.test(value));
-    check(response.status===200, `${role} remains signed in beyond the old eight-hour limit`);
-    check(!!renewed && /Max-Age=34560000/i.test(renewed) && /HttpOnly/i.test(renewed) && /SameSite=Lax/i.test(renewed) && !/;\s*Domain=/i.test(renewed), `${role} API use renews a protected host-only persistent cookie`);
-    check(!!renewed && (await request("/api/session",undefined,renewed.split(";")[0])).status===200, `${role} renewed cookie retains a valid signed session`);
+    const issued = loginSession.response.headers.getSetCookie().find(value => /session_token=/.test(value));
+    check(!!issued && /Max-Age=34560000/i.test(issued) && /HttpOnly/i.test(issued) && /SameSite=Lax/i.test(issued) && !/;\s*Domain=/i.test(issued),
+      `${role} sign-in issues a protected host-only cookie for 400 days`);
+    for (const route of ["/api/session", "/api/state"]) {
+      const response = await request(route, undefined, loginSession.cookie);
+      check(response.status === 200 && !response.headers.has("set-cookie"), `${role} remains signed in beyond the old eight-hour limit without writing cookies on ${route}`);
+    }
   }
   await pool.query("UPDATE auth_session SET expires_at=now()+interval '2 hours' WHERE user_id=(SELECT id FROM auth_user WHERE email='admin@example.test')");
-  check((await request("/api/session",undefined,admin.cookie)).status===200 && Number((await pool.query("SELECT count(*) FROM auth_session WHERE user_id=(SELECT id FROM auth_user WHERE email='admin@example.test') AND expires_at='9999-12-31T23:59:59Z'")).rows[0].count)>0, "a still-valid legacy session upgrades without signing out");
+  const legacySession = await request("/api/session", undefined, admin.cookie);
+  check(legacySession.status === 200 && !legacySession.headers.has("set-cookie")
+    && Number((await pool.query("SELECT count(*) FROM auth_session WHERE user_id=(SELECT id FROM auth_user WHERE email='admin@example.test') AND expires_at='9999-12-31T23:59:59Z'")).rows[0].count) > 0,
+  "a still-valid legacy session upgrades in the database without writing a browser cookie");
   const tampered = await request("/api/session",undefined,admin.cookie.replace(/(session_token=)[^;]+/,"$1tampered"));
-  check(tampered.status===401 && !tampered.headers.getSetCookie().some(value=>/Max-Age=34560000/i.test(value)), "invalid cookies are rejected without issuing a persistent session");
+  check(tampered.status === 401 && !tampered.headers.has("set-cookie"), "invalid session reads are rejected without writing a browser cookie");
   check((await request("/account", undefined, controller.cookie)).status === 200, "Controller can manage own password");
   check((await request("/admin/screens", undefined, controller.cookie)).status === 307, "Controller cannot open Admin pages");
   check((await request("/controller", undefined, viewer.cookie)).status === 200, "Controller can open Controller");
@@ -489,10 +634,38 @@ try {
   check(viewData.previewSummary.countries[0].shortName === "TST" && viewData.previewSummary.countries[0].name === country.name,"monitor country badges receive short and full names without changing selection labels");
   check(!JSON.stringify(viewData.previewSummary).includes("source_fingerprint") && !JSON.stringify(viewData.previewSummary).includes("screenId"), "monitor header exposes aggregate counts without source tokens or individual health records");
   check(Object.keys(viewData.previewIncidents).every(id => viewData.entities.some(entity => entity.id === id && entity.type === "screen")), "monitor incident dates are restricted to selected screens");
+  check(viewData.previewSummary.historyStale === false, "monitor shows current incident history when reads work");
+  const historyLock = await pool.connect();
+  try {
+    await historyLock.query("BEGIN");
+    await historyLock.query("LOCK TABLE preview_incident IN ACCESS EXCLUSIVE MODE");
+    const response = await fetch(origin + "/api/monitor-state", {
+      headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(4000),
+    });
+    const degraded = await response.json();
+    check(response.ok && degraded.previewSummary.historyStale === true && degraded.previewSummary.counts.total === 1
+      && degraded.entities.some(entity => entity.id === screen.id) && Object.keys(degraded.previewIncidents).length === 0,
+      "locked incident history returns live monitor data and a warning within the poll budget");
+  } finally {
+    try { await historyLock.query("ROLLBACK"); } finally { historyLock.release(); }
+  }
+  check((await (await monitorRead(key)).json()).previewSummary.historyStale === false, "the monitor warning clears when the history lock is released");
+  await pool.query("REVOKE SELECT ON preview_incident FROM pixcom_sephora_runtime");
+  try {
+    const historyFailure = await monitorRead(key);
+    const degraded = await historyFailure.json();
+    check(historyFailure.ok && degraded.previewSummary.historyStale === true && degraded.previewSummary.counts.total === 1 && Object.keys(degraded.previewIncidents).length === 0,
+      "monitor keeps live counts and flags stale history when incident reads fail");
+  } finally { await pool.query("GRANT SELECT ON preview_incident TO pixcom_sephora_runtime"); }
+  check((await (await monitorRead(key)).json()).previewSummary.historyStale === false, "monitor clears the history warning after storage recovers");
   const outageStart = new Date(Date.now() - 17 * 3600000 - 15 * 60000).toISOString();
   const footerToken = "footer-test-" + crypto.randomBytes(12).toString("hex");
   await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [screen.id, "https://app.onsign.tv/embed/" + footerToken]);
-  await pool.query("INSERT INTO preview_incident (id,screen_id,source_fingerprint,started_at,last_checked_at) VALUES ($1,$2,$3,$4,now())", [crypto.randomUUID(), screen.id, crypto.createHash("sha256").update(footerToken).digest("hex"), outageStart]);
+  const footerFingerprint = crypto.createHash("sha256").update(footerToken).digest("hex");
+  const controllerInventory = await (await request("/api/state",undefined,controller.cookie)).json();
+  check(controllerInventory.clientId === healthSnapshot.clientId && controllerInventory.entities.find(entity => entity.id === screen.id)?.previewSourceFingerprint === footerFingerprint,
+    "Controller inventory identifies the same workspace and current source as the scoped preview checks");
+  await pool.query("INSERT INTO preview_incident (id,screen_id,source_fingerprint,started_at,last_checked_at) VALUES ($1,$2,$3,$4,now())", [crypto.randomUUID(), screen.id, footerFingerprint, outageStart]);
   check((await (await monitorRead(key)).json()).previewIncidents[screen.id] === outageStart, "monitor footer uses the persistent Reports incident start");
   const shortOutageStart = new Date(Date.now() - 5 * 60000).toISOString();
   await pool.query("UPDATE preview_incident SET started_at=$2 WHERE screen_id=$1 AND resolved_at IS NULL", [screen.id, shortOutageStart]);
@@ -562,11 +735,16 @@ try {
   check(interrupted.rows.some(row => row.terminated), "recovery test interrupts real application database connections");
   await new Promise(resolve => setTimeout(resolve, 250));
   check((await request("/api/health")).status === 200 && (await request("/api/state", undefined, viewer.cookie)).status === 200, "server recovers after its idle database connections are interrupted");
-  const racingDelete = await Promise.all([
+  const countryToDelete = await currentEntity(country.id);
+  const [racingCreate, racingDelete] = await Promise.all([
     request("/api/state", { action: "create", type: "region", name: "Racing region", parentId: country.id }, admin.cookie),
-    request("/api/state", { action: "delete", id: country.id }, admin.cookie),
+    confirmDeletion(countryToDelete),
   ]);
-  check(racingDelete[1].status === 200 && [200, 400].includes(racingDelete[0].status) && Number((await pool.query("SELECT COUNT(*) AS count FROM entities e LEFT JOIN entities p ON e.parent_id = p.id WHERE e.parent_id IS NOT NULL AND p.id IS NULL")).rows[0].count) === 0, "concurrent parent deletion and child creation cannot leave orphans");
+  check((racingCreate.status === 400 && racingDelete.status === 200) || (racingCreate.status === 200 && racingDelete.status === 409),
+    "concurrent child creation either follows deletion or invalidates the stale deletion preview");
+  if (racingDelete.status === 409) assert.ok((await confirmDeletion(await currentEntity(country.id))).ok);
+  check(Number((await pool.query("SELECT COUNT(*) AS count FROM entities e LEFT JOIN entities p ON e.parent_id = p.id WHERE e.parent_id IS NOT NULL AND p.id IS NULL")).rows[0].count) === 0,
+    "concurrent parent deletion and child creation cannot leave orphans");
   const afterDelete = await (await request("/api/state", undefined, admin.cookie)).json();
   check(!afterDelete.entities.some(item => [country.id,region.id,location.id,screen.id].includes(item.id)) && !afterDelete.members.length, "cascading inventory deletion clears group memberships atomically");
   check(!afterDelete.display.selection.countryId && !afterDelete.display.selection.regionId && !afterDelete.display.selection.storeId && (await request("/api/state", { action: "display", selection: afterDelete.display.selection, intervalSeconds: 10 }, controller.cookie)).status === 200, "deletion removes obsolete wall filters so Controller rotation remains editable");
@@ -599,6 +777,63 @@ try {
   check((await request("/api/auth/change-password", { currentPassword: replacement, newPassword: nextPassword, revokeOtherSessions: false }, passwordChange.cookie)).status === 200, "Controller can change its own password");
   check((await request("/api/state", undefined, otherWallSession.cookie)).status === 401, "password changes revoke other sessions even if a client requests otherwise");
   check((await login(w.email, replacement, "192.0.2.17")).response.status === 401 && (await login(w.email, nextPassword, "192.0.2.18")).response.status === 200, "self password change replaces credentials");
+
+  async function queueCredentialRequests(...sendRequests) {
+    const gate = await pool.connect(), pending = [];
+    try {
+      await gate.query("BEGIN");
+      await gate.query("SELECT pg_advisory_xact_lock(724016)");
+      for (const send of sendRequests) {
+        pending.push(send());
+        let waiting = 0;
+        for (let attempt = 0; attempt < 100 && waiting < pending.length; attempt++) {
+          const { rows: [state] } = await pool.query(`SELECT count(*)::int AS waiting FROM pg_stat_activity
+            WHERE datname=current_database() AND query='SELECT pg_advisory_xact_lock(724016)' AND wait_event_type='Lock'`);
+          waiting = state.waiting;
+          if (waiting < pending.length) await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.ok(waiting >= pending.length, "each credential writer should wait on the account lock after initial authentication");
+      }
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+    }
+    return Promise.all(pending);
+  }
+  const raceEmail = "credential-order@example.test";
+  const createdRaceAccount = await request("/api/users", { action: "create", name: "Credential fixture", email: raceEmail, role: "controller", password }, admin.cookie);
+  check(createdRaceAccount.ok, "create a disposable credential concurrency account");
+  const raceId = (await createdRaceAccount.json()).users.find(user => user.email === raceEmail).id;
+  const signIns = await Promise.all([
+    login(raceEmail, password, "192.0.2.77"),
+    login(raceEmail, password, "192.0.2.77"),
+  ]);
+  check(signIns.every(result => result.response.ok && result.cookie.includes("session_token")),
+    "concurrent legitimate sign-ins can share a new rate-limit record");
+  const raceAccount = await login(raceEmail, password, "192.0.2.70");
+  const resetPassword = crypto.randomBytes(24).toString("base64url");
+  const newPasswordA = crypto.randomBytes(24).toString("base64url");
+  const newPasswordB = crypto.randomBytes(24).toString("base64url");
+  const rotate = (session, currentPassword, newPassword, ip) => request("/api/auth/change-password", { currentPassword, newPassword }, session.cookie, { "x-forwarded-for": ip });
+  const [resetFirst, changeAfterReset] = await queueCredentialRequests(
+    () => request("/api/users", { action: "reset", id: raceId, password: resetPassword }, admin.cookie),
+    () => rotate(raceAccount, password, newPasswordA, "192.0.2.71"),
+  );
+  check(resetFirst.ok && changeAfterReset.status === 401, "an administrator reset revokes a password change waiting for the account lock");
+  const rotationOne = await login(raceEmail, resetPassword, "192.0.2.72");
+  const rotationTwo = await login(raceEmail, resetPassword, "192.0.2.73");
+  check(rotationOne.response.ok && rotationTwo.response.ok, "the administrator reset is the usable credential");
+  const rotations = await queueCredentialRequests(
+    () => rotate(rotationOne, resetPassword, newPasswordA, "192.0.2.74"),
+    () => rotate(rotationTwo, resetPassword, newPasswordB, "192.0.2.75"),
+  );
+  check(rotations.filter(response => response.ok).length === 1 && rotations.some(response => response.status === 401),
+    "only one queued password rotation can succeed with the same former credential");
+  const winner = rotations[0].ok ? newPasswordA : newPasswordB;
+  const loser = rotations[0].ok ? newPasswordB : newPasswordA;
+  check((await login(raceEmail, winner, "192.0.2.76")).response.ok && (await login(raceEmail, loser, "192.0.2.77")).response.status === 401,
+    "the successful rotation is the durable credential");
+
   await db.prepare("UPDATE auth_session SET expires_at = to_timestamp(0) WHERE user_id = ?").bind(w.id).run();
   check((await request("/api/state", undefined, passwordChange.cookie)).status === 401, "expired sessions cannot access inventory");
   check((await editController({ role: "controller", disabled: false })).status === 200, "Admin can re-enable staff");
@@ -611,6 +846,19 @@ try {
   check((await login(c.email, password, "192.0.2.23")).response.status === 401 && (await login("updated@example.test", password, "192.0.2.24")).response.status === 200, "edited login ID replaces the old credentials without changing the password");
   check((await editController({ name: "Updated staff", email: self.email, role: "controller", disabled: false })).status === 400, "editing cannot duplicate another account's login ID");
   check((await editController({ name: " ", email: "updated@example.test", role: "controller", disabled: false })).status === 400, "editing rejects an empty name");
+  for (const email of [invalidLoginId, browserInvalidLoginId]) {
+    check((await request("/api/users", { action: "create", name: "Invalid login", email, role: "controller", password }, admin.cookie)).status === 400,
+      `Admin cannot create an account with invalid login ID ${email}`);
+    check((await editController({ email, role: "controller", disabled: false })).status === 400,
+      `Admin cannot replace a valid login ID with ${email}`);
+  }
+  const legacyLoginId = "desk:staff@example.test";
+  await pool.query("UPDATE auth_user SET email=$1 WHERE id=$2", [legacyLoginId, c.id]);
+  const unchangedLegacy = await editController({ name: "Renamed legacy account", email: legacyLoginId, role: "controller", disabled: true });
+  check(unchangedLegacy.ok && (await unchangedLegacy.json()).users.some(user => user.id === c.id && user.email === legacyLoginId && user.disabled),
+    "Admin can change other account fields while retaining an existing invalid login ID");
+  check((await editController({ email: "  Repaired@Example.Test  ", role: "controller", disabled: false })).ok &&
+    (await login("repaired@example.test", password, "192.0.2.52")).response.ok, "correcting a legacy login preserves its password and normalizes the new ID");
   const hashes=JSON.stringify((await db.prepare("SELECT password FROM auth_account").all()).results);
   check(!hashes.includes(password) && !hashes.includes(replacement) && hashes.includes(":"), "database stores hashes, not plaintext passwords");
   for (let i = 0; i < 6; i++) { const attempt = await login("unknown@example.test", password, "192.0.2.50"); if (i === 5) check(attempt.response.status === 429, "repeated login attempts are rate limited"); }
@@ -619,9 +867,10 @@ try {
   check((await db.prepare("SELECT COUNT(*) AS count FROM auth_user WHERE role = 'admin' AND disabled = false").first()).count >= 1, "concurrent changes cannot remove the last Admin");
   console.log(`\n${checks} integration checks passed on isolated PostgreSQL.`);
 } catch (error) { console.error(logs.slice(-4000)); throw error; } finally {
-  server.kill();
-  await new Promise(resolve => server.once("exit", resolve));
-  await pool.end();
-  await adminPool.query('DROP DATABASE "' + databaseName + '" WITH (FORCE)');
-  await adminPool.end();
+  try {
+    await stopServer();
+    await closeTestPool(pool);
+    await adminPool.query('DROP DATABASE "' + databaseName + '" WITH (FORCE)');
+    await closeTestPool(adminPool);
+  } finally { await fs.promises.rm(videoDir, { recursive: true, force: true }); }
 }

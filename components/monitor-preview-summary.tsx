@@ -16,5 +16,6 @@ export default function MonitorPreviewStatus({ summary, byCountry }: { summary?:
     {byCountry && summary.countries.length ? summary.countries.map(country => <div className="monitor-preview-country" key={country.id} aria-label={`${country.name}: ${country.counts.total} ${country.counts.total === 1 ? "screen" : "screens"}`}>
       <strong className="monitor-preview-country-name" title={country.name}>{country.shortName || country.name}</strong><Counts counts={country.counts}/>
     </div>) : <div className="monitor-preview-country"><Counts counts={summary.counts}/></div>}
+    {summary.historyStale && <span className="monitor-preview-count monitor-preview-count-checking" role="status">Preview history may be out of date</span>}
   </div>;
 }

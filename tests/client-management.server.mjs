@@ -6,22 +6,22 @@ import net from 'node:net';
 import path from 'node:path';
 import pg from 'pg';
 import sharp from 'sharp';
-import fs from 'node:fs/promises';
 import {migrate} from '../scripts/migrate-postgres.mjs';
+import {createTestMediaStorage} from './fixtures/media-storage.mjs';
 const name='sephora_management_test_'+crypto.randomBytes(8).toString('hex');
 const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname='/postgres';
 const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname='/'+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}), pool=new pg.Pool({connectionString:testUrl.href});
-const photoDir=await fs.mkdtemp(path.resolve('.server-runtime/client-management-photos-'));
-let server,created=false,logs='',checks=0;
+let server,media,created=false,logs='',checks=0;
 const check=(value,label)=>{assert.ok(value,label);checks++;console.log('PASS '+label)};
 
 try {
+ media=await createTestMediaStorage();
  await admin.query(`CREATE DATABASE "${name}"`);created=true;await migrate(pool);await migrate(pool);
  check((await pool.query("SELECT client_id FROM common_monitor_display WHERE id='main'")).rows[0].client_id==='sephora','migration initializes common wall to Sephora and is repeatable');
  const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
  const origin=`http://127.0.0.1:${port}`,token=crypto.randomBytes(32).toString('hex'),password='CMS-UI-Test-2026!';
- server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,COMPLAINT_ALERTS_ENABLED:'false',SCREEN_PHOTO_DIR:path.join(photoDir,'screen'),LOCATION_PHOTO_DIR:path.join(photoDir,'location'),PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'cms-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',PIXCOM_CLIENT_INTEGRATIONS:'{"sephora":{},"other":{}}',EMAIL_ALERT_WORKER_DISABLED:'true',WHATSAPP_ALERT_WORKER_DISABLED:'true',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},windowsHide:true,stdio:['ignore','pipe','pipe']});
+ server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:'false',PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'cms-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',PIXCOM_CLIENT_INTEGRATIONS:'{"sephora":{},"other":{}}',EMAIL_ALERT_WORKER_DISABLED:'true',WHATSAPP_ALERT_WORKER_DISABLED:'true',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},windowsHide:true,stdio:['ignore','pipe','pipe']});
  server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
  let ready=false;for(let i=0;i<100;i++){try{if((await fetch(origin+'/api/health')).ok){ready=true;break}}catch{} await new Promise(r=>setTimeout(r,250));}
  assert.ok(ready,'server health: '+logs.slice(-2000));
@@ -351,10 +351,13 @@ try {
  check(JSON.stringify((await pool.query("SELECT to_jsonb(e) AS row FROM email_alert_settings e WHERE client_id='sephora'")).rows)===JSON.stringify(originalSettings),'shared access preserves Sephora integration settings');
  console.log(checks+' shared-client and common-monitor integration checks passed.');
 } finally {
- if(server && server.exitCode===null){const exit=once(server,'exit');server.kill();await exit;}
- await fs.rm(photoDir,{recursive:true,force:true});
- const rolesToRemove=created?(await pool.query("SELECT id FROM clients WHERE id LIKE 'client-%'")).rows.map(c=>'pixcom_client_'+crypto.createHash('md5').update(c.id).digest('hex')):[];
- await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
- for(const role of rolesToRemove)await admin.query('DROP ROLE IF EXISTS "'+role+'"');
- await admin.end();
+ if(server && server.exitCode===null && server.signalCode===null){const exit=once(server,'exit');server.kill();await exit;}
+ try {
+  await media?.dispose();
+ } finally {
+  const rolesToRemove=created?(await pool.query("SELECT id FROM clients WHERE id LIKE 'client-%'")).rows.map(c=>'pixcom_client_'+crypto.createHash('md5').update(c.id).digest('hex')):[];
+  await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+  for(const role of rolesToRemove)await admin.query('DROP ROLE IF EXISTS "'+role+'"');
+  await admin.end();
+ }
 }

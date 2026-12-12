@@ -7,10 +7,31 @@ export const cmsStatuses = {
 export type CmsStatusKind = keyof typeof cmsStatuses;
 export type CmsScreen = { screenId: string; screenName: string; location: string; region: string; country: string; network: string; scheduling: string; playback: string; checkedAt: string; remarks: string };
 export type CmsDetails = { contentName: string; campaignName: string; category: string; receivedAt: string; missingReceivedAt: string; scheduledAt: string; playbackStart: string; playbackEnd: string; approvedBy: string; resizedBy: string; remarks: string; internalNotes: string; videoUrl: string };
-export type CmsPayload = CmsDetails & { screens: CmsScreen[] };
-export type CmsRecord = { id: string; version: string; payload: CmsPayload; hasImage: boolean; createdAt: string; updatedAt: string; updatedBy: string; reports: { id: string; revision: number; createdAt: string; createdBy: string }[] };
+export type CmsPlaybackPeriod = Pick<CmsDetails, "playbackStart" | "playbackEnd">;
+export type CmsPayload = CmsDetails & { screens: CmsScreen[]; contentAssetId?: string; requestNotes?: string; withdrawn?: boolean };
+export type CmsRecord = { id: string; version: string; payload: CmsPayload; hasImage: boolean; createdAt: string; updatedAt: string; updatedBy: string; linkedScreenIds?: string[]; linkedPlaybackPeriod?: CmsPlaybackPeriod | null; reports: { id: string; revision: number; createdAt: string; createdBy: string }[] };
 export const cmsEmptyDetails: CmsDetails = { contentName: "", campaignName: "", category: "", receivedAt: "", missingReceivedAt: "", scheduledAt: "", playbackStart: "", playbackEnd: "", approvedBy: "", resizedBy: "", remarks: "", internalNotes: "", videoUrl: "" };
 export const cmsScreenLimit = 500;
+
+export function sameCmsPlaybackPeriod(left: CmsPlaybackPeriod, right: CmsPlaybackPeriod) {
+  return left.playbackStart === right.playbackStart && left.playbackEnd === right.playbackEnd;
+}
+
+export function cmsSchedulingTimeLabel(screens: readonly Pick<CmsScreen, "scheduling">[]) {
+  return screens.length > 0 && screens.every(row => row.scheduling === "Scheduled" || row.scheduling === "Not required")
+    ? "Scheduling completed"
+    : "Scheduling recorded";
+}
+
+export function restoreCmsPlaybackPeriod(payload: CmsPayload, period: CmsPlaybackPeriod): CmsPayload {
+  return {
+    ...payload,
+    ...period,
+    scheduledAt: "",
+    screens: payload.screens.map(row => ({ ...row, scheduling: "Pending", playback: "Not verified", checkedAt: "" })),
+  };
+}
+
 export function cmsImageMime(name: string, type: string): string {
   if (["image/jpeg", "image/png", "image/webp"].includes(type)) return type;
   if (type && type !== "application/octet-stream") return "";
@@ -69,7 +90,11 @@ export function parseCmsPayload(input: unknown, inventory: Inventory[], previous
     return { screenId: item.screenId, screenName: old?.screenName || screen!.name, location: old?.location || location!.name, region: old?.region || region!.name, country: old?.country || country!.name, network: String(item.network), scheduling: String(item.scheduling), playback: String(item.playback), checkedAt, remarks: cmsText(item.remarks, "Screen remarks", 300) };
   });
   screens.sort((a, b) => `${a.country}\0${a.region}\0${a.location}\0${a.screenName}\0${a.screenId}`.localeCompare(`${b.country}\0${b.region}\0${b.location}\0${b.screenName}\0${b.screenId}`, "en"));
-  return { ...details, screens };
+  return {
+    ...details, screens,
+    ...(previous?.contentAssetId && { contentAssetId: previous.contentAssetId }),
+    ...(previous?.requestNotes !== undefined && { requestNotes: previous.requestNotes }),
+  };
 }
 export function cmsTime(value: string) {
   return value ? new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dubai", dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) + " GST" : "Not recorded";

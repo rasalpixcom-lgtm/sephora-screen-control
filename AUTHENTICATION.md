@@ -10,17 +10,18 @@ The migrated local database already has an Admin; use the existing login ID and 
 
 ## Everyday use
 
-1. Sign in at /login, then choose an available client card. Both roles can open the clients granted to their account. Switch client returns to the cards.
+1. Sign in at /login, then choose an available client card. A Client Uploader with one assignment opens Content Requests directly. Switch client returns to the cards when another workspace is available.
 2. As an All clients Admin, open Administration → Users → Add user. Enter name, login ID, password (12–128 characters), role, and client access.
 3. Share credentials privately. Users can change their own password at /account.
 4. An All clients Admin can edit account details, change roles, assignments and status, reset passwords, or revoke sessions. Saving account edits signs out the affected user. The server protects the last enabled All clients Admin even across concurrent requests.
 
-| Role | Admin | Controller | Monitor |
-| --- | --- | --- | --- |
-| Admin | Manage | Control | View |
-| Controller | No access | Control | View |
+| Role | Admin | Controller | Monitor | Content Requests |
+| --- | --- | --- | --- | --- |
+| Admin | Manage | Control | View | Review |
+| Controller | No access | Control | View | No access |
+| Client Uploader | No access | No access | No access | Upload and submit for assigned clients |
 
-Admin and Controller sessions have no application timeout. They remain in PostgreSQL until sign-out or revocation; authenticated API use renews a protected, host-only browser cookie with a 400-day maximum age. Browsers may impose shorter retention, and clearing cookies or switching hosts requires another sign-in. Still-valid older sessions upgrade on use; expired/revoked sessions are never revived. Password resets, account edits, account disable, and sign-out revoke sessions. Self password changes still require the current password and revoke other sessions, without requiring a fresh login solely because the session is old. The UI then signs out the current session. OnSign players use the private link described below instead of an interactive account login. This policy is intended for the team's trusted computers.
+Staff sessions have no application timeout and remain in PostgreSQL until sign-out or revocation. Sign-in issues a protected, host-only browser cookie with a 400-day maximum age. Authenticated API requests leave the cookie unchanged. Sign in again when the browser expires or clears the cookie, or when switching hosts. Using a still-valid older session upgrades its PostgreSQL expiry and preserves the existing browser cookie. Password resets, account edits, account disable, and sign-out revoke sessions. To change your own password, enter the current password. The change revokes other sessions, and the UI signs out the current session. OnSign players use the private link described below instead of an interactive account login. This policy is intended for the team's trusted computers.
 
 ## Monitoring links for OnSign
 
@@ -32,7 +33,7 @@ The monitor shell opens without a login prompt, but its data requires either the
 
 The monitor route permits embedding for OnSign. Admin, Controller, account, and API routes retain framing protection. Test the URL on the actual player/WebView, including its handling of URL fragments and the OnSign image connection. The device must allow outbound WSS to app.onsign.tv. OnSign cards use the existing configured preview token; the private wall key is never sent to OnSign. In IIS/access logging, do not log Authorization headers. If the hosting address changes, update the URL prefix saved in OnSign; the same key remains valid.
 
-A **Common monitoring link** is also available in Administration / Clients and Settings / Monitoring. It follows the active client and wall selection most recently opened in Controller, with no client dropdown. Admin browsing and ordinary polling do not change that client. Its key is independent of per-client keys. Replacement/disable affects only the common link. No separate Wall or Platform Admin account role is used; the only roles are Admin and Controller. Legacy membership/platform records remain stored but are not authorization inputs after migration 0030.
+A **Common monitoring link** is also available in Administration / Clients and Settings / Monitoring. It follows the active client and wall selection most recently opened in Controller, with no client dropdown. Admin browsing and ordinary polling do not change that client. Its key is independent of per-client keys. Replacement or disable affects only the common link. The monitoring links operate independently of the Admin, Controller and Client Uploader roles. Legacy membership and platform records remain stored.
 
 ## Security and configuration
 

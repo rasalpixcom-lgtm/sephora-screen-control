@@ -9,6 +9,7 @@ import path from "node:path";
 import pg from "pg";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const base = new URL(process.env.DATABASE_URL);
@@ -29,7 +30,7 @@ const allEmail = "controller-access-all@example.test";
 const assigned = { id: "field-assigned", name: "Assigned Client" };
 const hidden = { id: "field-hidden", name: "Hidden Client" };
 const future = { id: "field-future", name: "Future Client" };
-let server, created = false, logs = "", checks = 0;
+let server, media, created = false, logs = "", checks = 0;
 const check = (condition, description) => { assert.ok(condition, description); checks++; console.log("PASS " + description); };
 const legacyAccounts = async () => (await pool.query("SELECT to_jsonb(u) - 'controller_client_ids' AS row FROM auth_user u ORDER BY id")).rows;
 const applyFixtureMigration = async file => {
@@ -91,8 +92,9 @@ try {
   await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`;
   const token = crypto.randomBytes(32).toString("hex");
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: {
-    ...process.env, PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
+    ...process.env, ...media.env, PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
     AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: adminEmail, AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000), TRUST_PROXY: "true",
     PIXCOM_CLIENT_INTEGRATIONS: '{"sephora":{}}', PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true", COMPLAINT_ALERTS_ENABLED: "false",
     ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
@@ -360,6 +362,7 @@ try {
     server.kill();
     await exit;
   }
+  await media?.dispose();
   await closeTestPool(pool);
   if (created) await admin.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
   await closeTestPool(admin);

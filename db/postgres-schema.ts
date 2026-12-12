@@ -41,6 +41,105 @@ export const cmsReports = pgTable("cms_reports", { clientId: clientOwnership(),
   foreignKey({ name: "cms_reports_update_id_owner_fk", columns: [table.clientId, table.updateId], foreignColumns: [cmsUpdates.clientId, cmsUpdates.id] }).onDelete("no action"),
   index("cms_reports_client_idx").on(table.clientId), check("cms_reports_revision_check", sql`${table.revision} > 0`), check("cms_reports_pdf_check", sql`octet_length(${table.pdf}) <= 10485760`), uniqueIndex("cms_reports_update_revision_idx").on(table.updateId, table.revision), uniqueIndex("cms_reports_update_version_idx").on(table.updateId, table.sourceVersion)]).enableRLS();
 
+export const contentMedia = pgTable("content_media", {
+  id: text("id").primaryKey(),
+  clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`).references(() => clients.id, { onDelete: "restrict" }),
+  uploadedBy: text("uploaded_by").notNull(), uploadKey: text("upload_key").notNull(), name: text("name").notNull(),
+  size: bigint("size", { mode: "number" }).notNull(), receivedBytes: bigint("received_bytes", { mode: "number" }).notNull().default(0),
+  status: text("status").notNull().default("uploading"), width: integer("width"), height: integer("height"), error: text("error"),
+  storageReleased: boolean("storage_released").notNull().default(false),
+  archiveState: text("archive_state"),
+  archiveSha256: text("archive_sha256"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, table => [
+  unique("content_media_scope_key").on(table.clientId, table.id),
+  unique("content_media_upload_key").on(table.clientId, table.uploadedBy, table.uploadKey),
+  check("content_media_size_check", sql`${table.size} BETWEEN 1 AND 9007199254740991`),
+  check("content_media_received_bytes_check", sql`${table.receivedBytes} BETWEEN 0 AND ${table.size}`),
+  check("content_media_storage_released_check", sql`NOT ${table.storageReleased} OR ${table.status} = 'rejected'`),
+  check("content_media_status_check", sql`
+    (${table.status} = 'uploading' AND ${table.width} IS NULL AND ${table.height} IS NULL AND ${table.error} IS NULL)
+    OR (${table.status} = 'ready' AND ${table.receivedBytes} = ${table.size} AND ${table.width} IS NOT NULL AND ${table.height} IS NOT NULL AND ${table.width} > 0 AND ${table.height} > 0 AND ${table.error} IS NULL)
+    OR (${table.status} = 'rejected' AND ${table.width} IS NULL AND ${table.height} IS NULL AND ${table.error} IS NOT NULL)`),
+  index("content_media_ready_idx").on(table.clientId, table.createdAt.desc(), table.id.desc()).where(sql`${table.status} = 'ready'`),
+  index("content_media_owner_idx").on(table.clientId, table.uploadedBy, table.createdAt.desc(), table.id.desc()).where(sql`${table.status} <> 'ready'`),
+  index("content_media_archive_state_idx").on(table.archiveState).where(sql`${table.archiveState} IS NOT NULL`),
+  index("content_media_active_health_idx").on(table.clientId, table.createdAt.desc(), table.id.desc()).where(sql`${table.archiveState} IS NULL AND ${table.status} IN ('uploading', 'ready') AND ${table.receivedBytes} > 0`),
+  check("content_media_archive_state_check", sql`${table.archiveState} IS NULL OR (${table.status} = 'ready' AND ${table.archiveState} IN ('copied', 'archived'))`),
+  check("content_media_archive_sha256_check", sql`${table.archiveSha256} IS NULL OR (${table.archiveState} IS NOT NULL AND ${table.archiveSha256} ~ '^[0-9a-f]{64}$')`),
+  pgPolicy("client_workspace", { using: sql`${table.clientId} = public.pixcom_workspace()`, withCheck: sql`${table.clientId} = public.pixcom_workspace()` }),
+  pgPolicy("archive_health_owner", { for: "select", using: sql`
+    ${table.archiveState} IS NOT NULL AND current_user = (
+      SELECT pg_catalog.pg_get_userbyid(proowner)
+      FROM pg_catalog.pg_proc
+      WHERE oid = 'public.pixcom_content_archive_required()'::pg_catalog.regprocedure
+    )` }),
+  pgPolicy("active_health_owner", { to: "public", for: "select", using: sql`
+    ${table.archiveState} IS NULL AND ${table.status} IN ('uploading', 'ready') AND ${table.receivedBytes} > 0
+    AND current_user = (
+      SELECT pg_catalog.pg_get_userbyid(proowner)
+      FROM pg_catalog.pg_proc
+      WHERE oid = 'public.pixcom_content_active_storage_samples()'::pg_catalog.regprocedure
+    )` }),
+  pgPolicy("copied_health_owner", { to: "public", for: "select", using: sql`
+    ${table.archiveState} = 'copied' AND current_user = (
+      SELECT pg_catalog.pg_get_userbyid(proowner)
+      FROM pg_catalog.pg_proc
+      WHERE oid = 'public.pixcom_content_copied_storage_checks()'::pg_catalog.regprocedure
+    )` }),
+]).enableRLS();
+
+export const contentMediaFolders = pgTable("content_media_folders", {
+  clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`).references(() => clients.id, { onDelete: "restrict" }),
+  id: text("id").notNull(),
+  name: text("name").notNull(),
+}, table => [
+  primaryKey({ name: "content_media_folders_pkey", columns: [table.clientId, table.id] }),
+  uniqueIndex("content_media_folder_name_idx").on(table.clientId, sql`lower(${table.name})`),
+  check("content_media_folders_name_check", sql`length(btrim(${table.name})) BETWEEN 1 AND 80`),
+  pgPolicy("client_workspace", { using: sql`${table.clientId} = public.pixcom_workspace()`, withCheck: sql`${table.clientId} = public.pixcom_workspace()` }),
+]).enableRLS();
+
+export const contentMediaFolderEntries = pgTable("content_media_folder_entries", {
+  clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`),
+  folderId: text("folder_id").notNull(),
+  mediaId: text("media_id").notNull(),
+}, table => [
+  primaryKey({ name: "content_media_folder_entries_pkey", columns: [table.clientId, table.folderId, table.mediaId] }),
+  index("content_media_folder_entry_media_idx").on(table.clientId, table.mediaId),
+  foreignKey({ name: "content_media_folder_entries_client_id_folder_id_fkey", columns: [table.clientId, table.folderId], foreignColumns: [contentMediaFolders.clientId, contentMediaFolders.id] }).onDelete("cascade"),
+  foreignKey({ name: "content_media_folder_entries_client_id_media_id_fkey", columns: [table.clientId, table.mediaId], foreignColumns: [contentMedia.clientId, contentMedia.id] }).onDelete("cascade"),
+  pgPolicy("client_workspace", { using: sql`${table.clientId} = public.pixcom_workspace()`, withCheck: sql`${table.clientId} = public.pixcom_workspace()` }),
+]).enableRLS();
+
+export const contentRequests = pgTable("content_requests", {
+  clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`).references(() => clients.id, { onDelete: "restrict" }),
+  id: text("id").notNull(), version: text("version").notNull(), createdBy: text("created_by").notNull(), status: text("status").notNull(),
+  assignedTo: text("assigned_to"),
+  payload: jsonb("payload").notNull(), correctionDraft: jsonb("correction_draft"), reviewNote: text("review_note").notNull().default(""),
+  submittedAt: timestamp("submitted_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, table => [
+  primaryKey({ name: "content_requests_pkey", columns: [table.clientId, table.id] }),
+  index("content_requests_by_client").on(table.clientId, table.updatedAt.desc()),
+  check("content_requests_status_check", sql`${table.status} IN ('draft', 'submitted', 'in_review', 'changes_requested')`),
+  check("content_requests_payload_check", sql`jsonb_typeof(${table.payload}) = 'object'`),
+  check("content_requests_correction_draft_check", sql`${table.correctionDraft} IS NULL OR (jsonb_typeof(${table.correctionDraft}) = 'object' AND jsonb_typeof(${table.correctionDraft}->'targets') IS NOT DISTINCT FROM 'array')`),
+  pgPolicy("client_workspace", { using: sql`${table.clientId} = public.pixcom_workspace()`, withCheck: sql`${table.clientId} = public.pixcom_workspace()` }),
+]).enableRLS();
+
+export const contentRequestCmsTargets = pgTable("content_request_cms_targets", {
+  clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`),
+  requestId: text("request_id").notNull(), screenId: text("screen_id").notNull(), cmsId: text("cms_id").notNull(),
+}, table => [
+  primaryKey({ name: "content_request_cms_targets_pkey", columns: [table.clientId, table.requestId, table.screenId] }),
+  index("content_request_cms_by_update").on(table.clientId, table.cmsId),
+  foreignKey({ name: "content_request_cms_targets_client_id_request_id_fkey", columns: [table.clientId, table.requestId], foreignColumns: [contentRequests.clientId, contentRequests.id] }).onDelete("cascade"),
+  foreignKey({ name: "content_request_cms_targets_client_id_cms_id_fkey", columns: [table.clientId, table.cmsId], foreignColumns: [cmsUpdates.clientId, cmsUpdates.id] }).onDelete("cascade"),
+  pgPolicy("client_workspace", { using: sql`${table.clientId} = public.pixcom_workspace()`, withCheck: sql`${table.clientId} = public.pixcom_workspace()` }),
+]).enableRLS();
+
 export const entities = pgTable("entities", { clientId: clientOwnership(), id: text("id").primaryKey(), type: text("type").notNull(), name: text("name").notNull(), shortName: text("short_name"), parentId: text("parent_id"), liveUrl: text("live_url"), onsignPlayerId: text("onsign_player_id"), photoKey: text("photo_key"), screenType: text("screen_type"), isDemo: integer("is_demo").notNull().default(0), createdAt: text("created_at").notNull() }, table => [
   pgPolicy("client_workspace", { to: "public", for: "all", using: sql`${table.clientId} = pixcom_workspace()`, withCheck: sql`${table.clientId} = pixcom_workspace()` }),
   uniqueIndex("entities_client_id_idx").on(table.clientId, table.id),
@@ -179,8 +278,9 @@ export const user = pgTable("auth_user", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull(), updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(), role: text("role").notNull().default("controller"), disabled: boolean("disabled").notNull().default(true),
   controllerClientIds: text("controller_client_ids").array(),
 }, table => [
-  check("auth_user_supported_roles", sql`${table.role} IN ('admin', 'controller') OR (${table.role} = 'wall' AND ${table.disabled} = true)`),
-  check("auth_user_staff_client_ids_check", sql`${table.controllerClientIds} IS NULL OR (${table.role} IN ('admin', 'controller') AND cardinality(${table.controllerClientIds}) <= 500 AND array_position(${table.controllerClientIds}, NULL) IS NULL)`),
+  check("auth_user_supported_roles", sql`${table.role} IN ('admin', 'controller', 'client_uploader') OR (${table.role} = 'wall' AND ${table.disabled} = true)`),
+  check("auth_user_staff_client_ids_check", sql`${table.controllerClientIds} IS NULL OR (${table.role} IN ('admin', 'controller', 'client_uploader') AND cardinality(${table.controllerClientIds}) <= 500 AND array_position(${table.controllerClientIds}, NULL) IS NULL)`),
+  check("auth_user_client_uploader_assignment_check", sql`${table.role} <> 'client_uploader' OR (${table.controllerClientIds} IS NOT NULL AND cardinality(${table.controllerClientIds}) > 0)`),
 ]);
 // Account preferences are global and independent of the selected client.
 export const userClientOrder = pgTable("user_client_order", {
@@ -196,6 +296,7 @@ export const complaintAlerts = pgTable("complaint_alerts", {
   eventId: uuid("event_id").notNull().unique("complaint_alerts_event_id_key"),
   complaintId: bigint("complaint_id", { mode: "bigint" }).notNull(),
   occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+  receivedAt: timestamp("received_at", { withTimezone: true }).default(sql`clock_timestamp()`),
   priority: text("priority").notNull(),
   sourceClientId: bigint("source_client_id", { mode: "bigint" }).notNull(),
   clientName: text("client_name").notNull(),
@@ -206,6 +307,7 @@ export const complaintAlerts = pgTable("complaint_alerts", {
   issueLabel: text("issue_label").notNull(),
 }, table => [
   index("complaint_alerts_scope_cursor_idx").on(table.sourceClientId, table.sourceStoreId, table.id),
+  index("complaint_alerts_received_at_idx").on(table.receivedAt).where(sql`${table.receivedAt} IS NOT NULL`),
   check("complaint_alerts_priority_check", sql`${table.priority} IN ('low', 'medium', 'high')`),
   check("complaint_alerts_positive_ids_check", sql`${table.complaintId} > 0 AND ${table.sourceClientId} > 0 AND ${table.sourceStoreId} > 0 AND ${table.sourceScreenId} > 0`),
 ]);
@@ -286,6 +388,7 @@ export const emailAlertSettings = pgTable("email_alert_settings", { clientId: cl
   id:text("id").notNull(),enabled:boolean("enabled").notNull().default(false),
   thresholdMinutes:integer("threshold_minutes").notNull().default(20),groupingMinutes:integer("grouping_minutes").notNull().default(5),
   recoveryEmail:boolean("recovery_email").notNull().default(false),recipients:jsonb("recipients").$type<string[]>().notNull().default(sql`'[]'`),
+  recoveryEnabledAt:timestamp("recovery_enabled_at",{withTimezone:true}),
   revision:text("revision").notNull().default(sql`gen_random_uuid()::text`),updatedAt:timestamp("updated_at",{withTimezone:true}).notNull().defaultNow(),
 },table=>[
   primaryKey({ columns: [table.clientId, table.id] }),
@@ -328,6 +431,7 @@ export const whatsappAlertSettings = pgTable("whatsapp_alert_settings", { client
   id:text("id").notNull(),enabled:boolean("enabled").notNull().default(false),
   thresholdMinutes:integer("threshold_minutes").notNull().default(20),groupingMinutes:integer("grouping_minutes").notNull().default(5),
   recoveryEmail:boolean("recovery_email").notNull().default(false),recipients:jsonb("recipients").$type<string[]>().notNull().default(sql`'[]'`),
+  recoveryEnabledAt:timestamp("recovery_enabled_at",{withTimezone:true}),
   revision:text("revision").notNull().default(sql`gen_random_uuid()::text`),updatedAt:timestamp("updated_at",{withTimezone:true}).notNull().defaultNow(),
 },table=>[
   primaryKey({ columns: [table.clientId, table.id] }),

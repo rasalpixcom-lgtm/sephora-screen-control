@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { clientFetch } from "@/lib/client-fetch";
-import { SURVEY_TEXT_LIMIT, type SurveyPreview } from "@/lib/survey-import";
+import { selectedSurveyWarnings, SURVEY_TEXT_LIMIT, type SurveyPreview } from "@/lib/survey-import";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import "./screen-survey-import.css";
 
@@ -12,6 +12,7 @@ export default function ScreenSurveyImport({ screenId, beforeOpen, onImported }:
   const [preview, setPreview] = useState<SurveyPreview | null>(null), [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [success, setSuccess] = useState("");
   const [confirmScreen, setConfirmScreen] = useState(false), [confirmType, setConfirmType] = useState(false), [confirmWarnings, setConfirmWarnings] = useState(false);
+  const warnings = preview ? selectedSurveyWarnings(preview, selected) : [];
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => { if (open && (text || busy)) { event.preventDefault(); event.returnValue = ""; } };
     window.addEventListener("beforeunload", warn); return () => window.removeEventListener("beforeunload", warn);
@@ -34,10 +35,10 @@ export default function ScreenSurveyImport({ screenId, beforeOpen, onImported }:
     finally { setBusy(false); }
   }
   async function save() {
-    if (!preview || busy) return;
+    if (!preview || busy || !confirmWarnings) return;
     setBusy(true); setError("");
     try {
-      const response = await clientFetch("/api/survey-import", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ screenId, text, fingerprint: preview.fingerprint, selected, confirmScreen, confirmType, confirmWarnings }) });
+      const response = await clientFetch("/api/survey-import", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ screenId, text, fingerprint: preview.fingerprint, selected, confirmScreen, confirmType, confirmWarnings, acknowledgedWarnings: warnings }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not import the survey.");
       setOpen(false); setText(""); setPreview(null); setSuccess(`Survey imported: ${data.fields} fields saved.`);
@@ -49,7 +50,11 @@ export default function ScreenSurveyImport({ screenId, beforeOpen, onImported }:
   const normalizedName = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
   const sourceMatches = !!preview?.source && normalizedName(preview.source.split(/\s+—\s+/)[0]) === normalizedName(preview.screenName);
   // The type change is already shown in the target summary and its confirmation.
-  const visibleWarnings = preview?.warnings.filter(warning => !warning.startsWith("Screen type will change from ")) || [];
+  const visibleWarnings = warnings.filter(warning => !warning.startsWith("Screen type will change from "));
+  function updateSelection(id: string, checked: boolean) {
+    setSelected(previous => checked ? [...previous, id] : previous.filter(selectedId => selectedId !== id));
+    setConfirmWarnings(false);
+  }
   return <>
     <div className="survey-import-toolbar"><button type="button" className="adm-secondary-btn" onClick={() => { if (beforeOpen()) { setSuccess(""); setOpen(true); } }}>Import survey details</button></div>
     {success && <p role="status">{success}</p>}
@@ -60,7 +65,7 @@ export default function ScreenSurveyImport({ screenId, beforeOpen, onImported }:
           <div className="survey-import-target"><strong>Import into: {preview.screenName}</strong><p>{preview.location}</p>{!sourceMatches && <p>Copied from: {preview.source || "Name not supplied"}</p>}<p>Screen type: {preview.currentType || "Not specified"}{typeChange ? ` → ${preview.screenType}` : ""}</p></div>
           <p className="onsign-hint">{selected.length} changes selected · {preview.skipped} blank fields skipped.</p>
           {!!visibleWarnings.length && <div className="survey-import-warning" role="note"><ul>{visibleWarnings.map(warning => <li key={warning}>{warning}</li>)}</ul></div>}
-          {preview.rows.length ? <div className="survey-import-table-wrap"><table className="survey-import-table"><thead><tr><th scope="col">Import</th><th scope="col">Field</th><th scope="col">Current value</th><th scope="col">Survey value</th></tr></thead><tbody>{preview.rows.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`Import ${row.group}: ${row.label}`} checked={selected.includes(row.id)} disabled={busy} onChange={event => setSelected(previous => event.target.checked ? [...previous, row.id] : previous.filter(id => id !== row.id))}/></td><th scope="row"><small>{row.group}</small>{row.label}</th><td>{row.current || "Not recorded"}</td><td>{row.incoming}</td></tr>)}</tbody></table></div> : <p>No field differences found. Existing values already match.</p>}
+          {preview.rows.length ? <div className="survey-import-table-wrap"><table className="survey-import-table"><thead><tr><th scope="col">Import</th><th scope="col">Field</th><th scope="col">Current value</th><th scope="col">Survey value</th></tr></thead><tbody>{preview.rows.map(row => <tr key={row.id}><td><input type="checkbox" aria-label={`Import ${row.group}: ${row.label}`} checked={selected.includes(row.id)} disabled={busy} onChange={event => updateSelection(row.id, event.target.checked)}/></td><th scope="row"><small>{row.group}</small>{row.label}</th><td>{row.current || "Not recorded"}</td><td>{row.incoming}</td></tr>)}</tbody></table></div> : <p>No field differences found. Existing values already match.</p>}
           <label className="survey-import-check"><input type="checkbox" checked={confirmScreen} disabled={busy} onChange={event => setConfirmScreen(event.target.checked)}/>Correct screen confirmed</label>
           {typeChange && <label className="survey-import-check"><input type="checkbox" checked={confirmType} disabled={busy} onChange={event => setConfirmType(event.target.checked)}/>Change type to {preview.screenType}</label>}
           <label className="survey-import-check"><input type="checkbox" checked={confirmWarnings} disabled={busy} onChange={event => setConfirmWarnings(event.target.checked)}/>Changes and warnings reviewed</label>

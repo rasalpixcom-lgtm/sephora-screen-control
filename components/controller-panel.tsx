@@ -8,10 +8,10 @@ import type { Display, Entity, Member, Selection } from "@/lib/store";
 import "./controller-panel.css";
 import { screensFor, toggleSelectedScreen } from "@/lib/screens";
 import { clientFetch } from "@/lib/client-fetch";
-import PreviewIssues, { type HealthSnapshot } from "@/components/preview-issues";
+import PreviewIssues, { previewChecksForInventory, type HealthSnapshot } from "@/components/preview-issues";
 import ControllerGroupScreens from "@/components/controller-group-screens";
 
-type State = { entities: Entity[]; members: Member[]; display: Display };
+type State = { clientId?: string; entities: Entity[]; members: Member[]; display: Display };
 type Props = {
   state: State;
   busy: boolean;
@@ -135,6 +135,9 @@ export default function ControllerPanel({ state, busy, canManageInventory, onDis
     return () => { disposed = true; clearTimeout(timer); };
   }, []);
 
+  const currentHealth = previewChecksForInventory(entities, health, state.clientId);
+  const issueCount = healthError || currentHealth?.inventoryError || !currentHealth?.inventoryAt
+    ? null : [...currentHealth.checks.values()].filter(check => check.status === "unavailable").length;
   const countries = entities.filter((item) => item.type === "country");
   const regions = selection.countryId ? entities.filter((item) => item.type === "region" && item.parentId === selection.countryId) : [];
   const locations = selection.regionId ? entities.filter((item) => item.type === "store" && item.parentId === selection.regionId) : [];
@@ -198,10 +201,10 @@ export default function ControllerPanel({ state, busy, canManageInventory, onDis
     <div className="ctrl-mode" role="tablist" aria-label="Choose how to browse screens">
       <button role="tab" aria-selected={mode === "locations"} className={mode === "locations" ? "active" : ""} onClick={() => { setMode("locations"); setQuery(""); }}><MapPin size={19}/><span><strong>By location</strong><small>Country → region → location</small></span></button>
       <button role="tab" aria-selected={mode === "groups"} className={mode === "groups" ? "active" : ""} onClick={() => { setMode("groups"); setQuery(""); }}><Layers3 size={19}/><span><strong>Groups</strong><small>Screens across locations</small></span><span className="ctrl-mode-count">{groups.length}</span></button>
-      <button role="tab" aria-selected={mode === "issues"} className={mode === "issues" ? "active" : ""} onClick={() => setMode("issues")}><AlertTriangle size={19}/><span><strong>Preview issues</strong></span><span className="ctrl-mode-count">{healthError || health?.inventoryError || !health?.inventoryAt ? "—" : health.checks.filter(item => item.status === "unavailable" && entities.some(screen => screen.id === item.screenId)).length}</span></button>
+      <button role="tab" aria-selected={mode === "issues"} className={mode === "issues" ? "active" : ""} onClick={() => setMode("issues")}><AlertTriangle size={19}/><span><strong>Preview issues</strong></span><span className="ctrl-mode-count">{issueCount ?? "—"}</span></button>
     </div>
 
-    {mode === "issues" ? <PreviewIssues entities={entities} health={health} error={healthError} busy={busy} onDisplayChange={onDisplayChange}/> : <div className="ctrl-grid">
+    {mode === "issues" ? <PreviewIssues clientId={state.clientId} entities={entities} health={health} error={healthError} busy={busy} onDisplayChange={onDisplayChange}/> : <div className="ctrl-grid">
       <section className="ctrl-panel ctrl-browse" aria-label={mode === "locations" ? "Browse by location" : "Browse groups"}>
         <div className="ctrl-panel-head"><div><span className="ctrl-overline">{mode === "locations" ? "Choose a location" : "Choose a group"}</span><h2>{mode === "locations" ? "Browse locations" : "Choose a group"}</h2><p>{mode === "locations" ? "Select a country, then a region and location." : "Show matching screens from multiple locations together."}</p></div><button className="ctrl-reset" disabled={busy} onClick={() => onDisplayChange({})}><RotateCcw size={15}/> Show all</button></div>
         {mode === "locations" ? <>{country && <nav className="ctrl-path" aria-label="Location path"><button disabled={busy} onClick={() => { setQuery(""); onDisplayChange({}); }}>Countries</button>{country && <><ChevronRight size={14}/><button disabled={busy} onClick={() => { setQuery(""); onDisplayChange({ countryId: country.id }); }}>{country.name}</button></>}{region && <><ChevronRight size={14}/><button disabled={busy} onClick={() => { setQuery(""); onDisplayChange({ countryId: selection.countryId, regionId: region.id }); }}>{region.name}</button></>}</nav>}<div className="ctrl-steps">

@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { emptyGroupScreenFilters, filteredGroupSelection, groupScreenView } from "../components/controller-group-filters.ts";
 
 const base = new URL(process.env.DATABASE_URL);
@@ -16,15 +17,16 @@ const name = "sephora_controller_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(base); adminUrl.pathname = "/postgres";
 const testUrl = new URL(base); testUrl.pathname = "/" + name;
 const admin = new pg.Pool({ connectionString: adminUrl.href }), pool = new pg.Pool({ connectionString: testUrl.href });
-let server, created = false, logs = "", checks = 0;
+let server, media, created = false, logs = "", checks = 0;
 const check = (ok, label) => { assert.ok(ok, label); checks++; console.log("PASS " + label); };
 try {
   await admin.query(`CREATE DATABASE "${name}"`); created = true; await migrate(pool);
   const probe = net.createServer(); await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const origin = `http://127.0.0.1:${port}`, token = crypto.randomBytes(32).toString("hex"), password = "Controller-Filter-Fixture-2026!";
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], { windowsHide: true, env: {
-    ...process.env, PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
+    ...process.env, ...media.env, PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.href, AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "",
     AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "controller-filter@example.test", AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
     PIXCOM_CLIENT_INTEGRATIONS: '{"sephora":{}}', PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true", COMPLAINT_ALERTS_ENABLED: "false",
   }, stdio: ["ignore", "pipe", "pipe"] });
@@ -124,7 +126,12 @@ try {
   await pool.query(`INSERT INTO group_members (group_id, screen_id) VALUES
     ('deleted-entire-group', 'screen-0'), ('deleted-entire-group', 'screen-25'),
     ('deleted-group-with-selection', 'screen-1'), ('deleted-unrelated-group', 'other-screen')`);
-  const deleteInventory = id => request("/api/state", { action: "delete", id });
+  const deleteInventory = async id => {
+    const response = await request("/api/state?activity=none");
+    assert.ok(response.ok);
+    const item = (await response.json()).entities.find(entity => entity.id === id);
+    return request("/api/state", { action: "delete", id, expectedDeleteVersion: item.deletePreview.version });
+  };
   const shown = state => state.entities.filter(entity => entity.type === "screen").map(entity => entity.id);
   const storedSelection = async () => JSON.parse((await pool.query("SELECT selection FROM display_state WHERE client_id = 'sephora' AND id = 'main'")).rows[0].selection);
   check((await setDisplay({ groupId: "group-0", screenIds: ["deleted-group-screen-1", "deleted-group-screen-2"] })).ok, "a group can display two explicitly selected screens");
@@ -228,5 +235,6 @@ try {
 } catch (error) { console.error(logs.slice(-1500)); throw error; }
 finally {
   if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+  await media?.dispose();
   await pool.end(); if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`); await admin.end();
 }

@@ -73,7 +73,7 @@ check(statusRows.length===2 && statusRows[0].remarks==='Keep draft');
 check(parseCmsResultFilters(new URLSearchParams('search=+Cash+&network=Offline')).search==='Cash');
 check(cmsResultFilterDescription({...resultFilters,network:'Offline'})==='Network: Offline');
 for(const query of ['network=unknown','scheduling=Verified','playback=Online','search='+ 'x'.repeat(201),'search=a%0Ab']) { assert.throws(()=>parseCmsResultFilters(new URLSearchParams(query))); checks++; }
-check(cmsPlaybackStatuses.join(',')==='Upcoming,Active,Expired');
+check(cmsPlaybackStatuses.join(',')==='Upcoming,Active,Expired,Withdrawn');
 for(const [utc,day] of [
  ['2026-11-10T19:59:59.999Z','2026-11-10'],
  ['2026-11-10T20:00:00.000Z','2026-11-11'],

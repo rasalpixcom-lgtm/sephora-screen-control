@@ -8,6 +8,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
+import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { verifyQueuedWriteRevocation } from "./fixtures/queued-write.mjs";
 
@@ -23,7 +24,7 @@ const password = randomBytes(24).toString("base64url");
 const token = randomBytes(32).toString("hex");
 const screenId = randomUUID();
 const photoKey = randomUUID();
-let server, created = false, logs = "", loginNumber = 0;
+let server, media, created = false, logs = "", loginNumber = 0;
 
 try {
   await admin.query(`CREATE DATABASE "${name}"`);
@@ -37,16 +38,17 @@ try {
   await once(probe, "listening");
   const origin = `http://127.0.0.1:${probe.address().port}`;
   await new Promise(resolve => probe.close(resolve));
+  media = await createTestMediaStorage();
   server = spawn(process.execPath, [path.resolve(".next/standalone/server.js")], {
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
+      ...media.env,
       COMPLAINT_ALERTS_ENABLED:"false",
       PORT: new URL(origin).port, HOSTNAME: "127.0.0.1", DATABASE_URL: fixtureUrl.href, DATABASE_SSL: "false", DATABASE_POOL_SIZE: "5",
       AUTH_URL: origin, AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: randomBytes(48).toString("hex"), TRUST_PROXY: "true",
       AUTH_ADMIN_EMAIL: email, AUTH_BOOTSTRAP_HASH: createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
-      SCREEN_PHOTO_DIR: path.resolve(".server-runtime", name + "-photos"),
       PIXCOM_CLIENT_INTEGRATIONS: "", ONSIGN_API_TOKEN: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
       PREVIEW_WORKER_DISABLED: "true", EMAIL_ALERT_WORKER_DISABLED: "true", WHATSAPP_ALERT_WORKER_DISABLED: "true",
     },
@@ -136,6 +138,7 @@ try {
     server.kill();
     await exit;
   }
+  await media?.dispose();
   await closeTestPool(pool);
   if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
   await admin.end();

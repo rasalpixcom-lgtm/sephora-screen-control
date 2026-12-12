@@ -7,19 +7,22 @@ import {spawn,execFileSync} from 'node:child_process';
 import pg from 'pg';
 import sharp from 'sharp';
 import {migrate} from '../scripts/migrate-postgres.mjs';
+import { createTestMediaStorage } from './fixtures/media-storage.mjs';
 const name='sephora_screen_pdf_'+crypto.randomBytes(8).toString('hex');
 const adminUrl=new URL(process.env.DATABASE_URL);adminUrl.pathname='/postgres';
 const testUrl=new URL(process.env.DATABASE_URL);testUrl.pathname='/'+name;
 const admin=new pg.Pool({connectionString:adminUrl.href}),pool=new pg.Pool({connectionString:testUrl.href});
 const root=path.resolve('.server-runtime/screen-details-server');fs.mkdirSync(root,{recursive:true});
-const screenDir=path.join(root,'screens'),locationDir=path.join(root,'locations');for(const dir of [screenDir,locationDir])fs.mkdirSync(dir,{recursive:true});
-let server,created=false,logs='',checks=0;
+let server,media,created=false,logs='',checks=0;
 const check=(ok,message)=>{assert.ok(ok,message);checks++;console.log('PASS '+message)};
 try{
  await admin.query(`CREATE DATABASE "${name}"`);created=true;await migrate(pool);
  const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
  const origin=`http://127.0.0.1:${port}`,token=crypto.randomBytes(32).toString('hex'),password='Screen-PDF-Test-2026!';
- server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,COMPLAINT_ALERTS_ENABLED:'false',PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'pdf-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),SCREEN_PHOTO_DIR:screenDir,LOCATION_PHOTO_DIR:locationDir,ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},stdio:['ignore','pipe','pipe']});
+ media = await createTestMediaStorage();
+ const { SCREEN_PHOTO_DIR: screenDir, LOCATION_PHOTO_DIR: locationDir } = media.env;
+ for(const dir of [screenDir,locationDir])fs.mkdirSync(dir,{recursive:true});
+ server=spawn(process.execPath,[path.resolve('.next/standalone/server.js')],{env:{...process.env,...media.env,COMPLAINT_ALERTS_ENABLED:'false',PORT:String(port),HOSTNAME:'127.0.0.1',DATABASE_URL:testUrl.href,AUTH_URL:origin,AUTH_ADDITIONAL_ORIGINS:'',AUTH_SECRET:crypto.randomBytes(48).toString('hex'),AUTH_ADMIN_EMAIL:'pdf-admin@example.test',AUTH_BOOTSTRAP_HASH:crypto.createHash('sha256').update(token).digest('hex'),AUTH_BOOTSTRAP_EXPIRES:String(Date.now()+600000),ONSIGN_API_TOKEN:'',ALERT_EMAIL_USER:'',ALERT_EMAIL_APP_PASSWORD:'',ULTRAMSG_TOKEN:''},stdio:['ignore','pipe','pipe']});
  server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
  let ready=false;for(let i=0;i<80;i++){try{if((await fetch(origin+'/api/health')).ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,250));}assert.ok(ready,logs.slice(-2000));
  const post=(route,body,cookie='')=>fetch(origin+route,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body)});
@@ -55,6 +58,19 @@ try{
   check(response.headers.get('cache-control')==='private, no-store'&&response.headers.get('vary').toLowerCase().split(/,\s*/).includes('cookie')&&response.headers.get('x-content-type-options')==='nosniff','private report response headers '+file);
   check(response.headers.get('content-disposition').startsWith('attachment;')&&response.headers.get('content-disposition').includes("filename*=UTF-8''"),'safe download filename '+file);
  }
+ // SQLite imports can preserve names longer than the inventory editor permits.
+ const legacyScreenId = crypto.randomUUID();
+ const legacyPrefix = "Legacy (Owner's) ".padEnd(99, 'x');
+ const legacyFilename = legacyPrefix + '\u{1F4FA} - Screen Details.pdf';
+ await pool.query("INSERT INTO entities(id,type,name,is_demo,created_at) VALUES($1,'screen',$2,0,now())",
+  [legacyScreenId, legacyPrefix + '\u{1F4FA} from SQLite']);
+ const legacyReport = await get('?screenId=' + legacyScreenId);
+ const legacyBytes = Buffer.from(await legacyReport.arrayBuffer());
+ check(legacyReport.ok && legacyBytes.subarray(0,4).toString() === '%PDF', 'legacy name with a supplementary character downloads');
+ const disposition = legacyReport.headers.get('content-disposition');
+ const [fallback, encoded] = disposition.split("; filename*=UTF-8''");
+ check(fallback === `attachment; filename="${legacyPrefix}__ - Screen Details.pdf"`, 'legacy name retains an ASCII fallback');
+ check(!/[()']/.test(encoded) && decodeURIComponent(encoded) === legacyFilename, 'UTF-8 filename keeps the whole character and escapes punctuation');
  check(JSON.stringify((await pool.query('SELECT fields,version FROM screen_ppm_inspections WHERE screen_id=$1',[ids.LED])).rows[0])===JSON.stringify(before),'export does not modify saved inspection');
  assert.ok((await post('/api/users',{action:'create',name:'PDF Controller',email:'pdf-controller@example.test',role:'controller',password},cookie)).ok);
  const restrictedLogin=await post('/api/auth/sign-in/email',{email:'pdf-controller@example.test',password});const restricted=restrictedLogin.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ');
@@ -80,5 +96,6 @@ print('PASS exported saved hardware, PPM, location, photo categories and optiona
  console.log(checks+' screen details server checks passed.');
 }catch(error){console.error(logs.slice(-1500));throw error}finally{
  if(server){server.kill();if(server.exitCode===null)await new Promise(r=>server.once('exit',r));}
+ await media?.dispose();
  await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);await admin.end();
 }
