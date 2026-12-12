@@ -2,6 +2,7 @@
 /* eslint-disable @next/next/no-img-element -- Private authenticated images and local previews bypass the public optimizer. */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { ArrowLeft, Download, Plus, RefreshCw } from "lucide-react";
 import { clientFetch } from "@/lib/client-fetch";
 import { cmsEmptyDetails, cmsId, cmsImageMime, cmsSchedulingTimeLabel, cmsScreenLimit, cmsStatuses, cmsTime, restoreCmsPlaybackPeriod, sameCmsPlaybackPeriod, type CmsDetails, type CmsPayload, type CmsRecord, type CmsScreen, type CmsStatusKind } from "@/lib/cms-support";
@@ -91,12 +92,7 @@ export default function CmsSupportPanel({ entities, members, refreshKey }: { ent
     window.addEventListener("focus", checkDay);
     return () => { window.clearInterval(timer); window.removeEventListener("focus", checkDay); };
   }, [active]);
-  useEffect(() => {
-    const before = (event: BeforeUnloadEvent) => { if (dirty || busy) { event.preventDefault(); event.returnValue = ""; } };
-    const click = (event: MouseEvent) => { if (!(event.target instanceof Element) || !event.target.closest("a[href]") || (!dirty && !busy)) return; if (busy || !window.confirm("Discard unsaved content changes?")) { event.preventDefault(); event.stopPropagation(); } };
-    window.addEventListener("beforeunload", before); document.addEventListener("click", click, true);
-    return () => { window.removeEventListener("beforeunload", before); document.removeEventListener("click", click, true); };
-  }, [dirty, busy]);
+  useUnsavedWork(dirty, busy);
   useEffect(() => () => detailRequest.current?.abort(), []);
   useEffect(() => {
     if (active) return;

@@ -26,6 +26,7 @@ export type ContentScreen = {
   width: number | null;
   height: number | null;
   groupIds: string[];
+  resolutionWarning?: string;
 };
 
 export type ContentGroup = { id: string; name: string };
@@ -67,6 +68,7 @@ export type ContentRequest = Omit<ContentRequestDraft, "targets"> & {
   updatedAt: string;
   targets: ContentTarget[];
   editable: boolean;
+  assignmentFingerprint?: string;
   correctionDraft?: ContentRequestDraft;
   orphanedDraft?: boolean;
   releasableCmsScreenIds?: string[];
@@ -104,20 +106,76 @@ export function reviewContentAssignments(
       screen: screen && [screen.name, screen.locationId, screen.location, screen.regionId, screen.region, screen.countryId, screen.country, screen.width, screen.height],
       video: asset && [asset.name, asset.status, asset.width, asset.height, asset.archiveState ?? null] };
   });
-  const fingerprint = warningCount ? bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([draft.folderId ?? null, reviewed])))) : null;
+  const fingerprint = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([draft.folderId ?? null, reviewed]))));
   return { warningCount, fingerprint };
 }
 
-export function contentScreenSize(name: string, ledResolution: string | null) {
+// Match whole pixel dimensions while allowing punctuation around the pair.
+const resolutionInText = /(?<!\d)(?<!(?:^|[\d\s([{])[.,])([1-9]\d{0,5})\s*[x×*]\s*([1-9]\d{0,5})(?!\d|[.,]\d)/gi;
+const physicalUnit = "(?:mm|cm|m|(?:milli|centi)?met(?:er|re)s?|ft|feet|foot|inch(?:es)?|yd|yards?)";
+const inchAbbreviation = String.raw`in(?![\p{L}\p{M}\p{N}_]|[-\u2010\u2011][\p{L}\p{M}])`;
+const physicalUnitSuffix = new RegExp([
+  String.raw`^\s*${physicalUnit}(?![\p{L}\p{M}\p{N}_])`,
+  String.raw`^\s*\(\s*(?:${physicalUnit}|in)\s*\)`,
+  String.raw`^\s*[′″]`,
+  String.raw`^${inchAbbreviation}`,
+  // A spaced "in" before another word can describe the screen's location.
+  String.raw`^\s+${inchAbbreviation}(?=\s*(?:$|[-.,;:)/\]–—]))`,
+].join("|"), "iu");
+// A separated straight quote can also open a label after the dimensions.
+const straightUnitSuffix = /^(?:["']|\s+["'](?=\s*(?:$|[-.,;:)/\]–—])))/;
+
+function closesStraightQuote(prefix: string, quote: string) {
+  const opening = prefix.lastIndexOf(quote);
+  // A quote attached to a preceding word or number cannot open this phrase.
+  return opening >= 0 && (opening === 0 || !/[\p{L}\p{M}\p{N}_]/u.test(prefix[opening - 1]))
+    && !/^\s*[-.,;:)/\]–—]/.test(prefix.slice(opening + 1));
+}
+
+export function* pixelResolutionMatches(text: string) {
+  for (const match of text.matchAll(resolutionInText)) {
+    const suffix = text.slice(match.index + match[0].length);
+    if (physicalUnitSuffix.test(suffix)) continue;
+    const unitMark = straightUnitSuffix.exec(suffix)?.[0].trim();
+    if (unitMark && !closesStraightQuote(text.slice(0, match.index), unitMark)) continue;
+    yield match;
+  }
+}
+
+export function contentScreenSize(
+  name: string,
+  hardwareResolution: string | null,
+  screenType?: string | null,
+  ledPlaybackResolution: string | null = null,
+): Pick<ContentScreen, "width" | "height" | "resolutionWarning"> {
+  const usesPlaybackResolution = screenType === "LCD" || screenType === "Video Wall";
   const dimensions = new Map<string, { width: number; height: number }>();
-  for (const source of [name, ledResolution ?? ""]) {
-    for (const match of source.matchAll(/(?<!\d)([1-9]\d{0,5})\s*[x×*]\s*([1-9]\d{0,5})(?!\d)/gi)) {
+  for (const source of usesPlaybackResolution ? [name] : [name, hardwareResolution ?? ""]) {
+    for (const match of pixelResolutionMatches(source)) {
       const width = Number(match[1]);
       const height = Number(match[2]);
       dimensions.set(width + "x" + height, { width, height });
     }
   }
-  // Conflicting measurements need review, and a wall's per-display size is not its canvas.
+  const playback = screenType === "LED" ? ledPlaybackResolution : usesPlaybackResolution ? hardwareResolution : null;
+  const savedPlayback = playback?.trim();
+  if (savedPlayback) {
+    const [match] = savedPlayback.matchAll(resolutionInText);
+    if (!match || match[0] !== savedPlayback) return { width: null, height: null };
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    // An LED screen name can describe the full display independently of the playback window.
+    if (screenType === "LED") return { width, height };
+    dimensions.delete(width + "x" + height);
+    const differingSizes = [...dimensions.values()].map(size => `${size.width} × ${size.height} px`);
+    if (!differingSizes.length) return { width, height };
+    return {
+      width,
+      height,
+      resolutionWarning: `The current screen name contains ${differingSizes.join(", ")}. Video matching uses the saved playback resolution of ${width} × ${height} px.`,
+    };
+  }
+  // Without a saved playback size, require one unambiguous size from the available sources.
   if (dimensions.size !== 1) return { width: null, height: null };
   return [...dimensions.values()][0];
 }

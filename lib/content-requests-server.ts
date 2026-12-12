@@ -10,9 +10,11 @@ import { readContentFolderId, requireContentFolder } from "@/lib/content-media-f
 import type { ServerDatabase } from "@/lib/database";
 import { RequestError } from "@/lib/request";
 
-type SavedTarget = { screen: ContentScreen; assetId: string | null };
+type ScreenSnapshot = Omit<ContentScreen, "resolutionWarning">;
+type SavedTarget = { screen: ScreenSnapshot; assetId: string | null };
 type RequestPayload = Omit<ContentRequestDraft, "targets"> & {
   submittedNotes?: string;
+  assignmentFingerprint?: string;
   targets: SavedTarget[];
 };
 type SavedStatus = "draft" | "submitted" | "in_review" | "changes_requested";
@@ -42,7 +44,10 @@ const cmsProgress = (requestPayload: string) => `CASE
 export async function loadContentInventory(db: ServerDatabase) {
   const [{ results: rows }, { results: groups }] = await Promise.all([
     db.prepare(`SELECT s.id,s.name,c.id AS "countryId",c.name AS country,r.id AS "regionId",r.name AS region,
-      l.id AS "locationId",l.name AS location,hardware.fields->>'resolution' AS "ledResolution",
+      l.id AS "locationId",l.name AS location,s.screen_type AS "screenType",
+      CASE s.screen_type WHEN 'Video Wall' THEN hardware.fields->>'playback_resolution'
+        ELSE hardware.fields->>'resolution' END AS "hardwareResolution",
+      CASE WHEN s.screen_type='LED' THEN hardware.fields->>'playback_resolution' END AS "ledPlaybackResolution",
       ARRAY(SELECT m.group_id FROM public.group_members m JOIN public.entities g
         ON g.id=m.group_id AND g.client_id=m.client_id AND g.type='group'
         WHERE m.client_id=s.client_id AND m.screen_id=s.id ORDER BY g.name,g.id) AS "groupIds"
@@ -51,13 +56,17 @@ export async function loadContentInventory(db: ServerDatabase) {
       JOIN public.entities r ON (r.client_id,r.id,r.type)=(s.client_id,l.parent_id,'region')
       JOIN public.entities c ON (c.client_id,c.id,c.type)=(s.client_id,r.parent_id,'country')
       LEFT JOIN public.screen_hardware_sections hardware ON hardware.client_id=s.client_id AND hardware.screen_id=s.id
-        AND hardware.section='ledDisplay' AND s.screen_type='LED'
+        AND hardware.section=CASE s.screen_type WHEN 'LED' THEN 'ledDisplay' WHEN 'LCD' THEN 'lcd' WHEN 'Video Wall' THEN 'video_wall' END
       WHERE s.type='screen' ORDER BY c.name,r.name,l.name,s.name,s.id`)
-      .all<Omit<ContentScreen, "width" | "height"> & { ledResolution: string | null }>(),
+      .all<Omit<ScreenSnapshot, "width" | "height"> & {
+        screenType: string | null; hardwareResolution: string | null; ledPlaybackResolution: string | null;
+      }>(),
     db.prepare("SELECT id,name FROM public.entities WHERE type='group' ORDER BY name,id").all<ContentGroup>(),
   ]);
   return {
-    screens: rows.map(({ ledResolution, ...screen }) => ({ ...screen, ...contentScreenSize(screen.name, ledResolution) })),
+    screens: rows.map(({ screenType, hardwareResolution, ledPlaybackResolution, ...screen }) => ({
+      ...screen, ...contentScreenSize(screen.name, hardwareResolution, screenType, ledPlaybackResolution),
+    })),
     groups,
   };
 }
@@ -105,7 +114,7 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
   const byScreen = entriesById(screens);
   const byTarget = new Map(links.map(link => [link.requestId + "\0" + link.screenId, link]));
   return rows.map((row): ContentRequest => {
-    const { targets: saved, campaignName, folderId, playbackStart, playbackEnd, mode, notes, submittedNotes } = row.payload;
+    const { targets: saved, campaignName, folderId, playbackStart, playbackEnd, mode, notes, submittedNotes, assignmentFingerprint } = row.payload;
     const correctionDraft = uploaderId === row.ownerId && row.status === "changes_requested"
       ? row.correctionDraft ?? (submittedNotes === undefined ? undefined : draftInput(row.payload))
       : undefined;
@@ -118,7 +127,9 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
       const link = byTarget.get(row.id + "\0" + snapshot.id);
       if (link?.releasable) releasableCmsScreenIds.push(snapshot.id);
       return {
-        screen: sameLocation ? { ...snapshot, width: screen.width, height: screen.height } : snapshot,
+        screen: sameLocation
+          ? { ...snapshot, width: screen.width, height: screen.height, resolutionWarning: screen.resolutionWarning }
+          : snapshot,
         assetId, assetName: asset?.name ?? null, archived: Boolean(asset?.archiveState), videoAvailable: asset?.status === "ready",
         match: sameLocation ? matchContentVideo(screen, asset) : "unavailable" as const,
         progress: link?.progress ?? "pending", playbackVerified: link?.playbackVerified ?? false, cmsId: link?.cmsId ?? null,
@@ -134,6 +145,7 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
       ...(folderId && { folderId }),
       createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
       editable: uploaderId === row.ownerId && (status === "draft" || status === "changes_requested"),
+      ...(assignmentFingerprint && { assignmentFingerprint }),
       ...(correctionDraft && { correctionDraft }),
       ...(uploaderId === null && { releasableCmsScreenIds }),
       ...(row.orphanedDraft && { orphanedDraft: true }),
@@ -247,15 +259,21 @@ async function readPayload(
   submit: boolean, linkedTargets: ReadonlyMap<string, SavedTarget>, previous?: RequestPayload,
 ) {
   const { targets: assignments, ...details } = readRequestInput(body, submit);
+  const reviewedAssignments = body.assignmentFingerprint;
   const acknowledgement = body.incompleteAcknowledgement;
+  if (reviewedAssignments !== undefined && (!submit || typeof reviewedAssignments !== "string" || !/^[a-f0-9]{64}$/.test(reviewedAssignments))) {
+    throw new RequestError("Invalid screen assignment review.");
+  }
   if (acknowledgement !== undefined && (!submit || typeof acknowledgement !== "string" || !/^[a-f0-9]{64}$/.test(acknowledgement))) {
     throw new RequestError("Invalid acknowledgement of incomplete screen assignments.");
   }
   const byId = entriesById(screens);
   const targets = assignments.map(({ screenId, assetId }) => {
-    const screen = linkedTargets.get(screenId)?.screen ?? byId.get(screenId);
+    const screen: ContentScreen | undefined = linkedTargets.get(screenId)?.screen ?? byId.get(screenId);
     if (!screen) throw new ContentAssignmentConflict("A selected screen is no longer available. Review the refreshed screen list.");
-    return { screen, assetId };
+    const snapshot = { ...screen };
+    delete snapshot.resolutionWarning;
+    return { screen: snapshot, assetId };
   });
   const assets = await loadAssets(db, targets.map(target => target.assetId));
   if (linkedTargets.size && details.folderId !== previous?.folderId) {
@@ -276,15 +294,23 @@ async function readPayload(
       throw new ContentAssignmentConflict("Archived videos are available for past requests. Upload a copy to use it for another assignment.");
     }
   }
-  if (submit) {
-    const { fingerprint } = reviewContentAssignments({ ...details, targets: assignments }, byId, assets, new Set(linkedTargets.keys()));
-    if (fingerprint !== (acknowledgement ?? null)) {
-      throw new ContentAssignmentConflict(acknowledgement === undefined
-        ? "Some screens need a matching video or a confirmed size. Review the warnings before submitting."
-        : "Screen assignments changed. Review the current videos and warnings before submitting again.");
-    }
+  const payload = { ...details, targets };
+  if (!submit) return payload;
+
+  const { fingerprint, warningCount } = reviewContentAssignments({ ...details, targets: assignments }, byId, assets, new Set(linkedTargets.keys()));
+  // Older incomplete submissions already supplied the fingerprint for the whole review.
+  const reviewedFingerprint = reviewedAssignments ?? acknowledgement;
+  if ((reviewedFingerprint !== undefined && reviewedFingerprint !== fingerprint) ||
+      (acknowledgement !== undefined && acknowledgement !== fingerprint)) {
+    throw new ContentAssignmentConflict("Screen assignments changed. Review the updated locations, videos and warnings before submitting again.");
   }
-  return { ...details, targets } satisfies RequestPayload;
+  if (warningCount && acknowledgement === undefined) {
+    throw new ContentAssignmentConflict("Some screens need a matching video or a confirmed size. Review the warnings before submitting.");
+  }
+  if (reviewedFingerprint === undefined) {
+    throw new ContentAssignmentConflict("Save a draft and reload this page to review the current screen locations before submitting.");
+  }
+  return { ...payload, assignmentFingerprint: fingerprint } satisfies RequestPayload;
 }
 
 type Actor = { id: string; email: string; clientId: string; role: "admin" | "client_uploader" };

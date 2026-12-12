@@ -112,6 +112,9 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   const saving = useRef(false);
   const reading = useRef(false);
   const revision = useRef(0);
+  // Give editing routes their own documents so their beforeunload guards
+  // also run on Back and Forward.
+  const NavigationLink = screenDetails || section === "cms-support" || section === "content-requests" ? "a" : Link;
 
   const [search, setSearch] = useState("");
   const [screenFilters, setScreenFilters] = useState({countryId: "", regionId: "", storeId: ""});
@@ -365,7 +368,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
         <td><div className="adm-name-cell"><span className="adm-list-icon">{type === "screen" ? <Monitor size={17}/> : type === "country" ? <Globe2 size={17}/> : <MapPin size={17}/>}</span><div><strong>{item.name}</strong>{type === "country" && item.shortName && <small>Abbreviation: {item.shortName}</small>}{item.isDemo ? <small>Sample data</small> : null}</div></div></td>
         <td>{type === "country" ? byType("region").filter((child) => child.parentId === item.id).length : parentNames(item, entities)}</td>
         {(type === "country" || type === "region") && <td>{(type === "country" ? countryLocationCounts : regionLocationCounts).get(item.id) || 0}</td>}
-        {type === "screen" && <td><Link href={`/admin/screens/${encodeURIComponent(item.id)}`} prefetch={false} className="adm-secondary-btn onsign-details-button" aria-label={`Details for ${item.name}`}>Details</Link></td>}
+        {type === "screen" && <td><a href={`/admin/screens/${encodeURIComponent(item.id)}`} className="adm-secondary-btn onsign-details-button" aria-label={`Details for ${item.name}`}>Details</a></td>}
         <td>{type === "screen" ? item.liveUrl ? <span className="adm-source-ready">Link saved</span> : <span className="adm-source-missing">No link</span> : entities.filter((screen) => screen.type === "screen" && (type === "store" ? screen.parentId === item.id : type === "region" ? entities.find((store) => store.id === screen.parentId)?.parentId === item.id : entities.find((region) => region.id === entities.find((store) => store.id === screen.parentId)?.parentId)?.parentId === item.id)).length}</td>
         {type === "store" && <td><LocationPhotosView locationId={item.id} name={item.name} photos={state.locationPhotos.filter(photo => photo.locationId === item.id)}/></td>}
         <td><div className="adm-row-actions">{type === "store" && <button aria-label={`Details for ${item.name}`} onClick={() => setViewLocation(item)}>Details</button>}<button aria-label={`Edit ${item.name}`} onClick={() => openEditor(type, item)}>Edit</button><button className="adm-delete" onClick={() => openDelete(item)} aria-label={`Delete ${item.name}`}><Trash2 size={16}/></button></div></td>
@@ -397,13 +400,28 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
 
   return <SidebarProvider className="adm-shell" data-client-workspace={clientId} style={{ "--sidebar-width": "15rem" } as React.CSSProperties}>
 
-    <Sidebar collapsible="offcanvas" className="adm-sidebar"><SidebarHeader className="adm-sidebar-header"><Link href="/admin" className="adm-brand"><ClientLogo className="adm-brand-icon" clientId={clientId} version={clientLogoKey} fallback={<Monitor size={23}/>}/><span><strong>{clientName.toUpperCase()}</strong><small>SCREEN CONTROL</small></span></Link></SidebarHeader><SidebarContent className="adm-sidebar-content"><SidebarGroup><SidebarGroupContent><SidebarMenu>{navigation.map(({ id, icon: Icon }) => <SidebarMenuItem key={id}><SidebarMenuButton asChild isActive={section === id} size="lg" className="adm-nav-button"><Link href={id === "dashboard" ? "/admin" : `/admin/${id}`}><Icon size={19}/><span>{sectionNames[id]}</span></Link></SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarGroupContent></SidebarGroup><div className="adm-sidebar-divider"/><SidebarGroup><SidebarGroupContent><SidebarMenu><SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><Link href="/workspaces"><ArrowLeftRight size={19}/><span>Switch client</span></Link></SidebarMenuButton></SidebarMenuItem><SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><Link href="/controller"><ActivityIcon size={19}/><span>Wall controller</span><ArrowUpRight size={14} className="adm-nav-trailing"/></Link></SidebarMenuButton></SidebarMenuItem><SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><Link href="/monitor"><Monitor size={19}/><span>Monitoring wall</span><ArrowUpRight size={14} className="adm-nav-trailing"/></Link></SidebarMenuButton></SidebarMenuItem></SidebarMenu></SidebarGroupContent></SidebarGroup></SidebarContent><SidebarFooter className="adm-sidebar-footer"><div className="adm-account"><span className="adm-account-avatar">S</span><div><strong>Administrator</strong><small>{accountEmail || "Admin account"}</small></div><SignOut className="adm-signout"/></div></SidebarFooter></Sidebar>
+    <Sidebar collapsible="offcanvas" className="adm-sidebar">
+      <SidebarHeader className="adm-sidebar-header"><NavigationLink href="/admin" className="adm-brand"><ClientLogo className="adm-brand-icon" clientId={clientId} version={clientLogoKey} fallback={<Monitor size={23}/>}/><span><strong>{clientName.toUpperCase()}</strong><small>SCREEN CONTROL</small></span></NavigationLink></SidebarHeader>
+      <SidebarContent className="adm-sidebar-content">
+        <SidebarGroup><SidebarGroupContent><SidebarMenu>{navigation.map(({ id, icon: Icon }) => {
+          const SectionLink = id === "cms-support" || id === "content-requests" ? "a" : NavigationLink;
+          return <SidebarMenuItem key={id}><SidebarMenuButton asChild isActive={section === id} size="lg" className="adm-nav-button"><SectionLink href={id === "dashboard" ? "/admin" : `/admin/${id}`}><Icon size={19}/><span>{sectionNames[id]}</span></SectionLink></SidebarMenuButton></SidebarMenuItem>;
+        })}</SidebarMenu></SidebarGroupContent></SidebarGroup>
+        <div className="adm-sidebar-divider"/>
+        <SidebarGroup><SidebarGroupContent><SidebarMenu>
+          <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><NavigationLink href="/workspaces"><ArrowLeftRight size={19}/><span>Switch client</span></NavigationLink></SidebarMenuButton></SidebarMenuItem>
+          <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><NavigationLink href="/controller"><ActivityIcon size={19}/><span>Wall controller</span><ArrowUpRight size={14} className="adm-nav-trailing"/></NavigationLink></SidebarMenuButton></SidebarMenuItem>
+          <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><NavigationLink href="/monitor"><Monitor size={19}/><span>Monitoring wall</span><ArrowUpRight size={14} className="adm-nav-trailing"/></NavigationLink></SidebarMenuButton></SidebarMenuItem>
+        </SidebarMenu></SidebarGroupContent></SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter className="adm-sidebar-footer"><div className="adm-account"><span className="adm-account-avatar">S</span><div><strong>Administrator</strong><small>{accountEmail || "Admin account"}</small></div><SignOut className="adm-signout"/></div></SidebarFooter>
+    </Sidebar>
 
     <SidebarInset className="adm-inset">
 
       <div className="adm-content">{screenDetails ? <OnSignScreenDetails key={`${screenDetails.screen.id}:${screenDetails.screen.onsignPlayerId || ""}`} screen={screenDetails.screen} header={connection => <>
-        <Link className="onsign-back-link" href="/admin/screens"><ArrowLeft size={16}/>Back to screens</Link>
-        <header className="adm-page-head onsign-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>Screen details</h1></div><p>{[screenDetails.screen.name, screenDetails.location].filter(Boolean).join(" · ")}</p></div><div className="adm-head-actions">{connection}<ScreenPhotoView key={`${screenDetails.screen.id}:${screenDetails.screen.photoKey || "none"}`} screenId={screenDetails.screen.id} photoKey={screenDetails.screen.photoKey} name={screenDetails.screen.name}/><ScreenDetailsDownload key={screenDetails.screen.id} screenId={screenDetails.screen.id} name={screenDetails.screen.name}/><ThemeToggle/></div></header>
+        <NavigationLink className="onsign-back-link" href="/admin/screens"><ArrowLeft size={16}/>Back to screens</NavigationLink>
+        <header className="adm-page-head onsign-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>Screen details</h1></div><p>{[screenDetails.screen.name, screenDetails.location].filter(Boolean).join(" · ")}</p></div><div className="adm-head-actions">{connection}<ScreenPhotoView key={`${screenDetails.screen.id}:${screenDetails.screen.photoKey || "none"}`} screenId={screenDetails.screen.id} photoKey={screenDetails.screen.photoKey} name={screenDetails.screen.name}/><ScreenDetailsDownload key={screenDetails.screen.id} screenId={screenDetails.screen.id}/><ThemeToggle/></div></header>
       </>}/> : <header className="adm-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>{sectionNames[section]}</h1></div><p>{sectionDescription[section]}</p></div><div className="adm-head-actions"><ThemeToggle/><button className="adm-icon-btn" onClick={() => void load()} aria-label="Refresh data"><RefreshCw size={17}/></button>{currentType === "screen" && <button className="adm-primary-btn" onClick={() => openEditor("screen")}><Plus size={17}/> Add screen</button>}{section === "groups" && <button className="adm-primary-btn" onClick={() => openEditor("group")}><Plus size={17}/> Add group</button>}</div></header>}
 
       {!screenDetails && error && !editor && !groupId && !duplicateDraft && !deleteTarget && <div role="alert" className="adm-error"><span>{error}</span><button onClick={() => setError("")} aria-label="Dismiss error"><X size={16}/></button></div>}
@@ -492,7 +510,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
             <div className="adm-screen-editor-columns">
               <section className="adm-screen-editor-column" aria-label="Screen and location">
                 <h3>Screen & location</h3>
-                <label>Name<input autoFocus required maxLength={80} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
+                <label>Name<input autoFocus required maxLength={80} value={draft.name} disabled={busy} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
                 <label>Screen type<select value={draft.screenType} disabled={busy} onChange={event => setDraft({ ...draft, screenType: event.target.value })}><option value="">Not specified</option>{screenTypes.map(type => <option key={type} value={type}>{type}</option>)}</select></label>
       {addingScreen && (sharedPlaces === null || hasSharedLocations) && <label>Location source
         <select value={locationSource} disabled={busy} onChange={event => {
@@ -515,11 +533,17 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
               <section className="adm-screen-editor-column" aria-label="OnSign connection">
                 <h3>OnSign connection</h3>
                 <OnSignPlayerPicker value={draft.onsignPlayerId} onChange={onsignPlayerId => setDraft({...draft,onsignPlayerId})} disabled={busy}/>
-                <label>OnSign live URL <small>Optional until the link is ready</small><input type="url" value={draft.liveUrl} onChange={(event) => setDraft({ ...draft, liveUrl: event.target.value })} placeholder="https://…"/></label>
+                <label>OnSign live URL <small>Optional until the link is ready</small><input type="url" value={draft.liveUrl} disabled={busy} onChange={(event) => setDraft({ ...draft, liveUrl: event.target.value })} placeholder="https://…"/></label>
               </section>
             </div>
             <ScreenPhotoInput key={editor.item?.id || "new"} screenId={editor.item?.id} photoKey={editor.item?.photoKey} value={photoDraft} onChange={setPhotoDraft} disabled={busy}/>
-          </div> : <div className={editor?.type === "store" ? "adm-location-editor-fields" : "adm-standard-editor-fields"}><label>Name<input autoFocus required maxLength={80} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>{editor?.type === "country" && <label>Abbreviation (optional)<input maxLength={12} value={draft.shortName} onChange={(event) => setDraft({ ...draft, shortName: event.target.value })} placeholder="e.g. UAE, KSA"/></label>}{editor && ["region","store"].includes(editor.type) && <label>{editor.type === "region" ? "Country" : editor.type === "store" ? "Region" : "Location"}<select required value={draft.parentId} onChange={(event) => setDraft({ ...draft, parentId: event.target.value })}><option value="">Select {editor.type === "region" ? "country" : editor.type === "store" ? "region" : "location"}</option>{byType(editor.type === "region" ? "country" : editor.type === "store" ? "region" : "store").map((item) => <option key={item.id} value={item.id}>{item.name}{item.parentId ? ` · ${parentNames(item, entities)}` : ""}</option>)}</select></label>}{editor?.type === "store" && <LocationDetailsInput value={locationDetailDraft} onChange={setLocationDetailDraft} disabled={busy}/>}{editor?.type === "store" && <LocationPhotosInput locationId={editor.item?.id} value={locationPhotoDraft} onChange={setLocationPhotoDraft} disabled={busy}/>}</div>}
+          </div> : <div className={editor?.type === "store" ? "adm-location-editor-fields" : "adm-standard-editor-fields"}>
+            <label>Name<input autoFocus required maxLength={80} value={draft.name} disabled={busy} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
+            {editor?.type === "country" && <label>Abbreviation (optional)<input maxLength={12} value={draft.shortName} disabled={busy} onChange={(event) => setDraft({ ...draft, shortName: event.target.value })} placeholder="e.g. UAE, KSA"/></label>}
+            {editor && ["region","store"].includes(editor.type) && <label>{editor.type === "region" ? "Country" : editor.type === "store" ? "Region" : "Location"}<select required value={draft.parentId} disabled={busy} onChange={(event) => setDraft({ ...draft, parentId: event.target.value })}><option value="">Select {editor.type === "region" ? "country" : editor.type === "store" ? "region" : "location"}</option>{byType(editor.type === "region" ? "country" : editor.type === "store" ? "region" : "store").map((item) => <option key={item.id} value={item.id}>{item.name}{item.parentId ? ` · ${parentNames(item, entities)}` : ""}</option>)}</select></label>}
+            {editor?.type === "store" && <LocationDetailsInput value={locationDetailDraft} onChange={setLocationDetailDraft} disabled={busy}/>}
+            {editor?.type === "store" && <LocationPhotosInput locationId={editor.item?.id} value={locationPhotoDraft} onChange={setLocationPhotoDraft} disabled={busy}/>}
+          </div>}
           <div className="adm-form-actions">
             <button type="button" className="adm-secondary-btn" disabled={busy} onClick={() => closeEditor()}>Cancel</button>
             <button type="submit" className="adm-primary-btn" disabled={busy || (editor?.type === "screen" && !draft.parentId)}>{busy ? "Saving..." : `Save ${editor ? typeNames[editor.type].toLowerCase() : ""}`}</button>

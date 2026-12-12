@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { clientFetch } from "@/lib/client-fetch";
 import { SCREEN_NOTE_MAX_LENGTH } from "@/lib/screen-notes";
 import "./screen-notes.css";
@@ -33,11 +34,7 @@ export default function ScreenNotes({ screenId, onLeaveGuard }: { screenId: stri
     return true;
   }, [dirty, saving]);
   useEffect(() => { onLeaveGuard(leave); return () => onLeaveGuard(null); }, [leave, onLeaveGuard]);
-  useEffect(() => {
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty || saving) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [dirty, saving]);
+  useUnsavedWork(dirty, saving);
   useEffect(() => {
     let active = true;
     void (async () => {

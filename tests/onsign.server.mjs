@@ -249,6 +249,18 @@ try {
   check(alerts.nodes.length === 1 && alerts.pageInfo.hasNextPage, "related alert records use independent pagination");
   const nextAlerts = await (await section("alerts", "&after=next-alert")).json();
   check(nextAlerts.nodes[0].id === "alert-2", "related list cursors fetch the next page");
+  const cachedAlerts = await (await section("alerts")).json();
+  check(cachedAlerts.fetchedAt === alerts.fetchedAt, "reopening a section reuses its cached result");
+  const refresh = await section("alerts", "&refresh=1"), freshAlerts = await refresh.json();
+  check(refresh.ok && freshAlerts.nodes[0].id === "alert-1" && freshAlerts.fetchedAt !== alerts.fetchedAt,
+    "refresh section fetches fresh information for the linked player");
+  check((await (await section("alerts")).json()).fetchedAt === freshAlerts.fetchedAt, "refresh replaces the cached result for the section");
+  const freshNextAlerts = await (await section("alerts", "&after=next-alert")).json();
+  check(freshNextAlerts.nodes[0].id === "alert-2" && freshNextAlerts.fetchedAt !== nextAlerts.fetchedAt,
+    "refresh expires cached later pages even when the cursor is unchanged");
+  check((await section("alerts", "&refresh=0")).status === 400 && (await section("alerts", "&after=next-alert&refresh=1")).status === 400,
+    "refresh requires a valid first-page section request");
+  check((await section("alerts", "&refresh=1", "")).status === 401, "refresh requires authentication");
   for (const name of ["captures", "groups", "content"]) check((await section(name)).ok, `Admin can read ${name} for the linked player`);
   check((await section("content", "&loop=TRIGGER")).ok, "Admin can read trigger metadata without executing an action");
   check((await section("content", "&groupId=group-1")).ok, "linked group content passes membership validation");

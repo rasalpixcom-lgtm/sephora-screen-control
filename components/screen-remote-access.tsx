@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { Copy } from "lucide-react";
 import { clientFetch } from "@/lib/client-fetch";
 import { parseScreenRemoteAccess, REMOTE_ID_MAX_LENGTH, type ScreenRemoteFields } from "@/lib/screen-remote-access";
@@ -25,11 +26,7 @@ export default function ScreenRemoteAccess({ screenId, onLeaveGuard }: { screenI
     return true;
   }, [dirty, saving]);
   useEffect(() => { onLeaveGuard(leave); return () => onLeaveGuard(null); }, [leave, onLeaveGuard]);
-  useEffect(() => {
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty || saving) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [dirty, saving]);
+  useUnsavedWork(dirty, saving);
   useEffect(() => {
     const controller = new AbortController();
     void (async () => {

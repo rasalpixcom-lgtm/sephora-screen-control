@@ -4,7 +4,7 @@ import { Download } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { clientFetch } from "@/lib/client-fetch";
 
-export default function ScreenDetailsDownload({ screenId, name }: { screenId: string; name: string }) {
+export default function ScreenDetailsDownload({ screenId }: { screenId: string }) {
   const [open, setOpen] = useState(false), [includeLocationPhotos, setIncludeLocationPhotos] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   async function download() {
@@ -12,8 +12,10 @@ export default function ScreenDetailsDownload({ screenId, name }: { screenId: st
     try {
       const response = await clientFetch(`/api/reports/screen-details/pdf?${new URLSearchParams({ screenId, locationPhotos: includeLocationPhotos ? "1" : "0" })}`);
       if (!response.ok) { const data = await response.json(); throw new Error(data.error || "Could not download this report."); }
+      const encodedName = response.headers.get("content-disposition")?.match(/(?:^|;)\s*filename\*=UTF-8''([^;]+)/i)?.[1];
+      const filename = encodedName ? decodeURIComponent(encodedName) : "Screen Details.pdf";
       const url = URL.createObjectURL(await response.blob()), link = document.createElement("a");
-      link.href = url; link.download = `${name.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, "-").slice(0, 100) || "screen"} - Screen Details.pdf`;
+      link.href = url; link.download = filename;
       document.body.appendChild(link); link.click(); link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 60000);
       setOpen(false);

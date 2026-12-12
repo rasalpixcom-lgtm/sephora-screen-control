@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { clientFetch } from "@/lib/client-fetch";
 import { displayHardwareFields, manualLedSize, hardwareFieldOptions, hardwareSectionIds, hardwareSectionsForType, hardwareSections, type HardwareFields, type HardwareRecord, type HardwareSection } from "@/lib/screen-hardware";
 import LedSizeDiagram from "./led-size-diagram";
@@ -29,11 +30,7 @@ export default function ScreenHardwareInventory({ screenId, onLeaveGuard }: { sc
     return true;
   }, [dirty, saving]);
   useEffect(() => { onLeaveGuard(leave); return () => onLeaveGuard(null); }, [leave, onLeaveGuard]);
-  useEffect(() => {
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty || saving) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [dirty, saving]);
+  useUnsavedWork(dirty, saving);
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -91,10 +88,11 @@ export default function ScreenHardwareInventory({ screenId, onLeaveGuard }: { sc
           <div className="hardware-form-fields">{definition.fields.map(([key, label]) => {
             const measured = (section === "ledDisplay" && ["width_mm", "height_mm", "total_sqm"].includes(key)) || (section === "lcd" && key === "tv_size") || (section === "video_wall" && ["display_qty", "screen_size", "total_width_mm", "total_height_mm"].includes(key));
             const date = (section === "ledDisplay" || section === "mediaPlayer") && key === "installation_date";
+            const resolution = key === "resolution" || key === "playback_resolution";
             const options = hardwareFieldOptions(section, key);
             return <label key={key} htmlFor={`hardware-${section}-${key}`}>
               <span>{label}</span>{options ? <select id={`hardware-${section}-${key}`} value={draft[key] || ""} disabled={saving} onChange={event => setDraft(previous => ({ ...previous, [key]: event.target.value }))}><option value="">Not specified</option>{options.map(option => <option key={option} value={option}>{option}</option>)}</select>
-                : <input id={`hardware-${section}-${key}`} type={date ? "date" : measured ? "number" : "text"} min={date ? "0001-01-01" : measured ? "0" : undefined} max={date ? "9999-12-31" : undefined} step={measured ? "any" : undefined} value={draft[key] || ""} maxLength={200} disabled={saving} inputMode={key === "pixelPitch" || measured ? "decimal" : undefined} placeholder={key === "resolution" ? "Width × height" : section === "video_wall" && key === "layout" ? "e.g. 3 columns × 2 rows" : undefined} onChange={event => setDraft(previous => ({ ...previous, [key]: event.target.value }))}/>}
+                : <input id={`hardware-${section}-${key}`} type={date ? "date" : measured ? "number" : "text"} min={date ? "0001-01-01" : measured ? "0" : undefined} max={date ? "9999-12-31" : undefined} step={measured ? "any" : undefined} value={draft[key] || ""} maxLength={200} disabled={saving} inputMode={key === "pixelPitch" || measured ? "decimal" : undefined} placeholder={resolution ? "Width × height" : section === "video_wall" && key === "layout" ? "e.g. 3 columns × 2 rows" : undefined} onChange={event => setDraft(previous => ({ ...previous, [key]: event.target.value }))}/>}
             </label>;
           })}</div>
           {error && <p className="adm-error" role="alert">{error}</p>}

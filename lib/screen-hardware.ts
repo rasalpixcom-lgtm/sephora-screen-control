@@ -13,7 +13,8 @@ export const hardwareSections = {
       ["installation_date", "Installation date"], ["installed_by", "Installed by"],
       ["pixelPitch", "Pixel pitch (mm)"], ["module_type", "Module type"],
       ["module_batch", "Module batch"],
-      ["resolution", "Resolution (px)"], ["cabinetQuantity", "Cabinet quantity"],
+      ["resolution", "Screen resolution (px)"], ["playback_resolution", "Playback resolution (px)"],
+      ["cabinetQuantity", "Cabinet quantity"],
       ["width_mm", "Width (mm)"], ["height_mm", "Height (mm)"],
       ["total_sqm", "Total area (m²)"],
       ["installationLocation", "Installation location"],
@@ -46,6 +47,7 @@ export const hardwareSections = {
     title: "LCD TV",
     fields: [
       ["tv_model", "LCD TV model"], ["tv_size", "LCD TV size (inches)"],
+      ["resolution", "Playback resolution (px)"],
       ["manufactured_by", "Manufactured by"], ["installed_by", "Installed by"],
     ],
   },
@@ -54,7 +56,7 @@ export const hardwareSections = {
     fields: [
       ["tv_model", "Video wall TV model"], ["display_qty", "Number of displays"],
       ["layout", "Layout"], ["screen_size", "Screen size per display (inches)"],
-      ["resolution", "Resolution per display (px)"],
+      ["resolution", "Resolution per display (px)"], ["playback_resolution", "Playback resolution (px)"],
       ["total_width_mm", "Video wall total width (mm)"], ["total_height_mm", "Video wall total height (mm)"],
       ["manufactured_by", "Manufactured by"], ["installed_by", "Installed by"],
     ],
@@ -98,6 +100,12 @@ export function hardwareFieldOptions(section: HardwareSection, key: string): rea
 
 const resolutionPattern = /^([1-9]\d{0,5})\s*[xX×*]\s*([1-9]\d{0,5})$/;
 const pitchPattern = /^\d{1,6}(?:\.\d{1,3})?$/;
+function normalizeResolution(value: string, label: string) {
+  const match = value.match(resolutionPattern);
+  if (!match) throw new Error(`Enter ${label} as width × height in pixels, for example 1920 × 1080.`);
+  return `${Number(match[1])} × ${Number(match[2])}`;
+}
+
 export function manualLedSize(widthMm = "", heightMm = "") {
   if (![widthMm, heightMm].every(value => /^\d+(?:\.\d+)?$/.test(value.trim()) && Number.isFinite(Number(value)) && Number(value) > 0)) return null;
   const ratio = Number(widthMm) / Number(heightMm);
@@ -134,12 +142,11 @@ export function parseHardwareFields(section: HardwareSection, value: unknown): H
     for (const key of ["display_qty", "screen_size", "total_width_mm", "total_height_mm"]) {
       if (fields[key] && (!/^\d+(?:\.\d+)?$/.test(fields[key]) || !Number.isFinite(Number(fields[key])))) throw new Error("Video wall quantities and measurements must be zero or positive decimal numbers.");
     }
-    if (fields.resolution) {
-      const match = fields.resolution.match(resolutionPattern);
-      if (!match) throw new Error("Enter per-display resolution as width × height in pixels, for example 1920 × 1080.");
-      fields.resolution = `${Number(match[1])} × ${Number(match[2])}`;
-    }
   }
+  if ((section === "lcd" || section === "video_wall") && fields.resolution) {
+    fields.resolution = normalizeResolution(fields.resolution, section === "lcd" ? "playback resolution" : "per-display resolution");
+  }
+  if (section === "video_wall" && fields.playback_resolution) fields.playback_resolution = normalizeResolution(fields.playback_resolution, "wall playback resolution");
   if (section === "lcd" && fields.tv_size && (!/^\d+(?:\.\d+)?$/.test(fields.tv_size) || !Number.isFinite(Number(fields.tv_size)))) throw new Error("LCD TV size must be zero or a positive decimal number in inches.");
   if (section === "ledController") {
     if (fields.video_input && !controllerVideoInputs.some(input => input === fields.video_input)) throw new Error("Choose HDMI, DP, DVI or SDI for the video input.");
@@ -165,6 +172,7 @@ export function parseHardwareFields(section: HardwareSection, value: unknown): H
     }
     if (fields.pixelPitch && (!pitchPattern.test(fields.pixelPitch) || Number(fields.pixelPitch) <= 0)) throw new Error("Pixel pitch must be a positive number in millimeters.");
     if (fields.resolution && !resolutionPattern.test(fields.resolution)) throw new Error("Enter resolution as width × height in pixels, for example 2300 × 800.");
+    if (fields.playback_resolution) fields.playback_resolution = normalizeResolution(fields.playback_resolution, "playback resolution");
     return displayHardwareFields(section, fields);
   }
   return fields;

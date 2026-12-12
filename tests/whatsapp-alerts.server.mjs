@@ -597,15 +597,24 @@ try{
  const closedProbe=net.createServer();await new Promise(resolve=>closedProbe.listen(0,"127.0.0.1",resolve));const closedPort=closedProbe.address().port;await new Promise(resolve=>closedProbe.close(resolve));const savedOrigin=process.env.ULTRAMSG_TEST_ORIGIN;process.env.ULTRAMSG_TEST_ORIGIN="http://127.0.0.1:"+closedPort;
  await assert.rejects(()=>lib.sendWhatsAppMessage(message),error=>error.code==="connection"&&!error.uncertain);check(true,"refused connections are definite failures eligible for automatic retry");process.env.ULTRAMSG_TEST_ORIGIN=savedOrigin;
 
- for (const connectionTimeout of [true,false]) {
+ const socketError = (code, syscall) => Object.assign(new Error(code), {code,syscall});
+ const unroutable = socketError("ENETUNREACH", "connect");
+ const unreachable = socketError("EHOSTUNREACH", "connect");
+ const groupedConnectFailure = Object.assign(new AggregateError([unroutable, unreachable, socketError("ETIMEDOUT", "connect")]), {code:unroutable.code});
+ const groupedUncertainFailure = Object.assign(new AggregateError([unroutable, socketError("EHOSTUNREACH", "write")]), {code:unroutable.code});
+ for (const [description, failureCause, retryable] of [
+  ["an explicit connection timeout", socketError("UND_ERR_CONNECT_TIMEOUT"), true],
+  ["an unreachable network during connect", unroutable, true],
+  ["an unreachable host during connect", unreachable, true],
+  ["an aggregate of failed connection attempts", groupedConnectFailure, true],
+  ["an aggregate that includes a write failure", groupedUncertainFailure, false],
+  ["a timeout after provider receipt", null, false],
+ ]) {
   await reset();await settings({recipients:[one],thresholdMinutes:1,groupingMinutes:1,recoveryEmail:false});
   await observe("a",0);await observe("a",20);await processAt(20,lib.sendWhatsAppMessage);
-  const beforeTimeout=requests.length, actualFetch=globalThis.fetch;
+  const beforeFailure=requests.length, actualFetch=globalThis.fetch;
   globalThis.fetch=async (...args)=>{
-   if (connectionTimeout) {
-    const cause=Object.assign(new Error("Connect timeout"),{code:"UND_ERR_CONNECT_TIMEOUT"});
-    throw new TypeError("fetch failed",{cause});
-   }
+   if (failureCause) throw new TypeError("fetch failed",{cause:failureCause});
    // The provider receives the complete request, but the caller times out before seeing its response.
    const response=await actualFetch(...args);
    await response.body?.cancel();
@@ -616,19 +625,19 @@ try{
   } finally {globalThis.fetch=actualFetch;}
   const {rows:[failure]}=await pool.query(`SELECT d.status AS delivery_status,d.error_code,q.status,q.retry_at
     FROM whatsapp_alert_delivery d JOIN whatsapp_alert_queue q ON q.delivery_id=d.id`);
-  assert.deepEqual(failure,connectionTimeout
+  assert.deepEqual(failure,retryable
    ? {delivery_status:"failed",error_code:"connection",status:"pending",retry_at:at(22)}
-   : {delivery_status:"uncertain",error_code:"uncertain",status:"uncertain",retry_at:null});
-  const receivedOnFirstAttempt=connectionTimeout?0:1;
-  assert.equal(requests.length,beforeTimeout+receivedOnFirstAttempt);
+   : {delivery_status:"uncertain",error_code:"uncertain",status:"uncertain",retry_at:null},description);
+  const receivedOnFirstAttempt=failureCause?0:1;
+  assert.equal(requests.length,beforeFailure+receivedOnFirstAttempt,description);
   await observe("a",21.5);await processAt(21.5,lib.sendWhatsAppMessage);
-  assert.equal(requests.length,beforeTimeout+receivedOnFirstAttempt);
+  assert.equal(requests.length,beforeFailure+receivedOnFirstAttempt,description);
   await observe("a",22);await processAt(22,lib.sendWhatsAppMessage);await processAt(23,lib.sendWhatsAppMessage);
   const {rows:[finished]}=await pool.query("SELECT status,attempts FROM whatsapp_alert_queue");
-  assert.deepEqual(finished,connectionTimeout?{status:"accepted",attempts:2}:{status:"uncertain",attempts:1});
-  check(requests.length===beforeTimeout+1,connectionTimeout
-   ? "an explicit pre-request connection timeout retries once and delivers to the provider"
-   : "a timeout after provider receipt stays unconfirmed and never resends");
+  assert.deepEqual(finished,retryable?{status:"accepted",attempts:2}:{status:"uncertain",attempts:1},description);
+  check(requests.length===beforeFailure+receivedOnFirstAttempt+Number(retryable),description+(retryable
+   ? " retries once and delivers to the provider"
+   : " stays unconfirmed and never resends"));
  }
 
  const portProbe=net.createServer();await new Promise(resolve=>portProbe.listen(0,"127.0.0.1",resolve));const port=portProbe.address().port;await new Promise(resolve=>portProbe.close(resolve));

@@ -118,6 +118,8 @@ Stop old app and email worker processes before applying `0043_email_alert_recipi
 
 Keep `0055_cms_request_rollback_guard.sql` applied during an application-only rollback. The preceding build can view CMS updates and download existing finalized reports. The database rejects its edits that would remove request attachments or notes, change linked playback dates, or edit withdrawn records. Use the current build to finalize new reports for linked requests. For a database rollback, restore the database and private video folders from the same backup.
 
+If an application-only rollback restores a build that predates an LED, LCD or Video Wall playback resolution field, that build rejects edits to hardware records containing the corresponding field. It follows its earlier video-matching rules. Use the current build to edit those records or to match videos against the saved resolution.
+
 ### Initial Shared Locations import
 
 Use the reviewed private JSON plan with the production import command. First test the command against a restored copy. During the approved release window, stop the app and workers, take a matched database and private storage backup, and apply migrations `0041` through `0043` before importing. Use a separate shell with `SHARED_GEOGRAPHY_IMPORT_URL` set to the privileged migration connection. Set `SHARED_GEOGRAPHY_IMPORT_SSL=true` if the connection requires TLS. Keep the plan and credentials in protected storage.

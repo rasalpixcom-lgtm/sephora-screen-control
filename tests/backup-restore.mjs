@@ -5,6 +5,8 @@ import fs from "node:fs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import pg from "pg";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+
 const sourceUrl = new URL(process.env.DATABASE_URL);
 if (!["127.0.0.1", "localhost"].includes(sourceUrl.hostname) || sourceUrl.port !== "55432" || sourceUrl.pathname !== "/sephora") throw new Error("This review script only supports the separate local Sephora database on port 55432.");
 const stamp = crypto.randomBytes(8).toString("hex");
@@ -87,7 +89,7 @@ if (snapshotClient) {
   });
 }
 await cleanup("Could not close the source database pool.", () => source.end());
-await cleanup("Could not close the restored database pool.", () => restored.end());
+await cleanup("Could not close the restored database pool.", () => closeTestPool(restored));
 if (created) {
   await cleanup("Could not drop the temporary restored database " + destination + ".",
     () => admin.query('DROP DATABASE "' + destination + '" WITH (FORCE)'));

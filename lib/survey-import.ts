@@ -1,3 +1,4 @@
+import { contentScreenSize, pixelResolutionMatches } from "./content-requests";
 import { hardwareSections, hardwareSectionsForType, parseHardwareFields, type HardwareSection } from "./screen-hardware";
 import { parsePpmFields, ppmChecks } from "./screen-ppm-inspection";
 
@@ -5,14 +6,23 @@ export const SURVEY_TEXT_LIMIT = 24000;
 export type SurveyType = "LED" | "LCD" | "Video Wall";
 export type SurveyFields = Record<string, string>;
 export type Survey = { source: string; screenType: SurveyType; hardware: Partial<Record<HardwareSection, SurveyFields>>; ppm: SurveyFields; skipped: number };
-export type SurveyRow = { id: string; section: HardwareSection | "ppm"; key: string; group: string; label: string; current: string; incoming: string; selected: boolean };
-type SurveyWarningContext = { rows: SurveyRow[]; generalWarnings: string[]; ppmStatus: SurveyFields };
+export type SurveyRow = { id: string; section: HardwareSection | "ppm"; key: string; group: string; label: string; current: string; incoming: string; selected: boolean; warning?: string };
+export const surveyPlaybackFields = {
+  LCD: { section: "lcd", key: "resolution", label: "LCD playback resolution" },
+  "Video Wall": { section: "video_wall", key: "playback_resolution", label: "wall playback resolution" },
+} as const;
+type SurveyPlayback = { screenType: keyof typeof surveyPlaybackFields; name: string; resolution: string | null };
+type SurveyWarningContext = { rows: SurveyRow[]; generalWarnings: string[]; ppmStatus: SurveyFields; playback?: SurveyPlayback };
 export type SurveyPreview = SurveyWarningContext & { screenId: string; screenName: string; location: string; source: string; currentType: string | null; screenType: SurveyType; fingerprint: string; warnings: string[]; skipped: number };
 export const ppmImportLabels = [...ppmChecks, ["ppmDate", "PPM date"], ["clientProject", "Client / project"], ["overallStatus", "Overall status"], ["nextPpmDate", "Next PPM date"], ["findings", "Defects / findings"], ["correctiveAction", "Corrective action"]] as const;
 const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
 const aliases: Partial<Record<HardwareSection, Record<string, string>>> = {
-  ledDisplay: { "Screen width (pixels)": "_width", "Screen height (pixels)": "_height", "Screen width (mm)": "width_mm", "Screen height (mm)": "height_mm", "Total sqm": "total_sqm" },
+  ledDisplay: {
+    "Resolution (px)": "resolution", "Screen width (pixels)": "_width", "Screen height (pixels)": "_height",
+    "Screen width (mm)": "width_mm", "Screen height (mm)": "height_mm", "Total sqm": "total_sqm",
+  },
   ledController: { "Sending card serial no.": "sending_card_serial", "RGB colour mixing": "rgb_mixing", "Sending card connected to NovaLCT": "novalct_connected", "Controller IP address": "ipAddress" },
+  video_wall: { "Wall playback resolution (px)": "playback_resolution" },
   mediaPlayer: { "Media player model": "model" },
   powerNetwork: { "Power supply quantity": "quantity" },
 };
@@ -75,10 +85,15 @@ export function surveyGeneralWarnings(survey: Survey, screenName: string, curren
   if (!survey.source) warnings.push("The copied text has no screen name. Confirm the selected target screen carefully.");
   else if (normalize(survey.source.split(/\s+—\s+/)[0]) !== normalize(screenName)) warnings.push("The copied screen name differs from the selected screen. Confirm they refer to the same physical screen.");
   if (currentType !== survey.screenType) warnings.push(`Screen type will change from ${currentType || "Not specified"} to ${survey.screenType}. Existing details and photos will be preserved.`);
-  const match = survey.source.match(/(\d+)\s*[xX×]\s*(\d+)/);
-  const resolution = survey.hardware.ledDisplay?.resolution;
-  if (match && resolution && `${Number(match[1])} × ${Number(match[2])}` !== resolution) warnings.push("The resolution in the copied screen name differs from the entered LED pixel dimensions.");
   return warnings;
+}
+
+export function surveyLedResolutionWarning(survey: Survey) {
+  const [match] = pixelResolutionMatches(survey.source);
+  const resolution = survey.hardware.ledDisplay?.resolution;
+  if (match && resolution && `${Number(match[1])} × ${Number(match[2])}` !== resolution) {
+    return "The resolution in the copied screen name differs from the entered LED pixel dimensions.";
+  }
 }
 
 export function surveyWarningsForPpm(generalWarnings: string[], ppm: SurveyFields) {
@@ -87,11 +102,24 @@ export function surveyWarningsForPpm(generalWarnings: string[], ppm: SurveyField
     : generalWarnings;
 }
 
-export function selectedSurveyWarnings({ rows, generalWarnings, ppmStatus }: SurveyWarningContext, selected: readonly string[]) {
-  const selectedIds = new Set(selected);
-  const ppm = { ...ppmStatus };
-  for (const row of rows) {
-    if (row.section === "ppm" && selectedIds.has(row.id)) ppm[row.key] = row.incoming;
+export function surveyWarningsForFields(generalWarnings: string[], ppm: SurveyFields, playback: SurveyPlayback | undefined, changes: readonly SurveyRow[]) {
+  const warnings = [...generalWarnings, ...changes.flatMap(row => row.warning ? [row.warning] : [])];
+  const dimensions = playback && contentScreenSize(playback.name, playback.resolution, playback.screenType);
+  if (playback && dimensions?.resolutionWarning) {
+    warnings.push(`Video matching will use the ${surveyPlaybackFields[playback.screenType].label} of ${dimensions.width} × ${dimensions.height} px, which differs from the resolution in the selected screen name.`);
   }
-  return surveyWarningsForPpm(generalWarnings, ppm);
+  return surveyWarningsForPpm(warnings, ppm);
+}
+
+export function selectedSurveyWarnings({ rows, generalWarnings, ppmStatus, playback }: SurveyWarningContext, selected: readonly string[]) {
+  const selectedIds = new Set(selected);
+  const changes = rows.filter(row => selectedIds.has(row.id));
+  const ppm = { ...ppmStatus };
+  const playbackField = playback && surveyPlaybackFields[playback.screenType];
+  let resolution = playback?.resolution ?? null;
+  for (const row of changes) {
+    if (row.section === "ppm") ppm[row.key] = row.incoming;
+    if (playbackField && row.section === playbackField.section && row.key === playbackField.key) resolution = row.incoming;
+  }
+  return surveyWarningsForFields(generalWarnings, ppm, playback && { ...playback, resolution }, changes);
 }

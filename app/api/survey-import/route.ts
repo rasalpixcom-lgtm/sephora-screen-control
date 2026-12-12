@@ -6,7 +6,7 @@ import { database, type ServerDatabase } from "@/lib/database";
 import { readObject, requestFailure, RequestError } from "@/lib/request";
 import { hardwareSections, parseHardwareFields, type HardwareSection } from "@/lib/screen-hardware";
 import { parsePpmFields, ppmChecks } from "@/lib/screen-ppm-inspection";
-import { parseSurveyText, ppmImportLabels, selectedSurveyWarnings, surveyGeneralWarnings, surveyWarningsForPpm, type SurveyFields, type SurveyPreview, type SurveyRow } from "@/lib/survey-import";
+import { parseSurveyText, ppmImportLabels, selectedSurveyWarnings, surveyGeneralWarnings, surveyLedResolutionWarning, surveyPlaybackFields, surveyWarningsForFields, type SurveyFields, type SurveyPreview, type SurveyRow } from "@/lib/survey-import";
 
 export const runtime = "nodejs";
 const reply = (body: object) => Response.json(body, { headers: { "Cache-Control": "private, no-store", Vary: "Cookie" } });
@@ -28,7 +28,8 @@ function preview(screenId: string, text: string, state: Snapshot) {
     const section = id as HardwareSection, current = state.hardware.find(row => row.section === section)?.fields || {};
     for (const [key, incoming] of Object.entries(fields)) {
       if (current[key] === incoming) continue;
-      rows.push({ id: `${section}.${key}`, section, key, group: hardwareSections[section].title, label: hardwareSections[section].fields.find(([id]) => id === key)?.[1] || key, current: current[key] || "", incoming, selected: !current[key] });
+      const warning = section === "ledDisplay" && key === "resolution" ? surveyLedResolutionWarning(survey) : undefined;
+      rows.push({ id: `${section}.${key}`, section, key, group: hardwareSections[section].title, label: hardwareSections[section].fields.find(([id]) => id === key)?.[1] || key, current: current[key] || "", incoming, selected: !current[key], warning });
     }
   }
   for (const [key, incoming] of Object.entries(survey.ppm)) {
@@ -37,7 +38,13 @@ function preview(screenId: string, text: string, state: Snapshot) {
   }
   const ppmStatus = Object.fromEntries(Object.entries(state.ppm?.fields ?? {}).filter(([key]) =>
     key === "overallStatus" || ppmChecks.some(([check]) => check === key)));
-  const warningContext = { rows, ppmStatus, generalWarnings: surveyGeneralWarnings(survey, state.screen.name, state.screen.screenType) };
+  const { screenType } = survey;
+  const playbackField = screenType === "LED" ? undefined : surveyPlaybackFields[screenType];
+  const playback = screenType !== "LED" && playbackField ? {
+    screenType, name: state.screen.name,
+    resolution: state.hardware.find(row => row.section === playbackField.section)?.fields[playbackField.key] ?? null,
+  } : undefined;
+  const warningContext = { rows, ppmStatus, playback, generalWarnings: surveyGeneralWarnings(survey, state.screen.name, state.screen.screenType) };
   const result: SurveyPreview = { screenId, screenName: state.screen.name, location: state.screen.location, source: survey.source, currentType: state.screen.screenType, screenType: survey.screenType,
     fingerprint: createHash("sha256").update(JSON.stringify([text, state])).digest("hex"), ...warningContext,
     warnings: selectedSurveyWarnings(warningContext, rows.filter(row => row.selected).map(row => row.id)), skipped: survey.skipped };
@@ -74,7 +81,13 @@ async function handle(request: Request, saving: boolean) {
         for (const [section, fields] of groups) groups.set(section, section === "ppm" ? { ...parsePpmFields(fields) } : parseHardwareFields(section as HardwareSection, fields));
       } catch (error) { throw new RequestError(`The selected changes cannot be combined with existing details: ${(error as Error).message}`); }
       const finalPpm = groups.get("ppm") || state.ppm?.fields || {};
-      const finalWarnings = surveyWarningsForPpm(result.generalWarnings, finalPpm);
+      const playback = result.playback;
+      const playbackField = playback && surveyPlaybackFields[playback.screenType];
+      const playbackFields = playbackField && groups.get(playbackField.section);
+      const finalPlayback = playback && playbackField && playbackFields
+        ? { ...playback, resolution: playbackFields[playbackField.key] ?? null }
+        : playback;
+      const finalWarnings = surveyWarningsForFields(result.generalWarnings, finalPpm, finalPlayback, changes);
       // A boolean-only client can acknowledge warnings it received in the preview.
       const currentAcknowledgment = body.acknowledgedWarnings === undefined
         ? finalWarnings.every(warning => result.warnings.includes(warning))

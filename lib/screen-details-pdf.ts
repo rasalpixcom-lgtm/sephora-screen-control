@@ -4,6 +4,7 @@ import path from "node:path";
 import PDFDocument from "pdfkit";
 import sharp from "sharp";
 import { hardwareSections, hardwareSectionsForType, displayHardwareFields, type HardwareFields, type HardwareSection } from "./screen-hardware";
+import { isScreenType } from "./screen-type";
 import { ppmChecks, type PpmFields } from "./screen-ppm-inspection";
 import { locationDetailFields, type LocationDetailFields } from "./location-details";
 import { createReportText, reportBodyFont } from "./report-text";
@@ -17,6 +18,12 @@ export type ScreenDetailsReport = {
 
 const day = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value))
   ? new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(value + "T00:00:00Z")) : value;
+
+const summaryResolutions = {
+  LED: { section: "ledDisplay", key: "resolution", label: "Screen resolution (px)" },
+  LCD: { section: "lcd", key: "resolution", label: "Playback resolution (px)" },
+  "Video Wall": { section: "video_wall", key: "playback_resolution", label: "Playback resolution (px)" },
+} as const;
 
 export async function renderScreenDetailsPdf(report: ScreenDetailsReport, generatedAt = new Date()): Promise<Buffer> {
   const doc = new PDFDocument({ size: "A4", margins: { top: 42, bottom: 42, left: 42, right: 42 }, bufferPages: true,
@@ -105,8 +112,10 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     y += 18;
     y += draw(report.name, left, y, width, 18, ink, bold) + 8;
     y += draw([report.location, report.region, report.country].filter(Boolean).join(" · ") || "Location not recorded", left, y, width, 10, muted) + 18;
-    const resolution = report.screenType === "LED" ? report.hardware.ledDisplay?.resolution || "" : "";
-    const summary = [["Screen ID", report.id], ["Screen type", report.screenType || "Not specified"], ["Screen resolution (px)", resolution || "Not recorded"]];
+    const resolutionField = isScreenType(report.screenType) ? summaryResolutions[report.screenType] : null;
+    const resolution = resolutionField && report.hardware[resolutionField.section]?.[resolutionField.key];
+    const resolutionLabel = resolutionField?.label ?? "Screen resolution (px)";
+    const summary = [["Screen ID", report.id], ["Screen type", report.screenType || "Not specified"], [resolutionLabel, resolution || "Not recorded"]];
     const padding = 14, gap = 20, cellWidth = (width - padding * 2 - gap) / 2;
     const rowHeights = [0, 1].map(row => Math.max(...summary.slice(row * 2, row * 2 + 2).map(([, value]) => 16 + wrap(value, cellWidth, 9, bold).length * 12.6)));
     const summaryHeight = padding * 2 + rowHeights.reduce((sum, height) => sum + height, 0) + 12;
@@ -122,7 +131,8 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     y += summaryHeight + 22;
     for (const section of hardwareSectionsForType(report.screenType)) {
       const fields = displayHardwareFields(section, report.hardware[section] || {});
-      table(hardwareSections[section].title, hardwareSections[section].fields.filter(([key]) => section !== "ledDisplay" || key !== "resolution").map(([key, label]) => [label, key === "installation_date" ? day(fields[key] || "") : fields[key] || ""]));
+      const definitions = hardwareSections[section].fields.filter(([key]) => section !== resolutionField?.section || key !== resolutionField?.key);
+      table(hardwareSections[section].title, definitions.map(([key, label]) => [label, key === "installation_date" ? day(fields[key] || "") : fields[key] || ""]));
     }
     if (!report.screenType) table("Hardware inventory", [["Details", "Choose a screen type to record the relevant hardware details."]]);
     const ppm = report.ppm;

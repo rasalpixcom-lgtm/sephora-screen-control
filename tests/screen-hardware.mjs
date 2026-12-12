@@ -47,6 +47,17 @@ for (const key of ["width_mm", "height_mm", "total_sqm"]) {
 }
 assert.deepEqual(parseHardwareFields("ledDisplay", { installation_date: "", module_type: "", width_mm: "", total_sqm: "", installed_by: "  Installer  " }), { installed_by: "Installer" });
 const measuredAndCalculated = parseHardwareFields("ledDisplay", { ...surveyFields, resolution: "2300x800", pixelPitch: "2.5", totalSqm: "999", dimensions: "999" });
+assert.deepEqual(hardwareSections.ledDisplay.fields.filter(([key]) => key === "resolution" || key === "playback_resolution"),
+  [["resolution", "Screen resolution (px)"], ["playback_resolution", "Playback resolution (px)"]]);
+for (const playback of ["1920x1080", "1920 X 1080", "1920*1080", " 1920 × 1080 "]) {
+  assert.deepEqual(parseHardwareFields("ledDisplay", { ...measuredAndCalculated, playback_resolution: playback }),
+    { ...measuredAndCalculated, playback_resolution: "1920 × 1080" });
+}
+for (const playback of ["1920", "0x1080", "1920x0", "-1920x1080", "1920.5x1080", "1920x1080x2", "1000000x1080", "1920 × 1080 px", 1920]) {
+  assert.throws(() => parseHardwareFields("ledDisplay", { playback_resolution: playback }));
+}
+assert.deepEqual(parseHardwareFields("ledDisplay", { ...measuredAndCalculated, playback_resolution: " " }), measuredAndCalculated);
+assert.deepEqual(parseHardwareFields("ledDisplay", { resolution: "", playback_resolution: "1920x1080" }), { playback_resolution: "1920 × 1080" });
 assert.equal(measuredAndCalculated.total_sqm, "11.6");
 assert.equal(measuredAndCalculated.totalSqm, undefined);
 assert.equal(measuredAndCalculated.dimensions, undefined);
@@ -106,18 +117,35 @@ for (const key of ["tv_model", "manufactured_by", "installed_by"]) {
   assert.throws(() => parseHardwareFields("lcd", { [key]: "x".repeat(201) }));
   assert.throws(() => parseHardwareFields("lcd", { [key]: "A\nB" }));
 }
-assert.throws(() => parseHardwareFields("lcd", { resolution: "1920x1080" }));
+assert.deepEqual(hardwareSections.lcd.fields.find(([key]) => key === "resolution"), ["resolution", "Playback resolution (px)"]);
+for (const resolution of ["1920x1080", "1920 X 1080", "1920*1080", " 1920 × 1080 "]) {
+  assert.deepEqual(parseHardwareFields("lcd", { ...lcdFields, resolution }), { ...lcdFields, resolution: "1920 × 1080" });
+}
+for (const resolution of ["1920", "0x1080", "1920x0", "-1920x1080", "1920.5x1080", "1920x1080x2", "1000000x1080", "1920 × 1080 px", 1920]) {
+  assert.throws(() => parseHardwareFields("lcd", { resolution }));
+}
+assert.deepEqual(parseHardwareFields("lcd", { ...lcdFields, resolution: " " }), lcdFields);
 assert.throws(() => parseHardwareFields("ledDisplay", { tv_size: "55" }));
 const wallFields = { tv_model: "VW-55", display_qty: "6", layout: "3 columns x 2 rows", screen_size: "55.5", resolution: "1920 × 1080", total_width_mm: "3650.25", total_height_mm: "1370", manufactured_by: "Manufacturer", installed_by: "Installer" };
 assert.deepEqual(parseHardwareFields("video_wall", wallFields), wallFields);
 assert.deepEqual(displayHardwareFields("video_wall", wallFields), wallFields);
+assert.deepEqual(hardwareSections.video_wall.fields.filter(([key]) => key === "resolution" || key === "playback_resolution"),
+  [["resolution", "Resolution per display (px)"], ["playback_resolution", "Playback resolution (px)"]]);
 for (const key of ["display_qty", "screen_size", "total_width_mm", "total_height_mm"]) {
   for (const value of ["0", "0.5", "6", "3650.25"]) assert.equal(parseHardwareFields("video_wall", { [key]: value })[key], value);
   for (const value of ["-1", "NaN", "Infinity", "1e3", "1,5", true, 6]) assert.throws(() => parseHardwareFields("video_wall", { [key]: value }));
 }
 for (const resolution of ["1920x1080", "1920 X 1080", "1920*1080", "1920 × 1080"]) assert.equal(parseHardwareFields("video_wall", { resolution }).resolution, "1920 × 1080");
 for (const resolution of ["1920", "0x1080", "1920x0", "1920.5x1080", "1920x1080x2", "1000000x1080"]) assert.throws(() => parseHardwareFields("video_wall", { resolution }));
-assert.deepEqual(parseHardwareFields("video_wall", { tv_model: "", display_qty: "", layout: "", screen_size: "", resolution: "", total_width_mm: "", total_height_mm: "", manufactured_by: "", installed_by: "" }), {});
+for (const playback_resolution of ["5760x2160", "5760 X 2160", "5760*2160", "  5760 × 2160  "]) {
+  assert.deepEqual(parseHardwareFields("video_wall", { ...wallFields, playback_resolution }), { ...wallFields, playback_resolution: "5760 × 2160" });
+}
+for (const playback_resolution of ["5760", "0x2160", "5760x0", "-5760x2160", "5760.5x2160", "5760x2160x2", "1000000x2160", "5760 × 2160 px", 5760]) {
+  assert.throws(() => parseHardwareFields("video_wall", { playback_resolution }));
+}
+assert.deepEqual(parseHardwareFields("video_wall", { ...wallFields, playback_resolution: " " }), wallFields);
+assert.deepEqual(parseHardwareFields("video_wall", { resolution: " ", playback_resolution: "5760x2160" }), { playback_resolution: "5760 × 2160" });
+assert.deepEqual(parseHardwareFields("video_wall", { tv_model: "", display_qty: "", layout: "", screen_size: "", resolution: "", playback_resolution: "", total_width_mm: "", total_height_mm: "", manufactured_by: "", installed_by: "" }), {});
 assert.deepEqual(parseHardwareFields("video_wall", { layout: "  Custom layout  " }), { layout: "Custom layout" });
 for (const key of ["tv_model", "layout", "manufactured_by", "installed_by"]) {
   assert.throws(() => parseHardwareFields("video_wall", { [key]: "x".repeat(201) }));
@@ -125,4 +153,5 @@ for (const key of ["tv_model", "layout", "manufactured_by", "installed_by"]) {
 }
 assert.throws(() => parseHardwareFields("video_wall", { pixelPitch: "2.5" }));
 assert.throws(() => parseHardwareFields("lcd", { display_qty: "6" }));
+assert.throws(() => parseHardwareFields("lcd", { playback_resolution: "5760x2160" }));
 console.log("Screen hardware validation passed.");

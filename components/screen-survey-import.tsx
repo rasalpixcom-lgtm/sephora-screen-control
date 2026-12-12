@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { useRouter } from "next/navigation";
 import { clientFetch } from "@/lib/client-fetch";
 import { selectedSurveyWarnings, SURVEY_TEXT_LIMIT, type SurveyPreview } from "@/lib/survey-import";
@@ -13,10 +14,7 @@ export default function ScreenSurveyImport({ screenId, beforeOpen, onImported }:
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [success, setSuccess] = useState("");
   const [confirmScreen, setConfirmScreen] = useState(false), [confirmType, setConfirmType] = useState(false), [confirmWarnings, setConfirmWarnings] = useState(false);
   const warnings = preview ? selectedSurveyWarnings(preview, selected) : [];
-  useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => { if (open && (text || busy)) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", warn); return () => window.removeEventListener("beforeunload", warn);
-  }, [open, text, busy]);
+  useUnsavedWork(open && Boolean(text), open && busy);
   function close() {
     if (busy || (text && !window.confirm("Discard this unsaved survey import?"))) return;
     setOpen(false); setText(""); setPreview(null); setError("");

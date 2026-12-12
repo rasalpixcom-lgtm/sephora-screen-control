@@ -127,6 +127,134 @@ check(triggers.nodes[0].actions[0].kind === "PLAY", "trigger actions are read as
 const beforeCache = expanded.calls.length;
 await expanded.client.section("player-1", "extended");
 check(expanded.calls.length === beforeCache, "expanded sections reuse their one-minute cache");
+expanded.advance(1000);
+const refreshedAlerts = await expanded.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+check(refreshedAlerts.fetchedAt !== firstAlerts.fetchedAt && expanded.calls.length === beforeCache + 1,
+  "explicit refresh replaces a cached section result");
+check((await expanded.client.section("player-1", "alerts")).fetchedAt === refreshedAlerts.fetchedAt
+  && (await expanded.client.section("player-1", "extended")).fetchedAt === extra.fetchedAt
+  && expanded.calls.length === beforeCache + 1, "refresh updates subsequent reads without invalidating other sections");
+
+const stableCursor = "stable-cursor";
+let mediaVersion = "old";
+const paginatedMedia = harness(({ query, variables: { id, after, loop, groupId } }) => {
+  if (query.includes("query PlayerMembership")) return ok({ player: { id, playerGroups: page([{ id: "group-1" }, { id: "group-2" }]) } });
+  const media = { id: after ? "later" : "first", downloadURL: `https://example.test/${mediaVersion}.mp4` };
+  const pagination = page([media], !after, after ? null : stableCursor);
+  if (query.includes("screenCaptures(")) return ok({ player: { id, screenCaptures: pagination } });
+  const { nodes, ...pageInfo } = pagination;
+  const itemList = loop === "TRIGGER" ? { triggers: pagination } : { items: { ...pageInfo, edges: nodes.map(node => ({ node })) } };
+  return ok({ playerGroup: { id: groupId, loop: { id: "loop-1", kind: loop, ...itemList } } });
+});
+const refreshContent = (after, refresh = false) => paginatedMedia.client.section("player-1", "content", after, "PRIMARY", "group-1", refresh);
+const originalFirstPage = await refreshContent(null);
+const originalLaterPage = await refreshContent(originalFirstPage.pageInfo.endCursor);
+const otherPages = [
+  ["player-2", "content", stableCursor, "PRIMARY", "group-1"],
+  ["player-1", "content", stableCursor, "TRIGGER", "group-1"],
+  ["player-1", "content", stableCursor, "PRIMARY", "group-2"],
+  ["player-1", "captures", stableCursor],
+];
+const cachedOtherPages = await Promise.all(otherPages.map(args => paginatedMedia.client.section(...args)));
+mediaVersion = "renewed";
+const renewedFirst = await refreshContent(null, true);
+const renewedLaterPage = await refreshContent(renewedFirst.pageInfo.endCursor);
+check(renewedFirst.pageInfo.endCursor === originalFirstPage.pageInfo.endCursor
+  && originalLaterPage.nodes[0].node.downloadURL === "https://example.test/old.mp4"
+  && renewedLaterPage.nodes[0].node.downloadURL === "https://example.test/renewed.mp4",
+  "refresh renews later-page download links even with an unchanged cursor");
+check((await Promise.all(otherPages.map(args => paginatedMedia.client.section(...args))))
+  .every((result, i) => result === cachedOtherPages[i]), "refresh preserves other player, loop, group and section caches");
+
+const failedLaterPage = harness(({ query, variables }, count) => variables.after && count === 1
+  ? new Response(null, { status: 503 }) : ok({ player: sectionPlayer(variables.id, query, variables) }));
+const moreAlerts = () => failedLaterPage.client.section("player-1", "alerts", "next-alert");
+await rejects(moreAlerts, 503, "a transient later-page failure is returned");
+await rejects(moreAlerts, 503, "ordinary later-page requests reuse the cached failure");
+await failedLaterPage.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+check((await moreAlerts()).nodes[0].id === "alert-2" && failedLaterPage.calls.length === 3,
+  "explicit refresh lets a later page recover before its cached error expires");
+
+let signalRequested, completeAlerts;
+const requested = new Promise(resolve => { signalRequested = resolve; });
+const responseReady = new Promise(resolve => { completeAlerts = resolve; });
+const inFlight = harness(async ({ query, variables }) => {
+  if (!variables.after) {
+    signalRequested();
+    await responseReady;
+  }
+  return ok({ player: sectionPlayer(variables.id, query, variables) });
+});
+const preloadedPage = await inFlight.client.section("player-1", "alerts", "next-alert");
+const loadingAlerts = inFlight.client.section("player-1", "alerts");
+await requested;
+const refreshingAlerts = inFlight.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+completeAlerts();
+await Promise.all([loadingAlerts, refreshingAlerts]);
+check(inFlight.calls.length === 2, "explicit refresh shares a pending upstream first page");
+check((await inFlight.client.section("player-1", "alerts", "next-alert")) !== preloadedPage && inFlight.calls.length === 3,
+  "a refresh shared with a pending first page still invalidates its later pages");
+
+for (const status of [200, 429]) {
+  let laterPageRequested, releaseLaterPage, laterPageCalls = 0;
+  const laterPageStarted = new Promise(resolve => { laterPageRequested = resolve; });
+  const pendingResponse = new Promise(resolve => { releaseLaterPage = resolve; });
+  const refreshing = harness(async ({ query, variables }) => {
+    if (variables.after && ++laterPageCalls === 1) {
+      laterPageRequested();
+      await pendingResponse;
+      if (status === 429) return new Response(null, { status });
+    }
+    return ok({ player: sectionPlayer(variables.id, query, variables) });
+  });
+  const more = () => refreshing.client.section("player-1", "alerts", "next-alert");
+  const oldRequest = more();
+  const oldResult = status === 429 ? rejects(() => oldRequest, 429, "the in-flight older request reports backoff") : oldRequest;
+  await laterPageStarted;
+  await refreshing.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+  refreshing.advance(1);
+  const firstReader = more(), secondReader = more();
+  const results = status === 429 ? Promise.all([
+    rejects(() => firstReader, 429, "the refreshed page honors the pending request's backoff"),
+    rejects(() => secondReader, 429, "concurrent readers observe the same provider backoff"),
+  ]) : Promise.all([firstReader, secondReader]);
+  check(laterPageCalls === 1, "refreshed readers do not start another request while the older page is pending");
+  releaseLaterPage();
+  const [firstResult, secondResult] = await results;
+  const previous = await oldResult;
+  if (status === 429) {
+    await rejects(more, 429, "provider backoff remains cached after refresh");
+    check(laterPageCalls === 1, "neither a refresh nor additional reads make a request during backoff");
+    refreshing.advance(30000);
+    check((await more()).nodes[0].id === "alert-2" && laterPageCalls === 2, "later pages retry when the provider backoff expires");
+  } else {
+    check(firstResult !== previous && firstResult === secondResult && laterPageCalls === 2,
+      "the older in-flight result does not repopulate the refreshed cache and new readers share one request");
+  }
+}
+
+for (const status of [503, 429]) {
+ const recovering = harness(({ query, variables }, count) => count === 1 ? new Response(null, { status })
+  : ok({ player: sectionPlayer(variables.id, query, variables) }));
+ await rejects(() => recovering.client.section("player-1", "extended"), status, "initial provider failure is returned");
+ await rejects(() => recovering.client.section("player-1", "extended"), status, "automatic reads reuse the cached failure");
+ check(recovering.calls.length === 1, "the normal error cache protects the provider");
+ const refreshDetails = () => recovering.client.section("player-1", "extended", null, "PRIMARY", null, true);
+ if (status === 429) {
+   await rejects(refreshDetails, 429, "explicit refresh respects OnSign rate-limit backoff");
+   check(recovering.calls.length === 1, "no provider request is made during the 429 backoff");
+   recovering.advance(30000);
+ }
+ check((await refreshDetails()).values.serialNumber === extended.serialNumber && recovering.calls.length === 2,
+   "an explicit retry can recover from a cached error when the provider is available");
+}
+const discoveryRecovery = harness(({ query, variables }) => ok({ player: sectionPlayer(variables.id, query, variables) }), (_, count) =>
+  count === 1 ? new Response(null, { status: 503 }) : organizations([{ id: "sephora-org", name: "Sephora" }]));
+await rejects(() => discoveryRecovery.client.section("player-1", "alerts"), 503, "section reports a transient discovery failure");
+await discoveryRecovery.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+await discoveryRecovery.client.section("player-1", "alerts", null, "PRIMARY", null, true);
+check(discoveryRecovery.organizationCalls.length === 2 && discoveryRecovery.calls.length === 2,
+  "manual refresh retries failed discovery and reuses it after recovery");
 const groupContent = await expanded.client.section("player-1", "content", null, "PRIMARY", "group-1");
 check(groupContent.nodes.length === 1 && expanded.calls.at(-2).query.includes("PlayerMembership"), "group content validates linked-player membership before querying the group");
 await rejects(() => expanded.client.section("player-1", "content", null, "PRIMARY", "foreign-group"), 404, "unrelated groups cannot expose their content");

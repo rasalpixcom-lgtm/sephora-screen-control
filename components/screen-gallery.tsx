@@ -2,6 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element -- Private authenticated photos and local file previews bypass the image optimizer. */
 import { useCallback, useEffect, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { useRouter } from "next/navigation";
 import { clientFetch } from "@/lib/client-fetch";
 import { screenPhotoLimit, screenPhotoTypes } from "@/lib/screen-photo-shared";
@@ -26,10 +27,7 @@ export default function ScreenGallery({ screenId, onLeaveGuard }: { screenId: st
     setEditing(null); setFile(null); setRemove(false); setError(""); return true;
   }, [dirty, saving]);
   useEffect(() => { onLeaveGuard(leave); return () => onLeaveGuard(null); }, [leave, onLeaveGuard]);
-  useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => { if (dirty || saving) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", warn); return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty, saving]);
+  useUnsavedWork(dirty, saving);
   useEffect(() => {
     let active = true;
     void (async () => {

@@ -42,9 +42,9 @@ try {
   const screenId = crypto.randomUUID();
   await pool.query("INSERT INTO entities (id,type,name,is_demo,created_at) VALUES ($1,'screen','Olaya Towers Cash Counter 1999 x 800',0,$2)", [screenId, new Date().toISOString()]);
   const route = "/api/survey-import", base = { screenId, text };
-  const getPreview = async (copy = text) => { const response = await call(route, { screenId, text: copy }, cookie); const data = await response.json(); assert.ok(response.ok, JSON.stringify(data)); return data.preview; };
-  const saveBody = (preview, copy = text, selected = preview.rows.map(row => row.id)) => ({ screenId, text: copy, fingerprint: preview.fingerprint, selected, confirmScreen: true, confirmType: true, confirmWarnings: true });
-  const record = async section => (await pool.query("SELECT fields FROM screen_hardware_sections WHERE screen_id=$1 AND section=$2", [screenId, section])).rows[0]?.fields;
+  const getPreview = async (copy = text, targetId = screenId) => { const response = await call(route, { screenId: targetId, text: copy }, cookie); const data = await response.json(); assert.ok(response.ok, JSON.stringify(data)); return data.preview; };
+  const saveBody = (preview, copy = text, selected = preview.rows.map(row => row.id)) => ({ screenId: preview.screenId, text: copy, fingerprint: preview.fingerprint, selected, confirmScreen: true, confirmType: true, confirmWarnings: true });
+  const record = async (section, targetId = screenId) => (await pool.query("SELECT fields FROM screen_hardware_sections WHERE screen_id=$1 AND section=$2", [targetId, section])).rows[0]?.fields;
   check((await call(route, base)).status === 401 && (await call(route, base, controller)).status === 403, "preview requires Admin access");
   check((await call(route, base, cookie, "POST", "https://attacker.test")).status === 403, "cross-origin preview blocked");
   check((await call(route, { ...base, screenId: "missing" }, cookie)).status === 404, "unknown target screen rejected");
@@ -63,6 +63,24 @@ try {
   check((await pool.query("SELECT fields FROM screen_ppm_inspections WHERE screen_id=$1", [screenId])).rows[0].fields.network_cables === "Fail", "PPM results are saved without rewriting conflicting technician answers");
   check((await call(route, saveBody(preview), cookie, "PUT")).status === 409, "a used preview cannot be replayed");
   check((await getPreview()).rows.length === 0, "reimporting identical fields produces no differences");
+  const ledPlaybackScreen = crypto.randomUUID();
+  const ledPlaybackName = "Checkout LED 1632 x 768";
+  await pool.query("INSERT INTO entities (id,type,name,screen_type,is_demo,created_at) VALUES ($1,'screen',$2,'LED',0,now())", [ledPlaybackScreen, ledPlaybackName]);
+  const physicalResolution = "2000 × 800";
+  check((await call("/api/screen-hardware", { screenId: ledPlaybackScreen, section: "ledDisplay", version: null, fields: { resolution: physicalResolution } }, cookie, "PUT")).ok,
+    "separate LED playback fixture has a saved physical resolution");
+  const ledPlaybackCopy = ledPlaybackName + "\nSCREEN TYPE\nScreen type: LED\nLED DISPLAY\nScreen resolution (px): 2304 × 1080\nPlayback resolution (px): 1632x768";
+  const ledPlaybackPreview = await getPreview(ledPlaybackCopy, ledPlaybackScreen);
+  check(ledPlaybackPreview.rows.find(row => row.id === "ledDisplay.resolution")?.selected === false && ledPlaybackPreview.warnings.length === 0,
+    "LED playback preview omits the warning for the unselected physical resolution");
+  const selectLedResolution = saveBody(ledPlaybackPreview, ledPlaybackCopy, ["ledDisplay.resolution", "ledDisplay.playback_resolution"]);
+  check((await call(route, { ...selectLedResolution, acknowledgedWarnings: [] }, cookie, "PUT")).status === 409,
+    "selecting the mismatching LED physical resolution requires acknowledging its warning");
+  const selectLedPlayback = saveBody(ledPlaybackPreview, ledPlaybackCopy, ["ledDisplay.playback_resolution"]);
+  const ledPlaybackSaved = await call(route, { ...selectLedPlayback, confirmWarnings: false, acknowledgedWarnings: [] }, cookie, "PUT");
+  const ledPlaybackHardware = await record("ledDisplay", ledPlaybackScreen);
+  check(ledPlaybackSaved.ok && ledPlaybackHardware.resolution === physicalResolution && ledPlaybackHardware.playback_resolution === "1632 × 768",
+    "saving only LED playback preserves the physical resolution and needs no mismatch acknowledgment");
   const replacement = text.replace("Pixel pitch (mm): 2.5", "Pixel pitch (mm): 3").replace("Installed by: Pixcom", "Installed by: New installer");
   let replacePreview = await getPreview(replacement);
   check(replacePreview.rows.filter(row => row.current).every(row => !row.selected), "existing different values are not selected by default");
@@ -120,6 +138,81 @@ try {
   check((await call(route, { ...subsetSave, confirmWarnings: false, acknowledgedWarnings }, cookie, "PUT")).status === 400, "the matching warning still requires explicit acknowledgment");
   check((await call(route, { ...subsetSave, acknowledgedWarnings }, cookie, "PUT")).ok, "explicitly acknowledging the current PPM conflict allows the selected import");
   assert.deepEqual(await readSubsetPpm(), { ...storedPpm, overallStatus: "Pass" });
+
+  const lcdTargetId = crypto.randomUUID();
+  const lcdTargetName = "LCD fixture 1280x720";
+  await pool.query("INSERT INTO entities (id,type,name,screen_type,created_at) VALUES ($1,'screen',$2,'LCD',$3)",
+    [lcdTargetId, lcdTargetName, new Date().toISOString()]);
+  const lcdHeader = "\nSCREEN TYPE\nScreen type: LCD\nLCD TV\n";
+  const conflictingCopy = "LCD fixture 1920x1080" + lcdHeader + "LCD TV model: Test LCD\nPlayback resolution (px): 1920x1080";
+  const conflictingLcdPreview = await getPreview(conflictingCopy, lcdTargetId);
+  const isLcdWarning = warning => warning.includes("LCD playback resolution");
+  const lcdWarning = conflictingLcdPreview.warnings.find(isLcdWarning);
+  check(conflictingLcdPreview.rows.find(row => row.id === "lcd.resolution")?.selected && /1920 × 1080 px.*selected screen name/.test(lcdWarning),
+    "LCD preview compares selected playback resolution with the actual target name even when the copied name matches the incoming resolution");
+  const readLcd = async () => (await pool.query("SELECT fields FROM screen_hardware_sections WHERE screen_id=$1 AND section='lcd'", [lcdTargetId])).rows[0]?.fields;
+  const modelOnly = saveBody(conflictingLcdPreview, conflictingCopy, ["lcd.tv_model"]);
+  check((await call(route, { ...modelOnly, acknowledgedWarnings: conflictingLcdPreview.warnings }, cookie, "PUT")).status === 409,
+    "deselecting playback resolution invalidates acknowledgment of a warning that no longer applies");
+  const nameOnlyWarnings = conflictingLcdPreview.warnings.filter(warning => !isLcdWarning(warning));
+  check((await call(route, { ...modelOnly, acknowledgedWarnings: nameOnlyWarnings }, cookie, "PUT")).ok
+    && (await readLcd()).tv_model === "Test LCD" && !Object.hasOwn(await readLcd(), "resolution"),
+  "deselecting an unsaved LCD resolution removes its warning and saves the remaining selection");
+
+  const matchingCopy = lcdTargetName + lcdHeader + "Playback resolution (px): 1280x720";
+  const matchingLcdPreview = await getPreview(matchingCopy, lcdTargetId);
+  check(!matchingLcdPreview.warnings.length && (await call(route, saveBody(matchingLcdPreview, matchingCopy), cookie, "PUT")).ok,
+    "an LCD resolution matching the target can be imported without a resolution warning");
+  const replacementLcdPreview = await getPreview(conflictingCopy, lcdTargetId);
+  check(!replacementLcdPreview.rows.find(row => row.id === "lcd.resolution")?.selected && !replacementLcdPreview.warnings.some(isLcdWarning),
+    "an unselected LCD replacement leaves the matching stored resolution in the default preview");
+  const replaceLcd = saveBody(replacementLcdPreview, conflictingCopy, ["lcd.resolution"]);
+  check((await call(route, replaceLcd, cookie, "PUT")).status === 409
+    && (await call(route, { ...replaceLcd, acknowledgedWarnings: nameOnlyWarnings }, cookie, "PUT")).status === 409
+    && (await readLcd()).resolution === "1280 × 720",
+  "selecting a conflicting replacement requires a fresh acknowledgment and preserves data on rejection");
+  check((await call(route, { ...replaceLcd, acknowledgedWarnings: conflictingLcdPreview.warnings }, cookie, "PUT")).ok
+    && (await readLcd()).resolution === "1920 × 1080",
+  "acknowledging the selected LCD conflict saves its normalized resolution");
+  const legacyLcdCopy = lcdTargetName + lcdHeader + "Manufactured by: Example";
+  const legacyLcdPreview = await getPreview(legacyLcdCopy, lcdTargetId);
+  check(legacyLcdPreview.warnings.length === 1 && legacyLcdPreview.warnings[0] === lcdWarning
+    && (await call(route, saveBody(legacyLcdPreview, legacyLcdCopy), cookie, "PUT")).ok && (await readLcd()).resolution === "1920 × 1080",
+  "a legacy survey without a resolution warns about the retained conflicting value and supports boolean acknowledgment of the preview");
+
+  const wallTargetId = crypto.randomUUID();
+  const wallTargetName = "Wall fixture 3840x2160";
+  await pool.query("INSERT INTO entities (id,type,name,screen_type,created_at) VALUES ($1,'screen',$2,'Video Wall',$3)",
+    [wallTargetId, wallTargetName, new Date().toISOString()]);
+  const wallHeader = "\nSCREEN TYPE\nScreen type: Video Wall\nVIDEO WALL\n";
+  const wallPlaybackCopy = "Wall fixture 5760x2160" + wallHeader + "Resolution per display (px): 1920x1080\nWall playback resolution (px): 5760x2160";
+  const wallPlaybackPreview = await getPreview(wallPlaybackCopy, wallTargetId);
+  const wallPlaybackWarning = wallPlaybackPreview.warnings.find(warning => warning.includes("wall playback resolution"));
+  check(wallPlaybackPreview.rows.find(row => row.id === "video_wall.playback_resolution")?.selected
+    && /5760 × 2160 px.*selected screen name/.test(wallPlaybackWarning),
+  "Video Wall preview checks the selected wall playback resolution against the actual target name");
+  const readWall = async () => (await pool.query("SELECT fields FROM screen_hardware_sections WHERE screen_id=$1 AND section='video_wall'", [wallTargetId])).rows[0]?.fields;
+  const perDisplayOnly = saveBody(wallPlaybackPreview, wallPlaybackCopy, ["video_wall.resolution"]);
+  const wallNameWarnings = wallPlaybackPreview.warnings.filter(warning => warning !== wallPlaybackWarning);
+  check((await call(route, { ...perDisplayOnly, acknowledgedWarnings: wallPlaybackPreview.warnings }, cookie, "PUT")).status === 409,
+    "deselecting wall playback requires acknowledgment of the updated warnings");
+  check((await call(route, { ...perDisplayOnly, acknowledgedWarnings: wallNameWarnings }, cookie, "PUT")).ok
+    && (await readWall()).resolution === "1920 × 1080" && !Object.hasOwn(await readWall(), "playback_resolution"),
+  "saving per-display resolution alone does not require acknowledging a wall playback warning");
+  const playbackOnlyPreview = await getPreview(wallPlaybackCopy, wallTargetId);
+  const playbackOnly = saveBody(playbackOnlyPreview, wallPlaybackCopy, ["video_wall.playback_resolution"]);
+  check((await call(route, { ...playbackOnly, acknowledgedWarnings: wallNameWarnings }, cookie, "PUT")).status === 409,
+    "saving the conflicting wall playback resolution requires acknowledgment of that warning");
+  check((await call(route, { ...playbackOnly, acknowledgedWarnings: playbackOnlyPreview.warnings }, cookie, "PUT")).ok
+    && (await readWall()).playback_resolution === "5760 × 2160" && (await readWall()).resolution === "1920 × 1080",
+  "saving acknowledged wall playback preserves the independent per-display resolution");
+  const legacyWallCopy = wallTargetName + wallHeader + "Resolution per display (px): 2560x1440";
+  const legacyWallPreview = await getPreview(legacyWallCopy, wallTargetId);
+  check(legacyWallPreview.warnings.length === 1 && legacyWallPreview.warnings[0] === wallPlaybackWarning
+    && (await call(route, saveBody(legacyWallPreview, legacyWallCopy), cookie, "PUT")).ok
+    && (await readWall()).resolution === "2560 × 1440" && (await readWall()).playback_resolution === "5760 × 2160",
+  "a legacy survey can update per-display resolution and still warns about the retained wall playback value");
+
   const missing = await getPreview(rollbackCopy);
   await pool.query("DELETE FROM entities WHERE id=$1", [screenId]);
   check((await call(route, saveBody(missing, rollbackCopy), cookie, "PUT")).status === 404, "deleted screen cannot receive a stale import");

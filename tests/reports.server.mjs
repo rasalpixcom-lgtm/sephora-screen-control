@@ -6,33 +6,40 @@ import fsPromises from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const root=process.cwd(), databaseName="sephora_reports_test_"+crypto.randomBytes(8).toString("hex");
 const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname="/postgres";
 const adminPool=new pg.Pool({connectionString:adminUrl.toString()});
-await adminPool.query('CREATE DATABASE "'+databaseName+'"');
 const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname="/"+databaseName;
 const pool=new pg.Pool({connectionString:testUrl.toString()});
-await migrate(pool); await migrate(pool);
-process.env.DATABASE_URL=testUrl.toString(); process.env.DATABASE_SSL="false";
 const bundlePath=new URL("../.server-runtime/reports-test.cjs",import.meta.url);
-await fsPromises.mkdir(new URL("../.server-runtime/",import.meta.url),{recursive:true});
-await build({stdin:{contents:'export * from "./lib/preview-incidents"; export * from "./lib/preview-report"; export { getPool } from "./lib/database";',resolveDir:root,loader:"ts"},outfile:fileURLToPath(bundlePath),platform:"node",format:"cjs",bundle:true,external:["pg"]});
-const reportLib=createRequire(import.meta.url)(fileURLToPath(bundlePath));
 let checks=0; const check=(condition,name)=>{assert.ok(condition,name);checks++;console.log("PASS "+name);};
 const now=Date.now();
 const ids={country:"country",region:"region",location:"location",persist:"persist",old:"old",young:"young",older:"older"};
 const tokenFor=id=>"report-token-"+id;
 const liveUrl=id=>"https://app.onsign.tv/embed/"+tokenFor(id);
 async function addEntity(id,type,name,parentId=null,url=null){await pool.query("INSERT INTO entities (id,type,name,parent_id,live_url,is_demo,created_at) VALUES ($1,$2,$3,$4,$5,0,$6)",[id,type,name,parentId,url,new Date(now).toISOString()]);}
-let server, media,logs="";
+let server, media, reportLib, created=false, logs="";
+const failures=[];
+async function cleanup(message, action) {
+  try { await action(); }
+  catch (cause) { failures.push(new Error(message,{cause})); }
+}
 try {
+  await adminPool.query('CREATE DATABASE "'+databaseName+'"'); created=true;
+  await migrate(pool); await migrate(pool);
+  process.env.DATABASE_URL=testUrl.toString(); process.env.DATABASE_SSL="false";
+  await fsPromises.mkdir(new URL("../.server-runtime/",import.meta.url),{recursive:true});
+  await build({stdin:{contents:'export * from "./lib/preview-incidents"; export * from "./lib/preview-report"; export { getPool } from "./lib/database";',resolveDir:root,loader:"ts"},outfile:fileURLToPath(bundlePath),platform:"node",format:"cjs",bundle:true,external:["pg"]});
+  reportLib=createRequire(import.meta.url)(fileURLToPath(bundlePath));
   const migrationCount = fs.readdirSync("db/postgres-migrations").filter(name => name.endsWith(".sql")).length;
   check((await pool.query("SELECT COUNT(*)::integer AS count FROM server_migrations")).rows[0].count===migrationCount,"migration is idempotent and records every current schema");
   const shortNameMigration = fs.readFileSync("db/postgres-migrations/0005_country_short_names.sql","utf8").replace(/\r\n/g,"\n");
@@ -248,11 +255,28 @@ try {
     check(fs.existsSync(resume),"browser verification completed before the fixture timeout");
     fs.rmSync(fixture,{force:true}); fs.rmSync(resume,{force:true});
   }
-  console.log(`\n${checks} preview report integration checks passed on isolated PostgreSQL.`);
-} catch(error){console.error(logs.slice(-4000));throw error;} finally {
-  fs.rmSync(path.join(root,".server-runtime","reports-browser-fixture.json"),{force:true}); fs.rmSync(path.join(root,".server-runtime","reports-browser-resume"),{force:true});
-  if(server){server.kill();if(server.exitCode===null)await new Promise(resolve=>server.once("exit",resolve));}
-  await media?.dispose();
-  await reportLib.getPool?.().end().catch(()=>{}); await fsPromises.unlink(bundlePath).catch(()=>{}); await pool.end();
-  await adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)'); await adminPool.end();
+} catch(error){
+  console.error(logs.slice(-4000));
+  failures.push(error);
 }
+
+if (server && server.exitCode===null && server.signalCode===null) {
+  await cleanup("Could not stop the Reports test server.",async()=>{
+    const exit=once(server,"exit");
+    server.kill();
+    await exit;
+  });
+}
+await cleanup("Could not dispose of the Reports media fixture.",()=>media?.dispose());
+for (const file of ["reports-browser-fixture.json","reports-browser-resume"]) {
+  await cleanup(`Could not remove ${file}.`,()=>fsPromises.rm(path.join(root,".server-runtime",file),{force:true}));
+}
+await cleanup("Could not remove the Reports test bundle.",()=>fsPromises.rm(bundlePath,{force:true}));
+if (reportLib) await cleanup("Could not close the Reports application pool.",()=>closeTestPool(reportLib.getPool()));
+await cleanup("Could not close the Reports fixture pool.",()=>closeTestPool(pool));
+if (created) await cleanup("Could not drop the Reports test database.",()=>adminPool.query('DROP DATABASE "'+databaseName+'" WITH (FORCE)'));
+await cleanup("Could not close the Reports administration pool.",()=>closeTestPool(adminPool));
+
+if (failures.length>1) throw new AggregateError(failures,"Preview report integration and cleanup failed.");
+if (failures.length===1) throw failures[0];
+console.log(`\n${checks} preview report integration checks passed on isolated PostgreSQL.`);

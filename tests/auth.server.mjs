@@ -298,12 +298,19 @@ try {
   check(ledSave.status === 200 && savedLed.fields.installation_date === "2024-02-29" && savedLed.fields.module_type === "SMD" && savedLed.fields.module_batch === "Batch-001" && savedLed.fields.installed_by === "Installer", "LED installation and module details save through the real API");
   const rereadLed = (await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.ledDisplay;
   check(rereadLed.fields.width_mm === "5750.25" && rereadLed.fields.height_mm === "2000" && rereadLed.fields.total_sqm === "11.6" && rereadLed.fields.totalSqm === undefined && rereadLed.fields.dimensions === undefined && rereadLed.fields.assetId === retainedHardware.assetId, "manual LED measurements survive reload without deriving size from resolution and pitch");
-  for (const change of [{ installation_date: "2023-02-29" }, { module_type: "Other" }, { width_mm: "-1" }, { height_mm: "NaN" }, { total_sqm: "1e3" }]) check((await hardwareWrite({ ...ledFields, ...change }, savedLed.version)).status === 400, "invalid LED survey values are rejected: " + JSON.stringify(change));
+  for (const change of [{ installation_date: "2023-02-29" }, { module_type: "Other" }, { width_mm: "-1" }, { height_mm: "NaN" }, { total_sqm: "1e3" }, { playback_resolution: "1920x0" }]) check((await hardwareWrite({ ...ledFields, ...change }, savedLed.version)).status === 400, "invalid LED survey values are rejected: " + JSON.stringify(change));
   check((await hardwareWrite(ledFields, initialVersion)).status === 409, "stale LED edits cannot overwrite newer survey values");
-  const zeroSave = await hardwareWrite({ ...ledFields, width_mm: "0", height_mm: "0.5", total_sqm: "0", module_type: "RGB" }, savedLed.version);
+  const zeroSave = await hardwareWrite({ ...ledFields, playback_resolution: "1920*1080", width_mm: "0", height_mm: "0.5", total_sqm: "0", module_type: "RGB" }, savedLed.version);
   const zeroLed = (await zeroSave.json()).record;
   check(zeroSave.status === 200 && zeroLed.fields.width_mm === "0" && zeroLed.fields.total_sqm === "0" && zeroLed.fields.totalSqm === undefined, "LED zero and decimal measurements are preserved without automatic calculations");
-  const clearedSave = await hardwareWrite({ ...retainedHardware, installation_date: "", installed_by: "", module_type: "", module_batch: "", width_mm: "", height_mm: "", total_sqm: "" }, zeroLed.version);
+  const ledPlayback = (await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.ledDisplay;
+  check(zeroLed.fields.playback_resolution === "1920 × 1080" && ledPlayback.fields.playback_resolution === "1920 × 1080" && ledPlayback.fields.resolution === "2300 × 800",
+    "LED playback resolution saves and reloads independently from the existing screen resolution");
+  const ledPlaybackClear = await hardwareWrite({ ...ledPlayback.fields, playback_resolution: "" }, ledPlayback.version);
+  const clearedLedPlayback = (await ledPlaybackClear.json()).record;
+  check(ledPlaybackClear.ok && !Object.hasOwn(clearedLedPlayback.fields, "playback_resolution") && clearedLedPlayback.fields.resolution === "2300 × 800" && clearedLedPlayback.fields.pixelPitch === "2.5" && clearedLedPlayback.fields.height_mm === "0.5",
+    "clearing LED playback resolution preserves screen resolution, pitch, and physical measurements");
+  const clearedSave = await hardwareWrite({ ...retainedHardware, installation_date: "", installed_by: "", module_type: "", module_batch: "", width_mm: "", height_mm: "", total_sqm: "" }, clearedLedPlayback.version);
   const clearedLed = (await clearedSave.json()).record;
   check(clearedSave.status === 200 && JSON.stringify(clearedLed.fields) === JSON.stringify(retainedHardware), "optional LED survey fields can be cleared while retaining existing asset details");
   const controllerWrite = (fields, version, session = admin.cookie, originHeader = origin) => fetch(origin + "/api/screen-hardware", { method: "PUT", headers: { Origin: originHeader, "Content-Type": "application/json", Cookie: session }, body: JSON.stringify({ screenId: screen.id, section: "ledController", fields, version }) });
@@ -372,16 +379,22 @@ try {
   check(lcdPlayerSave.ok && lcdPlayer.fields.connectivity === "LAN" && lcdPlayer.fields.labelled === "No", "LCD media player details can be edited");
   check((await playerWrite(legacyPlayer, clearedPlayer.version)).status === 409, "LCD media player stale edits are rejected");
   check((await playerWrite({ ...playerFields, connectivity: "invalid" }, lcdPlayer.version)).status === 400, "LCD media player validation remains enforced");
-  for (const change of [{ tv_size: "-1" }, { tv_size: "55 inches" }, { tv_size: 55 }, { manufactured_by: "x".repeat(201) }]) check((await lcdWrite({ ...lcdFields, ...change }, savedLcd.version)).status === 400, "invalid LCD values are rejected: " + JSON.stringify(change));
+  for (const change of [{ tv_size: "-1" }, { tv_size: "55 inches" }, { tv_size: 55 }, { manufactured_by: "x".repeat(201) }, { resolution: "1920x0" }]) check((await lcdWrite({ ...lcdFields, ...change }, savedLcd.version)).status === 400, "invalid LCD values are rejected: " + JSON.stringify(change));
   check((await lcdWrite(lcdFields, null)).status === 409, "stale LCD creation cannot replace saved details");
-  const lcdZeroSave = await lcdWrite({ ...lcdFields, tv_size: "0" }, savedLcd.version);
+  const lcdZeroSave = await lcdWrite({ ...lcdFields, tv_size: "0", resolution: "1920*1080" }, savedLcd.version);
   const zeroLcd = (await lcdZeroSave.json()).record;
-  check(lcdZeroSave.status === 200 && zeroLcd.fields.tv_size === "0", "LCD size preserves an explicit zero");
+  check(lcdZeroSave.ok && zeroLcd.fields.tv_size === "0" && zeroLcd.fields.resolution === "1920 × 1080", "LCD size preserves an explicit zero and playback resolution is normalized through the API");
   check((await lcdWrite(lcdFields, savedLcd.version)).status === 409, "stale LCD edits cannot overwrite newer details");
   await editScreen({ screenType: "LED" });
   check((await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.lcd === undefined && (await db.prepare("SELECT fields FROM screen_hardware_sections WHERE screen_id=? AND section='lcd'").bind(screen.id).first()).fields.tv_model === lcdFields.tv_model, "changing screen type hides and retains saved LCD records");
   await editScreen({ screenType: "LCD" });
-  const lcdClear = await lcdWrite({ tv_model: "", tv_size: "", manufactured_by: "", installed_by: "" }, zeroLcd.version);
+  const lcdRestored = (await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.lcd;
+  check(lcdRestored.fields.resolution === "1920 × 1080", "saved LCD playback resolution reloads after switching back to LCD");
+  const lcdResolutionClear = await lcdWrite({ ...lcdRestored.fields, resolution: "" }, lcdRestored.version);
+  const clearedResolutionLcd = (await lcdResolutionClear.json()).record;
+  check(lcdResolutionClear.ok && !Object.hasOwn(clearedResolutionLcd.fields, "resolution") && clearedResolutionLcd.fields.tv_model === lcdFields.tv_model,
+    "LCD playback resolution can be cleared without erasing existing hardware details");
+  const lcdClear = await lcdWrite({ tv_model: "", tv_size: "", manufactured_by: "", installed_by: "" }, clearedResolutionLcd.version);
   check(lcdClear.status === 200 && Object.keys((await lcdClear.json()).record.fields).length === 0, "optional LCD fields can all be cleared");
   await editScreen({ screenType: null });
   const wallWrite = (fields, version, session = admin.cookie) => fetch(origin + "/api/screen-hardware", { method: "PUT", headers: { Origin: origin, "Content-Type": "application/json", Cookie: session }, body: JSON.stringify({ screenId: screen.id, section: "video_wall", fields, version }) });
@@ -392,7 +405,7 @@ try {
   check((await editScreen({ screenType: "Video Wall" })).status === 200, "screen can be marked as Video Wall");
   const wallSave = await wallWrite(wallFields, null);
   const savedWall = (await wallSave.json()).record;
-  check(wallSave.status === 200 && savedWall.fields.resolution === "1920 × 1080" && Object.entries(wallFields).filter(([key]) => key !== "resolution").every(([key, value]) => savedWall.fields[key] === value), "all nine Video Wall fields save with per-display resolution");
+  check(wallSave.status === 200 && savedWall.fields.resolution === "1920 × 1080" && !Object.hasOwn(savedWall.fields, "playback_resolution") && Object.entries(wallFields).filter(([key]) => key !== "resolution").every(([key, value]) => savedWall.fields[key] === value), "existing Video Wall details save without a wall playback resolution");
   const wallReload = await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json();
   check(wallReload.sections.video_wall.fields.total_width_mm === "3650.25" && wallReload.sections.video_wall.fields.resolution === "1920 × 1080" && Object.keys(wallReload.sections).length === 2 && wallReload.sections.mediaPlayer.fields.connectivity === "LAN", "Video Wall and media player fields reload without exposing unrelated sections");
   check((await lcdWrite(lcdFields, zeroLcd.version)).status === 400 && (await hardwareWrite(retainedHardware, clearedLed.version)).status === 400, "Video Wall screens reject LCD and LED writes");
@@ -402,16 +415,22 @@ try {
   check((await playerWrite(playerFields, lcdPlayer.version)).status === 409, "Video Wall media player stale edits are rejected");
   const wallPlayerReload = await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json();
   check(wallPlayerReload.sections.mediaPlayer.fields.connectivity === "Wi-Fi" && wallPlayerReload.sections.video_wall.fields.display_qty === "6", "Video Wall media player reload preserves display details");
-  for (const change of [{ display_qty: "-1" }, { screen_size: "NaN" }, { total_width_mm: "1e3" }, { total_height_mm: -1 }, { resolution: "0x1080" }, { resolution: "1920x1080x2" }, { layout: "x".repeat(201) }]) check((await wallWrite({ ...wallFields, ...change }, savedWall.version)).status === 400, "invalid Video Wall value rejected: " + Object.keys(change)[0]);
+  for (const change of [{ display_qty: "-1" }, { screen_size: "NaN" }, { total_width_mm: "1e3" }, { total_height_mm: -1 }, { resolution: "0x1080" }, { resolution: "1920x1080x2" }, { playback_resolution: "5760x0" }, { layout: "x".repeat(201) }]) check((await wallWrite({ ...wallFields, ...change }, savedWall.version)).status === 400, "invalid Video Wall value rejected: " + Object.keys(change)[0]);
   check((await wallWrite(wallFields, null)).status === 409, "stale Video Wall creation cannot overwrite existing details");
-  const wallEdit = await wallWrite({ ...wallFields, display_qty: "0", screen_size: "0.5", total_width_mm: "0", total_height_mm: "1370.5", layout: "Custom arrangement" }, savedWall.version);
+  const wallEdit = await wallWrite({ ...wallFields, playback_resolution: "5760*2160", display_qty: "0", screen_size: "0.5", total_width_mm: "0", total_height_mm: "1370.5", layout: "Custom arrangement" }, savedWall.version);
   const editedWall = (await wallEdit.json()).record;
   check(wallEdit.status === 200 && editedWall.fields.display_qty === "0" && editedWall.fields.total_width_mm === "0" && editedWall.fields.screen_size === "0.5" && editedWall.fields.layout === "Custom arrangement", "Video Wall zero/decimal values and custom layouts can be saved");
   check((await wallWrite(wallFields, savedWall.version)).status === 409, "stale Video Wall edits cannot overwrite newer details");
   await editScreen({ screenType: "LCD" });
   check((await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.video_wall === undefined && (await db.prepare("SELECT fields FROM screen_hardware_sections WHERE screen_id=? AND section='video_wall'").bind(screen.id).first()).fields.tv_model === wallFields.tv_model, "changing type hides and retains Video Wall records");
   await editScreen({ screenType: "Video Wall" });
-  const wallClear = await wallWrite(Object.fromEntries(Object.keys(wallFields).map(key => [key, ""])), editedWall.version);
+  const wallRestored = (await (await request("/api/screen-hardware?screenId=" + screen.id, undefined, admin.cookie)).json()).sections.video_wall;
+  check(wallRestored.fields.playback_resolution === "5760 × 2160" && wallRestored.fields.resolution === "1920 × 1080", "wall playback resolution is saved independently of the per-display resolution and reloads after a type change");
+  const wallPlaybackClear = await wallWrite({ ...wallRestored.fields, playback_resolution: "" }, wallRestored.version);
+  const clearedWallPlayback = (await wallPlaybackClear.json()).record;
+  check(wallPlaybackClear.ok && !Object.hasOwn(clearedWallPlayback.fields, "playback_resolution") && clearedWallPlayback.fields.resolution === "1920 × 1080" && clearedWallPlayback.fields.tv_model === wallFields.tv_model,
+    "clearing wall playback resolution preserves the per-display resolution and other Video Wall details");
+  const wallClear = await wallWrite(Object.fromEntries(Object.keys(wallFields).map(key => [key, ""])), clearedWallPlayback.version);
   check(wallClear.status === 200 && Object.keys((await wallClear.json()).record.fields).length === 0, "all optional Video Wall details can be cleared");
   await editScreen({ screenType: null });
   await pool.query("UPDATE server_migrations SET name='0018_video_wall_health_fixture.sql' WHERE name='0018_video_wall_hardware.sql'");

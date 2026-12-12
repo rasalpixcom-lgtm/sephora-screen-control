@@ -32,6 +32,11 @@ export function whatsAppDocumentCaption(message:WhatsAppMessage){
   const count=message.kind==="test"?"":` - ${message.rows.length} ${message.rows.length===1?"screen":"screens"}`;
   return `*${activeClientName()} Screen Control*\n${title}${count}\nGenerated ${time(message.generatedAt.toISOString())} GST (UTC+4)\n${message.kind==="test"?"Sample PDF attached. No real outage is reported.":"Full screen details are in the attached PDF."}`;
 }
+function failedToConnect(cause: unknown): boolean {
+  const { code, syscall } = (cause as NodeJS.ErrnoException | null) ?? {};
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(code ?? "")
+    || (syscall === "connect" && ["ENETUNREACH", "EHOSTUNREACH", "ETIMEDOUT"].includes(code ?? ""));
+}
 export async function sendWhatsAppMessage(message:WhatsAppMessage):Promise<{providerId:string|null}>{
   const credentials=clientIntegrations().whatsapp, sender=whatsAppSender(credentials);if(!sender.configured||!sender.instance)throw new WhatsAppSendError("configuration");
   const override=process.env.ULTRAMSG_TEST_ORIGIN;
@@ -56,10 +61,12 @@ export async function sendWhatsAppMessage(message:WhatsAppMessage):Promise<{prov
   const body=new URLSearchParams({token:credentials!.token!.trim(),to:message.recipient,...fields,priority:"1",referenceId:message.referenceId});
   let response:Response;
   try{response=await fetch(`${origin}/${sender.instance}/messages/${endpoint}`,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body,redirect:"error",signal:AbortSignal.timeout(endpoint==="document"?30000:10000)});}
-  catch(cause){
-    const code=(cause as {cause?:{code?:string}})?.cause?.code;
-    // A connection timeout happens before the HTTP request. A general request timeout may follow acceptance.
-    const connectionFailed=["ECONNREFUSED","ENOTFOUND","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT"].includes(code||"");
+  catch(error){
+    const cause = (error as Error | null)?.cause;
+    // Node can group failed connections to multiple addresses. Retry only when every attempt failed before sending.
+    const connectionFailed = cause instanceof AggregateError
+      ? cause.errors.length > 0 && cause.errors.every(failedToConnect)
+      : failedToConnect(cause);
     throw new WhatsAppSendError(connectionFailed?"connection":"uncertain",!connectionFailed);
   }
   if(!response.ok){await response.body?.cancel().catch(()=>{});throw new WhatsAppSendError(response.status>=500?"uncertain":"rejected",response.status>=500);}

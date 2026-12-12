@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { ArrowLeft, Check, Download, FileText, Film, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { clientFetch } from "@/lib/client-fetch";
@@ -40,8 +41,9 @@ function draftFrom(request: ContentRequest): Draft {
   return { id: request.id, version: request.version, campaignName: request.campaignName, folderId: request.folderId, playbackStart: request.playbackStart, playbackEnd: request.playbackEnd, mode: request.mode, notes: request.notes,
     targets: request.targets.map(target => ({ screenId: target.screen.id, assetId: target.assetId })) };
 }
-function writeWasSaved(request: ContentRequest, draft: Draft, action: "save" | "submit") {
+function writeWasSaved(request: ContentRequest, draft: Draft, action: "save" | "submit", fingerprint: string | null) {
   if (request.id !== draft.id || request.version === draft.version) return false;
+  if (action === "submit" && request.assignmentFingerprint !== fingerprint) return false;
   const persisted = action === "save"
     ? request.editable && (request.status === "draft" ? draftFrom(request) : request.correctionDraft)
     : request.status !== "draft" && request.status !== "changes_requested" && draftFrom(request);
@@ -91,7 +93,8 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const [reassignment, setReassignment] = useState<{ version: string; uploaders: ContentRequestAssignee[] } | null>(null);
   const [assigneeId, setAssigneeId] = useState("");
   const pending = useRef(false), draftForm = useRef<HTMLFormElement>(null);
-  const refresh = useRef<AbortController | null>(null), loadRequest = useRef<AbortController | null>(null);
+  const refresh = useRef<AbortController | null>(null);
+  const loadRequest = useRef<{ controller: AbortController; purpose: "list" | "edit" } | null>(null);
   const canEditReviewNote = Boolean(admin && saved && !saved.orphanedDraft && saved.status !== "complete");
   const savedReviewNote = saved?.reviewNote ?? "";
   const reviewNote = canEditReviewNote ? reviewNoteDraft ?? savedReviewNote : savedReviewNote;
@@ -122,23 +125,27 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const linkedScreens = new Set(saved?.targets.filter(target => target.cmsId).map(target => target.screen.id) || []);
   const schedulingStarted = linkedScreens.size > 0;
   useEffect(() => { onBusyChange?.(locked); }, [locked, onBusyChange]);
-  const load = useCallback(async (keepError = false) => {
-    loadRequest.current?.abort();
+  const load = useCallback(async (purpose: "list" | "edit" = "list") => {
+    loadRequest.current?.controller.abort();
     const controller = new AbortController();
-    loadRequest.current = controller;
+    loadRequest.current = { controller, purpose };
     const { signal } = controller;
     setLoading(true);
     try {
       const requests = await json(`/api/content-requests?${listQuery}`, { signal, cache: "no-store" });
       if (signal.aborted) return;
       setData(requests); setLoadedQuery(listQuery); setInventoryStale(false);
-      if (!keepError) setError("");
-    } catch (cause) { if (!signal.aborted) setError(cause instanceof Error ? cause.message : "Could not load content requests."); }
+      if (purpose === "list") setError("");
+    } catch (cause) {
+      if (signal.aborted) return;
+      const message = cause instanceof Error ? cause.message : "Could not load content requests.";
+      setError(current => purpose === "edit" && current ? current : message);
+    }
     finally { if (!signal.aborted) { loadRequest.current = null; setLoading(false); } }
   }, [listQuery]);
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 200);
-    return () => { window.clearTimeout(timer); loadRequest.current?.abort(); };
+    return () => { window.clearTimeout(timer); loadRequest.current?.controller.abort(); };
   }, [load]);
   useEffect(() => {
     const controller = new AbortController();
@@ -153,17 +160,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     return () => controller.abort();
   }, [mediaScope, mediaRevision]);
   useEffect(() => () => refresh.current?.abort(), []);
-  useEffect(() => {
-    const before = (event: BeforeUnloadEvent) => { if (dirty || locked) { event.preventDefault(); event.returnValue = ""; } };
-    const click = (event: MouseEvent) => {
-      if (event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
-      const link = event.target.closest("a[href]");
-      if (!link || link.getAttribute("target") === "_blank" || link.hasAttribute("download") || (!dirty && !locked)) return;
-      if (!confirmLeave()) { event.preventDefault(); event.stopPropagation(); }
-    };
-    window.addEventListener("beforeunload", before); document.addEventListener("click", click, true);
-    return () => { window.removeEventListener("beforeunload", before); document.removeEventListener("click", click, true); };
-  }, [confirmLeave, dirty, locked]);
+  useUnsavedWork(dirty, locked);
   function updateDraft(change: Partial<Draft>) {
     setDraft(current => current ? { ...current, ...change } : current);
     setAcknowledgedIncomplete(null); setNotice("");
@@ -194,7 +191,35 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     if (locked) return;
     cancelRefresh();
     setSelectedId(null); setSaved(null); setDraft({ id: createRequestId(), campaignName: "", playbackStart: "", playbackEnd: "", mode: "replace", notes: "", targets: [] });
-    setPicker(emptyPicker()); setBulkAssetId(""); setError(""); setNotice(""); setShowIncomplete(false); setAcknowledgedIncomplete(null);
+    setPicker(emptyPicker()); setBulkAssetId(""); setNotice(""); setShowIncomplete(false); setAcknowledgedIncomplete(null);
+    reloadInventory();
+  }
+  function reloadInventory() {
+    setInventoryStale(true);
+    setError("");
+    void load("edit");
+  }
+  function cancelInventoryRefresh() {
+    const request = loadRequest.current;
+    if (request?.purpose !== "edit") return;
+    request.controller.abort();
+    loadRequest.current = null;
+    setLoading(false);
+  }
+  function cancelEdit() {
+    if (!saved) { leave(); return; }
+    if (dirty && !window.confirm("Discard unsaved request changes?")) return;
+    cancelInventoryRefresh();
+    setDraft(null);
+    setError("");
+  }
+  function editRequest() {
+    if (!saved?.editable || draft || locked) return;
+    cancelRefresh();
+    setDraft(draftFrom(saved));
+    setPicker(emptyPicker());
+    setBulkAssetId("");
+    reloadInventory();
   }
   function updateReviewNote(value: string) {
     const nextDraft = value === savedReviewNote ? null : value;
@@ -210,6 +235,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     setReviewNoteDraft(current => keepDraft && current !== request.reviewNote ? current : null);
   }
   function acceptRequest(request: ContentRequest, { keepUnsavedReviewNote = false } = {}) {
+    cancelInventoryRefresh();
     setSaved(request);
     setReassignment(null);
     setSelectedId(request.id); setDraft(null); setAcknowledgedIncomplete(null); setShowIncomplete(false);
@@ -235,32 +261,38 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
       }
     }
   }
-  async function refreshAssignments(message = "Review the current screen assignments and videos before submitting again.") {
+  async function refreshAssignments(message: string) {
     setError(message);
     setInventoryStale(true);
     setAcknowledgedIncomplete(null);
     setShowIncomplete(true);
     reloadMedia();
-    await load(true);
+    await load("edit");
   }
   async function save(action: "save" | "submit") {
-    if (!draft || pending.current || uploading || (action === "submit" && !assignmentDataReady)) return;
+    if (!draft || pending.current || uploading || (action === "submit" && !fingerprint)) return;
     if (outsideFolder > 0) { setError("Replace or clear videos outside this request's folder before saving."); return; }
     if (action === "submit" && !draftForm.current?.reportValidity()) return;
     if (action === "submit" && !draft.targets.length) { setError("Select at least one screen."); return; }
     if (action === "submit" && incompleteCount && !incompleteConfirmed) { setShowIncomplete(true); setError("Review the screens without a matching video before submitting."); return; }
+    const submissionReview = action === "submit" ? {
+      assignmentFingerprint: fingerprint,
+      ...(incompleteConfirmed && { incompleteAcknowledgement: acknowledgedIncomplete }),
+    } : {};
     pending.current = true; setBusy(true); setError(""); setNotice("");
     try {
-      const { request } = await json("/api/content-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...draft, ...(action === "submit" && incompleteConfirmed ? { incompleteAcknowledgement: acknowledgedIncomplete } : {}) }) }).catch(async cause => {
+      const { request } = await json("/api/content-requests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...draft, ...submissionReview }) }).catch(async cause => {
         if (cause instanceof RequestResponseError && cause.code === contentAssignmentsChanged) throw cause;
         const uncertain = !(cause instanceof RequestResponseError) || cause.status >= 500;
         if (!uncertain && cause.status !== 409) throw cause;
         const saved = await json(`/api/content-requests?id=${encodeURIComponent(draft.id)}`, { cache: "no-store" }).catch(() => null);
-        if (saved?.request && writeWasSaved(saved.request, draft, action)) return saved;
+        if (saved?.request && writeWasSaved(saved.request, draft, action, fingerprint)) return saved;
         if (!uncertain) throw cause;
         throw new Error(`Could not confirm the ${action === "submit" ? "submission" : "save"}. Try the same action again to check before discarding your changes.`);
       });
-      acceptRequest(request); setNotice(action === "submit" ? "Request submitted for review." : "Draft saved.");
+      acceptRequest(request);
+      setError("");
+      setNotice(action === "submit" ? "Request submitted for review." : "Draft saved.");
     } catch (cause) {
       if (cause instanceof RequestResponseError && cause.code === contentAssignmentsChanged) await refreshAssignments(cause.message);
       else setError(cause instanceof Error ? cause.message : "Could not save this request.");
@@ -331,7 +363,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     finally { pending.current = false; setBusy(false); }
   }
   function addScreens(ids: string[]) {
-    if (!draft) return;
+    if (!draft || inventoryStale) return;
     const selected = new Set(draft.targets.map(target => target.screenId));
     const incoming = [...new Set(ids)].filter(id => !selected.has(id));
     if (draft.targets.length + incoming.length > 500) { setError("Select up to 500 screens per request."); return; }
@@ -352,7 +384,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     target.assetId && target.match === "ready" && !target.cmsId && !target.archived);
   const canReassign = saved?.status === "changes_requested" || saved?.orphanedDraft;
   const releasableCmsScreenIds = new Set(saved?.releasableCmsScreenIds);
-  const readyAssets = mediaLoaded ? media.assets.filter(asset => asset.status === "ready" && !asset.archiveState) : [];
+  const readyAssets = assignmentDataReady ? media.assets.filter(asset => asset.status === "ready" && !asset.archiveState) : [];
   const screenSizes = new Set(draft?.targets.map(target => {
     const screen = byScreen.get(target.screenId);
     return videoSize(screen?.width ?? null, screen?.height ?? null);
@@ -425,7 +457,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
         </div>
       </div>}
     </section> : <>
-      <div className="cr-toolbar"><button type="button" className="adm-secondary-btn" disabled={locked} onClick={leave}><ArrowLeft size={16}/>All requests</button><div className="cr-actions">{saved && <span className="cr-status" data-status={saved.status}>{saved.orphanedDraft ? "Draft · uploader unavailable" : statuses[saved.status]}</span>}{saved?.editable && !draft && <button type="button" className="adm-primary-btn" disabled={locked} onClick={() => { cancelRefresh(); setDraft(draftFrom(saved)); setPicker(emptyPicker()); setBulkAssetId(""); setError(""); }}>Edit request</button>}{!draft && <button type="button" className="adm-secondary-btn" disabled={refreshing || loading || locked} onClick={() => void refreshRequest()}><RefreshCw size={16}/>{refreshing ? "Refreshing…" : "Refresh status"}</button>}</div></div>
+      <div className="cr-toolbar"><button type="button" className="adm-secondary-btn" disabled={locked} onClick={leave}><ArrowLeft size={16}/>All requests</button><div className="cr-actions">{saved && <span className="cr-status" data-status={saved.status}>{saved.orphanedDraft ? "Draft · uploader unavailable" : statuses[saved.status]}</span>}{saved?.editable && !draft && <button type="button" className="adm-primary-btn" disabled={locked} onClick={editRequest}>Edit request</button>}{!draft && <button type="button" className="adm-secondary-btn" disabled={refreshing || loading || locked} onClick={() => void refreshRequest()}><RefreshCw size={16}/>{refreshing ? "Refreshing…" : "Refresh status"}</button>}</div></div>
       {draft ? <form ref={draftForm} onSubmit={event => { event.preventDefault(); void save("submit"); }}>
         <fieldset disabled={locked} className="adm-panel cr-panel cr-fieldset"><h2>{saved ? "Edit request" : "New content request"}</h2>{schedulingStarted && <p className="cr-hint">Some screens still have a linked CMS draft. You can update notes and other screens. The video folder, linked assignments and playback dates are locked.</p>}<div className="cr-fields"><label>Campaign name<input value={draft.campaignName} disabled={schedulingStarted} required maxLength={160} onChange={event => updateDraft({ campaignName: event.target.value })}/></label>
           <label>Video folder<select value={draft.folderId ?? ""} disabled={schedulingStarted} onChange={event => {
@@ -436,14 +468,14 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
           </label>
           <label>Playback from<input type="date" required disabled={schedulingStarted} value={draft.playbackStart} onChange={event => updateDraft({ playbackStart: event.target.value })}/></label><label>Playback to<input type="date" required disabled={schedulingStarted} min={draft.playbackStart || undefined} value={draft.playbackEnd} onChange={event => updateDraft({ playbackEnd: event.target.value })}/></label><label>Playback mode<select disabled={schedulingStarted} value={draft.mode} onChange={event => updateDraft({ mode: event.target.value as Draft["mode"] })}><option value="replace">Replace current content</option><option value="rotation">Add to rotation</option></select></label><label className="cr-wide">Notes for the team<textarea maxLength={600} value={draft.notes} rows={3} onChange={event => updateDraft({ notes: event.target.value })}/></label></div></fieldset>
         <section className="adm-panel cr-panel"><h2>Select screens</h2><div className="cr-picker-filters"><label>Group<select value={picker.group} disabled={locked} onChange={event => setPicker(current => ({ ...current, group: event.target.value }))}><option value="">All groups</option>{data.groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label><label>Country<select value={picker.country} disabled={locked} onChange={event => setPicker(current => ({ ...current, country: event.target.value, region: "", location: "" }))}><option value="">All countries</option>{choices(data.screens, "country").map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label><label>Region / city<select value={picker.region} disabled={locked} onChange={event => setPicker(current => ({ ...current, region: event.target.value, location: "" }))}><option value="">All regions</option>{choices(countryScreens, "region").map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label><label>Location<select value={picker.location} disabled={locked} onChange={event => setPicker(current => ({ ...current, location: event.target.value }))}><option value="">All locations</option>{choices(regionScreens, "location").map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label></div>
-          <div className="cr-picker-toolbar"><label className="cr-search">Find screens<input type="search" maxLength={200} placeholder="Screen, location, country or size" value={picker.search} disabled={locked} onChange={event => setPicker(current => ({ ...current, search: event.target.value }))}/></label><button type="button" className="adm-secondary-btn" disabled={locked || !available.length} onClick={() => addScreens(available.map(screen => screen.id))}>Add matching ({available.length})</button><button type="button" className="adm-secondary-btn" disabled={locked || !Object.values(picker).some(Boolean)} onClick={() => setPicker(emptyPicker())}>Clear filters</button></div>
-          <p className="cr-hint" role="status">{filteredScreens.length} matching · {draft.targets.length} selected</p><div className="cr-screen-picker">{filteredScreens.map(screen => <label key={screen.id} className="cr-screen-choice"><input type="checkbox" disabled={locked || linkedScreens.has(screen.id)} checked={selectedScreens.has(screen.id)} onChange={event => event.target.checked ? addScreens([screen.id]) : updateDraft({ targets: draft.targets.filter(target => target.screenId !== screen.id) })}/><span><strong>{screen.name}</strong><small>{[screen.location, screen.region, screen.country].filter(Boolean).join(" · ")}</small><small>{videoSize(screen.width, screen.height)}</small></span></label>)}{!filteredScreens.length && <p className="cr-empty">No screens match these filters.</p>}</div>
+          <div className="cr-picker-toolbar"><label className="cr-search">Find screens<input type="search" maxLength={200} placeholder="Screen, location, country or size" value={picker.search} disabled={locked} onChange={event => setPicker(current => ({ ...current, search: event.target.value }))}/></label><button type="button" className="adm-secondary-btn" disabled={locked || inventoryStale || !available.length} onClick={() => addScreens(available.map(screen => screen.id))}>Add matching ({available.length})</button><button type="button" className="adm-secondary-btn" disabled={locked || !Object.values(picker).some(Boolean)} onClick={() => setPicker(emptyPicker())}>Clear filters</button></div>
+          <p className="cr-hint" role="status">{filteredScreens.length} matching · {draft.targets.length} selected</p><div className="cr-screen-picker">{filteredScreens.map(screen => <label key={screen.id} className="cr-screen-choice"><input type="checkbox" disabled={locked || inventoryStale || linkedScreens.has(screen.id)} checked={selectedScreens.has(screen.id)} onChange={event => event.target.checked ? addScreens([screen.id]) : updateDraft({ targets: draft.targets.filter(target => target.screenId !== screen.id) })}/><span><strong>{screen.name}</strong><small>{[screen.location, screen.region, screen.country].filter(Boolean).join(" · ")}</small><small>{videoSize(screen.width, screen.height)}</small></span></label>)}{!filteredScreens.length && <p className="cr-empty">No screens match these filters.</p>}</div>
         </section>
         {mediaFailure}
         <section className="adm-panel cr-panel">{uploadPanel}</section>
         <section className="adm-panel cr-panel">
           <div className="cr-toolbar"><h2>Videos for selected screens</h2><span className="cr-hint" role="status">{assignmentDataReady ? `${draft.targets.length - incompleteCount} of ${draft.targets.length} ready` : assignmentAvailability}</span></div>
-          {inventoryStale && !loading && <button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void refreshAssignments()}>Retry loading screens</button>}
+          {inventoryStale && !loading && <button type="button" className="adm-secondary-btn" disabled={locked} onClick={reloadInventory}>Retry loading screens</button>}
           {draft.targets.length > 1 && bulkAssets.length > 0 && <>
             <div className="cr-picker-toolbar cr-bulk-assignment">
               <label>Video for matching screens
@@ -463,11 +495,11 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
             </p>
           </>}
           {outsideFolder > 0 && <p className="cr-error-text" role="alert">Replace or clear the {outsideFolder} assignments outside this folder, or choose the previous folder.</p>}
-          {mediaLoaded && draft.folderId && draft.targets.length > 0 && !bulkAssets.length && <p className="cr-hint">This folder has no ready videos matching the selected screens.</p>}
+          {assignmentDataReady && draft.folderId && draft.targets.length > 0 && !bulkAssets.length && <p className="cr-hint">This folder has no ready videos matching the selected screens.</p>}
           <div className="cr-target-list">{draft.targets.map(target => {
           const linked = linkedScreens.has(target.screenId);
           const screen = linked ? saved?.targets.find(item => item.screen.id === target.screenId)?.screen : byScreen.get(target.screenId);
-          if (!screen) return <div className="cr-target-row" key={target.screenId}><p>Screen unavailable. Remove it before saving.</p><button type="button" className="adm-secondary-btn" disabled={locked || linkedScreens.has(target.screenId)} onClick={() => updateDraft({ targets: draft.targets.filter(row => row.screenId !== target.screenId) })}>Remove</button></div>;
+          if (!screen) return <div className="cr-target-row" key={target.screenId}><p>{inventoryStale ? assignmentAvailability : "Screen unavailable. Remove it before saving."}</p><button type="button" className="adm-secondary-btn" disabled={locked || inventoryStale || linked} onClick={() => updateDraft({ targets: draft.targets.filter(row => row.screenId !== target.screenId) })}>Remove</button></div>;
            const asset = byAsset.get(target.assetId || ""), match = contentAssignmentMatch(screen, asset, target.assetId);
           const candidates = readyAssets.filter(item => matchContentVideo(screen, item) === "ready");
           const assign = (assetId: string | null) => updateDraft({ targets: draft.targets.map(row => row.screenId === screen.id ? { ...row, assetId } : row) });
@@ -475,10 +507,14 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
           const showsCurrent = target.assetId && !options.some(item => item.id === target.assetId);
           const outside = outsideFolderScreens.has(target.screenId);
           const previousName = asset?.name ?? saved?.targets.find(item => item.screen.id === screen.id)?.assetName;
+          const resolutionWarningId = screen.resolutionWarning ? `cr-resolution-${encodeURIComponent(screen.id)}` : undefined;
           return <article key={screen.id} className="cr-target-row">
-            <div className="cr-target-screen"><strong>{screen.name}</strong><small>{screen.location} · {screen.country}</small><span>{videoSize(screen.width, screen.height)}</span></div>
+            <div className="cr-target-screen">
+              <strong>{screen.name}</strong><small>{[screen.location, screen.region, screen.country].filter(Boolean).join(" · ")}</small><span>{videoSize(screen.width, screen.height)}</span>
+              {screen.resolutionWarning && <small className="cr-resolution-warning" id={resolutionWarningId}>{screen.resolutionWarning}</small>}
+            </div>
             <div className="cr-target-assignment">
-               <label>Video for {screen.name}<select value={target.assetId || ""} disabled={locked || linked || !assignmentDataReady} onChange={event => assign(event.target.value || null)}>
+               <label>Video for {screen.name}<select value={target.assetId || ""} aria-describedby={resolutionWarningId} disabled={locked || linked || !assignmentDataReady} onChange={event => assign(event.target.value || null)}>
                 <option value="">{assignmentDataReady ? "Choose a video" : assignmentAvailability}</option>
                 {options.map(item => <option key={item.id} value={item.id}>{item.name} · {videoSize(item.width, item.height)}</option>)}
                 {showsCurrent && <option value={target.assetId!} disabled>{previousName || "Previously selected video"}{asset?.archiveState ? " · Archived" : outside ? " · Outside selected folder" : ""}</option>}
@@ -491,7 +527,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
           </article>;
         })}{!draft.targets.length && <p className="cr-empty">Select screens above, then choose their videos.</p>}</div></section>
         {showIncomplete && incompleteCount > 0 && <section className="cr-message cr-warning" role="alert"><strong>{incompleteCount} screens need attention.</strong><p>Missing videos, unknown sizes and size mismatches will be visible to the team. They cannot become ready CMS drafts until resolved.</p><label className="cr-check-label"><input type="checkbox" checked={incompleteConfirmed} disabled={locked} onChange={event => setAcknowledgedIncomplete(event.target.checked ? fingerprint : null)}/>Submit these screens with the issues shown above</label></section>}
-        <div className="cr-save"><button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => { if (saved) { if (dirty && !window.confirm("Discard unsaved request changes?")) return; setDraft(null); setError(""); } else leave(); }}>Cancel</button><button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void save("save")}>{busy ? "Saving…" : "Save draft"}</button><button type="submit" className="adm-primary-btn" disabled={locked || !assignmentDataReady || !draft.targets.length}>{busy ? "Saving…" : "Submit request"}</button></div>
+        <div className="cr-save"><button type="button" className="adm-secondary-btn" disabled={locked} onClick={cancelEdit}>Cancel</button><button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void save("save")}>{busy ? "Saving…" : "Save draft"}</button><button type="submit" className="adm-primary-btn" disabled={locked || !assignmentDataReady || !draft.targets.length}>{busy ? "Saving…" : "Submit request"}</button></div>
       </form> : saved && <>
         <section className="adm-panel cr-panel"><div className="cr-toolbar"><h2>{saved.campaignName || "Untitled draft"}</h2><span className="cr-hint">Updated {dateTime(saved.updatedAt)} GST</span></div>{saved.correctionDraft && <p className="cr-hint">You have a private correction draft. Select Edit request to continue before submitting it to your team.</p>}<dl className="cr-details"><div><dt>Playback period</dt><dd>{playbackPeriod(saved)}</dd></div><div><dt>Playback mode</dt><dd>{saved.mode === "replace" ? "Replace current content" : "Add to rotation"}</dd></div><div><dt>Screens</dt><dd>{saved.targets.length}{skipped > 0 && ` · ${skipped} skipped`}</dd></div><div><dt>Verified playback</dt><dd>{verifiedPlaybackCount(saved)} of {saved.targets.length}</dd></div></dl>{saved.notes && <div className="cr-note"><strong>Request notes</strong><p>{saved.notes}</p></div>}{saved.reviewNote && <div className="cr-note"><strong>Team feedback</strong><p>{saved.reviewNote}</p></div>}</section>
         <section className="adm-panel cr-panel">
@@ -501,6 +537,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
               <strong>{target.screen.name}</strong>
               <small>{[target.screen.location, target.screen.region, target.screen.country].filter(Boolean).join(" · ")}</small>
               <span>{videoSize(target.screen.width, target.screen.height)}</span>
+              {target.screen.resolutionWarning && <small className="cr-resolution-warning">{target.screen.resolutionWarning}</small>}
             </div>
             <div className="cr-target-assignment">
               <strong>{target.assetName || "No video selected"}</strong>

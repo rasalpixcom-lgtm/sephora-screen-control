@@ -8,6 +8,7 @@ import pg from 'pg';
 import fs from 'node:fs/promises';
 import sharp from 'sharp';
 import {migrate} from '../scripts/migrate-postgres.mjs';
+import {closeTestPool} from './fixtures/postgres-pool.mjs';
 const name='sephora_selection_test_'+crypto.randomBytes(8).toString('hex');
 const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname='/postgres';
 const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname='/'+name;
@@ -258,9 +259,9 @@ try {
   }
  console.log(checks+' client selection integration checks passed.');
 } finally {
- if(server && server.exitCode===null){const exit=once(server,'exit');server.kill();await exit;}
+ if(server && server.exitCode===null && server.signalCode===null){const exit=once(server,'exit');server.kill();await exit;}
  await fs.rm(photoDir,{recursive:true,force:true});
- await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+ await closeTestPool(pool);if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
  if(appLoginCreated)await admin.query(`DROP ROLE "${appLogin}"`);
  if(pendingRoleCreated)await admin.query(`DROP ROLE "${pendingRole}"`);
  await admin.end();

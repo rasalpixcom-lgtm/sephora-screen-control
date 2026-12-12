@@ -622,22 +622,28 @@ try {
     targets: [{ screenId: landscape, assetId: landscapeVideo }, { screenId: portrait, assetId: portraitVideo }, { screenId: wide, assetId: null }],
   };
   const write = (session, body, status, label) => bodyAt(request(route, { session, body }), status, label);
-  async function incompleteAcknowledgement(draft) {
-    const [{ screens }, { assets }] = await Promise.all([
-      bodyAt(request(route, { session: uploader }), 200, "load the current screen inventory for review"),
-      bodyAt(request(media, { session: uploader }), 200, "load the current videos for review"),
+  async function reviewAssignments(session, draft) {
+    const [{ screens }, { assets }, saved] = await Promise.all([
+      bodyAt(request(route, { session }), 200, "load the current screen inventory for review"),
+      bodyAt(request(media, { session }), 200, "load the current videos for review"),
+      draft.version ? bodyAt(request(`${route}?id=${draft.id}`, { session }), 200, "load linked assignments from the existing request") : null,
     ]);
-    const { fingerprint } = reviewContentAssignments(draft, new Map(screens.map(screen => [screen.id, screen])),
-      new Map(assets.map(asset => [asset.id, asset])), new Set());
-    assert.match(fingerprint, /^[a-f0-9]{64}$/);
-    return fingerprint;
+    const linked = new Set(saved?.request.targets.filter(target => target.cmsId).map(target => target.screen.id));
+    return reviewContentAssignments(draft, new Map(screens.map(screen => [screen.id, screen])),
+      new Map(assets.map(asset => [asset.id, asset])), linked);
+  }
+  const incompleteAcknowledgement = async draft => (await reviewAssignments(uploader, draft)).fingerprint;
+  async function submitReviewed(session, draft, status, label) {
+    const { fingerprint, warningCount } = await reviewAssignments(session, draft);
+    assert.equal(warningCount, 0, "reviewed ready submissions do not have incomplete warnings");
+    return write(session, { ...draft, action: "submit", assignmentFingerprint: fingerprint }, status, label);
   }
   await write(primaryAdmin, { ...content, action: "save" }, 403, "Admin cannot create a client-owned request");
   await write(secondaryUploader, { ...content, id: randomUUID(), action: "save" }, 409, "foreign screen IDs are rejected");
   await write(secondaryUploader, { ...content, id: randomUUID(), action: "save",
     targets: [{ screenId: secondaryScreen, assetId: landscapeVideo }] }, 409, "foreign video IDs are rejected");
   const secondaryRequestId = randomUUID();
-  await write(secondaryUploader, { ...content, id: secondaryRequestId, action: "submit",
+  await submitReviewed(secondaryUploader, { ...content, id: secondaryRequestId,
     targets: [{ screenId: secondaryScreen, assetId: otherVideo }] }, 200, "submit an independent secondary request");
 
   const firstSave = { ...content, action: "save" };
@@ -667,6 +673,7 @@ try {
   await write(uploader, { ...submit, allowIncomplete: true }, 409, "a generic approval cannot submit incomplete assignments");
   await write(uploader, { ...submit, incompleteAcknowledgement: true }, 400, "malformed acknowledgement is rejected");
   const reviewed = await incompleteAcknowledgement(submit);
+  await write(uploader, { ...submit, assignmentFingerprint: reviewed }, 409, "reviewed incomplete assignments still require explicit acknowledgement");
   const { rows: [originalScreen] } = await pool.query("SELECT name FROM entities WHERE client_id=$1 AND id=$2", [primaryId, wide]);
   await pool.query("UPDATE entities SET name=$1 WHERE client_id=$2 AND id=$3", ["Updated wide display 2500x800", primaryId, wide]);
   try {
@@ -774,7 +781,7 @@ try {
   const { record: waitingForNotes } = await bodyAt(request(`${cms}?id=${portraitCmsId}`, { session: primaryAdmin }), 200, "keep existing notes while the client is editing");
   assert.equal(waitingForNotes.payload.remarks, content.notes);
   assert.equal(waitingForNotes.payload.requestNotes, undefined);
-  const { request: corrected } = await write(uploader, { ...revised, action: "submit", version: revisedDraft.version }, 200, "resubmit with all three sizes");
+  const { request: corrected } = await submitReviewed(uploader, { ...revised, version: revisedDraft.version }, 200, "resubmit with all three sizes");
   assert.equal(corrected.correctionDraft, undefined);
   assert.equal(corrected.notes, revised.notes);
   assert.deepEqual(corrected.targets.map(target => target.match), ["ready", "ready", "ready"]);
@@ -838,7 +845,7 @@ try {
 
   const { request: batchCorrection } = await write(primaryAdmin, { id: batch.id, action: "review", version: batchFirst.request.version,
     status: "changes_requested", reviewNote: "Assign the same video to the final Animation Table." }, 200, "request the final screen assignment");
-  const { request: batchCorrected } = await write(uploader, { ...batch, action: "submit", version: batchCorrection.version,
+  const { request: batchCorrected } = await submitReviewed(uploader, { ...batch, version: batchCorrection.version,
     targets: batch.targets.map(target => ({ ...target, assetId: landscapeVideo })) }, 200, "assign the same upload to the final screen");
   const append = { id: batch.id, action: "cms", version: batchCorrected.version };
   const { record: beforeAppend } = await bodyAt(request(sharedCmsPath, { session: primaryAdmin }), 200, "read the draft before appending");
@@ -907,7 +914,7 @@ try {
   assert.equal(allReopened.folderId, benefitFolder.id);
   await write(uploader, { ...allAtOnce, version: allSaved.version, folderId: otherFolder.id, action: "submit", incompleteAcknowledgement: "0".repeat(64) }, 409,
     "an out-of-folder assignment cannot be submitted as incomplete");
-  const { request: allSubmitted } = await write(uploader, { ...allAtOnce, version: allSaved.version, action: "submit" }, 200, "submit the same folder video for all 47 screens at once");
+  const { request: allSubmitted } = await submitReviewed(uploader, { ...allAtOnce, version: allSaved.version }, 200, "submit the same folder video for all 47 screens at once");
   const allConverted = await write(primaryAdmin, { id: allAtOnce.id, version: allSubmitted.version, action: "cms" }, 200,
     "create one draft for the complete selection");
   assert.equal(allConverted.cmsIds.length, 1);
@@ -1003,7 +1010,7 @@ try {
   const { rows: [ownership] } = await pool.query("SELECT created_by, assigned_to FROM content_requests WHERE client_id=$1 AND id=$2", [primaryId, batch.id]);
   assert.deepEqual(ownership, { created_by: originalUploaderId, assigned_to: nextUploaderId });
   console.log("PASS a scoped Admin can transfer correction ownership and preserve the original submitter and screen results");
-  const { request: completeBatch } = await write(multiUploader, { ...newOwnerView.correctionDraft, id: batch.id, action: "submit", version: transferred.version }, 200, "finish the reassigned correction on a request with skipped screens");
+  const { request: completeBatch } = await submitReviewed(multiUploader, { ...newOwnerView.correctionDraft, id: batch.id, version: transferred.version }, 200, "finish the reassigned correction on a request with skipped screens");
   assert.equal(completeBatch.notes, privateBeforeTransfer.correctionDraft.notes);
   assert.equal(completeBatch.correctionDraft, undefined);
   assert.equal(completeBatch.status, "complete");
@@ -1023,7 +1030,7 @@ try {
     ],
   };
   const correctionPath = `${route}?id=${pendingCorrection.id}`;
-  const { request: pendingSubmitted } = await write(uploader, { ...pendingCorrection, action: "submit" }, 200, "submit enabled videos with a Unicode filename");
+  const { request: pendingSubmitted } = await submitReviewed(uploader, pendingCorrection, 200, "submit enabled videos with a Unicode filename");
   assert.equal(pendingSubmitted.releasableCmsScreenIds, undefined);
   const pendingConverted = await write(primaryAdmin, { action: "cms", id: pendingCorrection.id, version: pendingSubmitted.version }, 200,
     "create a grouped draft from a long filename that crosses the label boundary at an emoji");
@@ -1073,7 +1080,7 @@ try {
   assert.equal(visibleProvisional.campaignName, pendingCorrection.campaignName);
   assert.equal(visibleProvisional.playbackStart, pendingCorrection.playbackStart);
   assert.deepEqual(visibleProvisional.targets, released.targets);
-  const { request: acceptedCorrection } = await write(uploader, { ...revisedPending, action: "submit", version: provisional.version }, 200,
+  const { request: acceptedCorrection } = await submitReviewed(uploader, { ...revisedPending, version: provisional.version }, 200,
     "replace the mistaken clip and dates after all associations are released");
   const { assets: afterPendingCorrection } = await bodyAt(request(media, { session: primaryAdmin }), 200, "check retired media references");
   assert.equal(afterPendingCorrection.find(asset => asset.id === unicodeVideo.id)?.inUse, false);
@@ -1134,10 +1141,10 @@ try {
   assert.equal(retainedGroup.payload.scheduledAt, now);
   assert.equal(retainedGroup.payload.withdrawn, undefined);
   assert.deepEqual(Buffer.from(await (await request(protectedReportPath, { session: primaryAdmin })).arrayBuffer()), protectedReportBytes);
-  await write(uploader, { ...revisedPending, action: "submit", version: partiallyReleased.version, playbackStart: "2026-12-11" }, 409,
+  await submitReviewed(uploader, { ...revisedPending, version: partiallyReleased.version, playbackStart: "2026-12-11" }, 409,
     "preserve the playback dates for screens that are still linked");
-  const { request: partiallyCorrected } = await write(uploader, {
-    ...revisedPending, action: "submit", version: partiallyReleased.version,
+  const { request: partiallyCorrected } = await submitReviewed(uploader, {
+    ...revisedPending, version: partiallyReleased.version,
     targets: revisedPending.targets.map(target => target.screenId === mixedPendingScreen ? { ...target, assetId: unicodeVideo.id } : target),
   }, 200, "replace the clip for a released pending screen");
   assert.equal(partiallyCorrected.targets.find(target => target.screen.id === landscape).progress, "verified");
@@ -1145,8 +1152,10 @@ try {
   console.log("PASS pending CMS corrections protect results and PDFs, preserve withdrawn drafts, and support long Unicode filenames");
 
   const racingVideo = await uploadVideo(uploader, "cleanup-race.mp4", { width: 1920, height: 1080 });
+  const racingDraft = { ...content, id: randomUUID(), action: "submit", targets: [{ screenId: landscape, assetId: racingVideo.id }] };
+  const { fingerprint: racingFingerprint } = await reviewAssignments(uploader, racingDraft);
   const [assignment, cleanup] = await Promise.all([
-    request(route, { session: uploader, body: { ...content, id: randomUUID(), action: "submit", targets: [{ screenId: landscape, assetId: racingVideo.id }] } }),
+    request(route, { session: uploader, body: { ...racingDraft, assignmentFingerprint: racingFingerprint } }),
     request(racingVideo.video, { session: primaryAdmin, method: "DELETE" }),
   ]);
   assert.deepEqual([assignment.status, cleanup.status], assignment.ok ? [200, 409] : [409, 204]);
@@ -1199,7 +1208,7 @@ try {
     ...content, id: randomUUID(), campaignName: "Historical video fixture", playbackStart: "2020-01-02", playbackEnd: "2020-01-03",
     targets: [{ screenId: landscape, assetId: historicalVideo.id }],
   };
-  const { request: historicalSubmitted } = await write(uploader, { ...historicalRequest, action: "submit" }, 200, "submit an expired request");
+  const { request: historicalSubmitted } = await submitReviewed(uploader, historicalRequest, 200, "submit an expired request");
   const historicalLinked = await write(primaryAdmin, { id: historicalRequest.id, version: historicalSubmitted.version, action: "cms" }, 200,
     "create a historical CMS draft with the original");
   const [historicalCmsId] = historicalLinked.cmsIds;
@@ -1231,7 +1240,7 @@ try {
     finally { rollbackWriter.release(); }
   }
   const historicalWithoutCms = { ...historicalRequest, id: randomUUID(), campaignName: "Historical request without a CMS draft" };
-  const { request: historicalUnlinked } = await write(uploader, { ...historicalWithoutCms, action: "submit" }, 200, "submit another expired request without creating a CMS draft");
+  const { request: historicalUnlinked } = await submitReviewed(uploader, historicalWithoutCms, 200, "submit another expired request without creating a CMS draft");
   const { request: futureDraft } = await write(uploader, { ...historicalRequest, id: randomUUID(), action: "save",
     campaignName: "Unsubmitted archive blocker", playbackStart: "", playbackEnd: "" }, 200, "reuse the original in an unsent draft");
   await bodyAt(archive(primaryAdmin), 409, "a pending request blocks archiving even when another reference is historical");
@@ -1243,7 +1252,7 @@ try {
     ...content, id: randomUUID(), campaignName: "Active video fixture", playbackStart: "2020-01-02", playbackEnd: "2090-01-03",
     targets: [{ screenId: landscape, assetId: activeVideo.id }],
   };
-  const { request: activeSubmitted } = await write(uploader, { ...activeRequest, action: "submit" }, 200, "submit an active request");
+  const { request: activeSubmitted } = await submitReviewed(uploader, activeRequest, 200, "submit an active request");
   await write(primaryAdmin, { id: activeRequest.id, version: activeSubmitted.version, action: "cms" }, 200, "create an active CMS draft");
   await bodyAt(request(activeVideo.video, { session: primaryAdmin, method: "POST" }), 409, "an active reference blocks archiving");
 
@@ -1479,8 +1488,8 @@ try {
     409, "reject reactivating an unlinked historical request with an archived video");
   const { request: archiveCorrection } = await write(primaryAdmin, { id: historicalRequest.id, version: historicalLinked.request.version,
     action: "review", status: "changes_requested", reviewNote: "Clarify the historical note." }, 200, "request a historical correction");
-  const { request: correctedArchive } = await write(uploader, { ...historicalRequest, version: archiveCorrection.version,
-    action: "submit", notes: "Historical clarification." }, 200, "allow retaining the archived link on the original request");
+  const { request: correctedArchive } = await submitReviewed(uploader, { ...historicalRequest, version: archiveCorrection.version,
+    notes: "Historical clarification." }, 200, "allow retaining the archived link on the original request");
   assert.equal(correctedArchive.targets[0].assetId, historicalVideo.id);
   assert.equal(correctedArchive.targets[0].cmsId, historicalCmsId);
   console.log("PASS historical MP4s move to private archive, free active quota, and retain scoped byte-for-byte links");
@@ -1593,6 +1602,153 @@ try {
   assert.equal(afterCmsEdit.total, 25);
   assert.deepEqual(afterCmsEdit.updates, []);
   console.log("PASS the CMS list count and rows share a snapshot during a concurrent edit");
+
+  await pool.query("UPDATE entities SET name='Secondary LCD 1280×720', screen_type='LCD' WHERE (client_id,id)=($1,$2)",
+    [secondaryId, secondaryScreen]);
+  const secondaryRequestPath = `${route}?id=${secondaryRequestId}`;
+  const { request: beforeLcdResolution } = await bodyAt(request(secondaryRequestPath, { session: secondaryUploader }), 200,
+    "read an LCD assignment using the screen name");
+  assert.deepEqual([beforeLcdResolution.targets[0].screen.width, beforeLcdResolution.targets[0].screen.height], [1280, 720]);
+  assert.equal(beforeLcdResolution.targets[0].match, "mismatch");
+  assert.equal(beforeLcdResolution.targets[0].screen.resolutionWarning, undefined);
+
+  const lcdHardware = { screenId: secondaryScreen, section: "lcd", version: null, fields: { resolution: "1920x1080" } };
+  const { record: savedLcdHardware } = await bodyAt(request("/api/screen-hardware", { session: secondaryAdmin, method: "PUT", body: lcdHardware }),
+    200, "set the LCD playback resolution in hardware inventory");
+  const { request: matchingLcd } = await bodyAt(request(secondaryRequestPath, { session: secondaryAdmin }), 200,
+    "review the assignment using the saved LCD resolution");
+  assert.deepEqual([matchingLcd.targets[0].screen.width, matchingLcd.targets[0].screen.height], [1920, 1080]);
+  assert.equal(matchingLcd.targets[0].match, "ready");
+  assert.match(matchingLcd.targets[0].screen.resolutionWarning, /1280 × 720.*saved playback resolution of 1920 × 1080/);
+  const lcdCms = await write(secondaryAdmin, { id: secondaryRequestId, version: matchingLcd.version, action: "cms" }, 200,
+    "create a CMS draft for a video matching the saved LCD resolution");
+  assert.equal(lcdCms.cmsIds.length, 1);
+
+  await bodyAt(request("/api/screen-hardware", { session: secondaryAdmin, method: "PUT",
+    body: { ...lcdHardware, version: savedLcdHardware.version, fields: { resolution: "" } } }), 200,
+    "clear the LCD playback resolution");
+  const { request: clearedLcd } = await bodyAt(request(secondaryRequestPath, { session: secondaryUploader }), 200,
+    "read the LCD assignment after clearing the saved value");
+  assert.deepEqual([clearedLcd.targets[0].screen.width, clearedLcd.targets[0].screen.height], [1280, 720]);
+  assert.equal(clearedLcd.targets[0].match, "mismatch");
+  assert.equal(clearedLcd.targets[0].screen.resolutionWarning, undefined);
+  console.log("PASS LCD inventory resolution drives matching and CMS drafts, warns on disagreement, and falls back to the name when cleared");
+
+  const wallName = "Video Wall fixture 4098 × 1536";
+  const { entities: wallEntities } = await bodyAt(request("/api/state", { session: secondaryAdmin, body: {
+    action: "create", type: "screen", screenType: "Video Wall", name: wallName,
+    parentId: otherInventory.screens[0].locationId,
+  } }), 200, "create a Video Wall with a size in its name");
+  const wallScreen = wallEntities.find(entity => entity.name === wallName);
+  assert.ok(wallScreen);
+  const updateWallHardware = (fields, version = null) => bodyAt(request("/api/screen-hardware", { session: secondaryAdmin,
+    method: "PUT", body: { screenId: wallScreen.id, section: "video_wall", fields, version } }), 200, "update Video Wall hardware");
+  const { record: perDisplay } = await updateWallHardware({ resolution: "1366x768", layout: "3 columns × 2 rows", display_qty: "6" });
+  const { id: wallVideo } = await uploadVideo(secondaryUploader, "wall-playback.mp4", { width: 1366, height: 768 }, false, secondaryFolder.id);
+  const wallDraft = { ...content, id: randomUUID(), campaignName: "Video Wall playback fixture", folderId: secondaryFolder.id,
+    targets: [{ screenId: wallScreen.id, assetId: wallVideo }] };
+  const { request: namedWall } = await write(secondaryUploader, { ...wallDraft, action: "save" }, 200, "save a Video Wall draft using the name fallback");
+  const [namedTarget] = namedWall.targets;
+  assert.deepEqual([namedTarget.screen.width, namedTarget.screen.height], [4098, 1536]);
+  assert.equal(namedTarget.match, "mismatch", "a per-display size alone does not set the expected upload size");
+  assert.equal(namedTarget.screen.resolutionWarning, undefined);
+
+  const { record: savedWall } = await updateWallHardware({ ...perDisplay.fields, playback_resolution: "1366*768" }, perDisplay.version);
+  const { request: publishedWall } = await submitReviewed(secondaryUploader, { ...wallDraft, version: namedWall.version }, 200,
+    "submit a video matching the saved wall playback resolution");
+  const [wallTarget] = publishedWall.targets;
+  assert.deepEqual([wallTarget.screen.width, wallTarget.screen.height], [1366, 768]);
+  assert.equal(wallTarget.match, "ready");
+  assert.match(wallTarget.screen.resolutionWarning, /4098 × 1536.*saved playback resolution of 1366 × 768/);
+  const wallCms = await write(secondaryAdmin, { id: publishedWall.id, version: publishedWall.version, action: "cms" }, 200,
+    "create a CMS draft from the saved wall playback match");
+  assert.equal(wallCms.cmsIds.length, 1);
+  assert.equal(wallCms.request.targets[0].cmsId, wallCms.cmsIds[0]);
+
+  const { record: clearedWall } = await updateWallHardware({ ...savedWall.fields, playback_resolution: "" }, savedWall.version);
+  assert.equal(clearedWall.fields.resolution, "1366 × 768");
+  assert.equal(clearedWall.fields.playback_resolution, undefined);
+  const { request: wallAfterClear } = await bodyAt(request(`${route}?id=${wallDraft.id}`, { session: secondaryUploader }), 200,
+    "read the Video Wall assignment after clearing playback resolution");
+  const [clearedWallTarget] = wallAfterClear.targets;
+  assert.deepEqual([clearedWallTarget.screen.width, clearedWallTarget.screen.height], [4098, 1536]);
+  assert.equal(clearedWallTarget.match, "mismatch");
+  assert.equal(clearedWallTarget.screen.resolutionWarning, undefined);
+  console.log("PASS Video Wall playback matches the uploaded MP4, creates a CMS draft, and uses the name again when cleared");
+
+  const ledName = "LED playback fixture 2300 × 800";
+  const { entities: ledEntities } = await bodyAt(request("/api/state", { session: secondaryAdmin, body: {
+    action: "create", type: "screen", screenType: "LED", name: ledName,
+    parentId: otherInventory.screens[0].locationId,
+  } }), 200, "create an LED with a size in its name");
+  const ledScreen = ledEntities.find(entity => entity.name === ledName);
+  assert.ok(ledScreen);
+  const updateLedHardware = (fields, version = null) => bodyAt(request("/api/screen-hardware", { session: secondaryAdmin,
+    method: "PUT", body: { screenId: ledScreen.id, section: "ledDisplay", fields, version } }), 200, "update LED display hardware");
+  const { record: savedLed } = await updateLedHardware({ resolution: "2300x800", playback_resolution: "1366x768" });
+  const { request: submittedLed } = await submitReviewed(secondaryUploader, {
+    ...content, id: randomUUID(), campaignName: "LED playback fixture", folderId: secondaryFolder.id,
+    targets: [{ screenId: ledScreen.id, assetId: wallVideo }],
+  }, 200, "submit a video matching the saved LED playback resolution");
+  const [ledTarget] = submittedLed.targets;
+  assert.deepEqual([ledTarget.screen.width, ledTarget.screen.height], [1366, 768]);
+  assert.equal(ledTarget.match, "ready");
+  assert.equal(ledTarget.screen.resolutionWarning, undefined, "the physical LED size may legitimately differ from playback");
+  const ledCms = await write(secondaryAdmin, { id: submittedLed.id, version: submittedLed.version, action: "cms" }, 200,
+    "create a CMS draft from the saved LED playback match");
+  assert.equal(ledCms.cmsIds.length, 1);
+  assert.equal(ledCms.request.targets[0].cmsId, ledCms.cmsIds[0]);
+
+  const { record: clearedLed } = await updateLedHardware({ ...savedLed.fields, playback_resolution: "" }, savedLed.version);
+  assert.equal(clearedLed.fields.resolution, "2300 × 800");
+  const { request: ledAfterClear } = await bodyAt(request(`${route}?id=${submittedLed.id}`, { session: secondaryUploader }), 200,
+    "read the LED assignment after clearing playback resolution");
+  const [clearedLedTarget] = ledAfterClear.targets;
+  assert.deepEqual([clearedLedTarget.screen.width, clearedLedTarget.screen.height], [2300, 800]);
+  assert.equal(clearedLedTarget.match, "mismatch");
+  console.log("PASS LED playback matches the uploaded MP4 and clearing it restores the existing LED screen size rules");
+
+  const originalLocation = otherInventory.screens[0].locationId;
+  const movedLocation = await createEntity(secondaryAdmin, "store", "New destination fixture", otherInventory.screens[0].regionId);
+  const movingName = "Move candidate 1920 × 1080";
+  const movingId = await createEntity(secondaryAdmin, "screen", movingName, originalLocation);
+  const movingDraft = { ...content, id: randomUUID(), campaignName: "Location review fixture", folderId: secondaryFolder.id,
+    targets: [{ screenId: movingId, assetId: otherVideo }] };
+  const { request: savedMove } = await write(secondaryUploader, { ...movingDraft, action: "save" }, 200, "save a matching assignment before its screen moves");
+  const movingSubmission = { ...movingDraft, version: savedMove.version, action: "submit" };
+  const originalReview = await reviewAssignments(secondaryUploader, movingSubmission);
+  assert.equal(originalReview.warningCount, 0);
+  const noReview = await write(secondaryUploader, movingSubmission, 409, "older ready submissions must reload to review assignment locations");
+  assert.equal(noReview.code, contentAssignmentsChanged);
+  assert.match(noReview.error, /reload this page/i);
+  const { entities: movingInventory } = await bodyAt(request("/api/state", { session: secondaryAdmin }), 200, "read the screen inventory before moving it");
+  const movingScreen = movingInventory.find(entity => entity.id === movingId);
+  await bodyAt(request("/api/state", { session: secondaryAdmin, body: {
+    action: "update", type: "screen", id: movingId, name: movingName, parentId: movedLocation, expectedVersion: movingScreen.editVersion,
+  } }), 200, "move the screen through the admin inventory path");
+  const staleMove = await write(secondaryUploader, { ...movingSubmission, assignmentFingerprint: originalReview.fingerprint }, 409,
+    "reject a ready submission reviewed at the old location");
+  assert.equal(staleMove.code, contentAssignmentsChanged);
+  assert.match(staleMove.error, /updated locations/i);
+  const { request: moveAfterConflict } = await bodyAt(request(`${route}?id=${movingDraft.id}`, { session: secondaryUploader }), 200,
+    "the rejected submission leaves the saved draft untouched");
+  assert.equal(moveAfterConflict.status, "draft");
+  assert.equal(moveAfterConflict.version, savedMove.version);
+  assert.equal(moveAfterConflict.targets[0].screen.locationId, originalLocation);
+  const updatedReview = await reviewAssignments(secondaryUploader, movingSubmission);
+  assert.equal(updatedReview.warningCount, 0);
+  assert.notEqual(updatedReview.fingerprint, originalReview.fingerprint);
+  const { request: movedRequest } = await write(secondaryUploader, { ...movingSubmission, assignmentFingerprint: updatedReview.fingerprint }, 200,
+    "submit the ready assignment after reviewing the updated destination");
+  assert.equal(movedRequest.assignmentFingerprint, updatedReview.fingerprint);
+  assert.equal(movedRequest.targets[0].screen.locationId, movedLocation);
+  const movedCms = await write(secondaryAdmin, { id: movedRequest.id, version: movedRequest.version, action: "cms" }, 200,
+    "create a CMS draft for the reviewed destination");
+  assert.equal(movedCms.cmsIds.length, 1);
+  const { record: movedUpdate } = await bodyAt(request(`${cms}?id=${movedCms.cmsIds[0]}`, { session: secondaryAdmin }), 200,
+    "read the CMS draft for the moved screen");
+  assert.equal(movedUpdate.payload.screens[0].location, "New destination fixture");
+  console.log("PASS ready requests require review of updated screen locations before submitting and creating CMS drafts");
 
   await pool.query("UPDATE clients SET archived_at=now() WHERE id=$1", [secondaryId]);
   const unavailablePortal = await request("/content-requests", { session: secondaryUploader });

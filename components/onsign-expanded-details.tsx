@@ -81,11 +81,14 @@ function Section({ title, children, open = false }: { title: string; children: R
   const [expanded, setExpanded] = useState(open);
   return <details className="adm-panel onsign-detail-card onsign-disclosure" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}><summary>{title}</summary><div className="onsign-disclosure-body">{children}</div></details>;
 }
-async function load(screenId: string, section: OnSignSection, signal?: AbortSignal, after?: string | null, loop: OnSignLoop = "PRIMARY", groupId?: string) {
+async function load(screenId: string, section: OnSignSection, { signal, after, loop = "PRIMARY", groupId, refresh }: {
+  signal?: AbortSignal; after?: string | null; loop?: OnSignLoop; groupId?: string; refresh?: boolean;
+} = {}) {
   const params = new URLSearchParams({ screenId, section });
   if (after) params.set("after", after);
   if (section === "content") params.set("loop", loop);
   if (groupId) params.set("groupId", groupId);
+  if (refresh) params.set("refresh", "1");
   const response = await clientFetch(`/api/onsign?${params}`, { cache: "no-store", signal });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Could not load this section.");
@@ -94,9 +97,12 @@ async function load(screenId: string, section: OnSignSection, signal?: AbortSign
 function RelatedList({ screenId, section, loop, groupId }: { screenId: string; section: Exclude<OnSignSection, "extended">; loop?: OnSignLoop; groupId?: string }) {
   const [data, setData] = useState<OnSignSectionResult | null>(null), [error, setError] = useState("");
   const [loading, setLoading] = useState(true), [attempt, setAttempt] = useState(0);
+  const lastAttempt = useRef(attempt);
   useEffect(() => {
     const controller = new AbortController();
-    void load(screenId, section, controller.signal, null, loop, groupId).then(result => { if (!controller.signal.aborted) { setData(result); setError(""); } }, reason => {
+    const refresh = lastAttempt.current !== attempt;
+    lastAttempt.current = attempt;
+    void load(screenId, section, { signal: controller.signal, loop, groupId, refresh }).then(result => { if (!controller.signal.aborted) { setData(result); setError(""); } }, reason => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not load this section.");
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -105,7 +111,7 @@ function RelatedList({ screenId, section, loop, groupId }: { screenId: string; s
     if (loading || !data?.pageInfo.hasNextPage) return;
     setLoading(true); setError("");
     try {
-      const result = await load(screenId, section, undefined, data.pageInfo.endCursor, loop, groupId);
+      const result = await load(screenId, section, { after: data.pageInfo.endCursor, loop, groupId });
       if (result.pageInfo.hasNextPage && result.pageInfo.endCursor === data.pageInfo.endCursor) throw new Error("OnSign repeated a page. Refresh this section to try again.");
       const nodes = [...data.nodes, ...result.nodes.filter(item => !data.nodes.some(prior => prior.id === item.id))];
       // The upstream total can shrink while paging a changing alert list.
@@ -171,6 +177,7 @@ type DetailTab = typeof detailTabs[number]["id"];
 export default function OnSignExpandedDetails({ screenId, player, linked, onsignLoading }: { screenId: string; player: OnSignPlayer | null; linked: boolean; onsignLoading: boolean }) {
   const [extra, setExtra] = useState<Values>({}), [error, setError] = useState(""), [loading, setLoading] = useState(!!player);
   const [attempt, setAttempt] = useState(0);
+  const lastAttempt = useRef(attempt);
   const [activeTab, setActiveTab] = useState<DetailTab>(linked ? "content" : "hardware");
   const [visitedTabs, setVisitedTabs] = useState<DetailTab[]>([linked ? "content" : "hardware"]);
   const [inventoryRevision, setInventoryRevision] = useState(0);
@@ -186,13 +193,19 @@ export default function OnSignExpandedDetails({ screenId, player, linked, onsign
   const registerPpmLeaveGuard = useCallback((guard: (() => boolean) | null) => { leavePpm.current = guard; }, []);
   const registerNotesLeaveGuard = useCallback((guard: (() => boolean) | null) => { leaveNotes.current = guard; }, []);
   const registerRemoteLeaveGuard = useCallback((guard: (() => boolean) | null) => { leaveRemote.current = guard; }, []);
+  function canLeaveActiveTab() {
+    switch (activeTab) {
+      case "photos": return leavePhotos.current?.() ?? true;
+      case "hardware": return leaveHardware.current?.() ?? true;
+      case "ppm": return leavePpm.current?.() ?? true;
+      case "notes": return leaveNotes.current?.() ?? true;
+      case "remote": return leaveRemote.current?.() ?? true;
+      default: return true;
+    }
+  }
   function selectTab(id: DetailTab) {
     if (id === activeTab) return true;
-    if (activeTab === "photos" && leavePhotos.current && !leavePhotos.current()) return false;
-    if (activeTab === "hardware" && leaveHardware.current && !leaveHardware.current()) return false;
-    if (activeTab === "ppm" && leavePpm.current && !leavePpm.current()) return false;
-    if (activeTab === "notes" && leaveNotes.current && !leaveNotes.current()) return false;
-    if (activeTab === "remote" && leaveRemote.current && !leaveRemote.current()) return false;
+    if (!canLeaveActiveTab()) return false;
     setActiveTab(id);
     setVisitedTabs(previous => previous.includes(id) ? previous : [...previous, id]);
     return true;
@@ -200,7 +213,9 @@ export default function OnSignExpandedDetails({ screenId, player, linked, onsign
   useEffect(() => {
     if (!player) return;
     const controller = new AbortController();
-    void load(screenId, "extended", controller.signal).then(data => { if (!controller.signal.aborted) { setExtra(data.values || {}); setError(""); } }, reason => {
+    const refresh = lastAttempt.current !== attempt;
+    lastAttempt.current = attempt;
+    void load(screenId, "extended", { signal: controller.signal, refresh }).then(data => { if (!controller.signal.aborted) { setExtra(data.values || {}); setError(""); } }, reason => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Additional details unavailable.");
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -222,7 +237,7 @@ export default function OnSignExpandedDetails({ screenId, player, linked, onsign
           event.preventDefault(); if (selectTab(detailTabs[target].id)) tabButtons.current[target]?.focus();
         }}>{tab.label}</button>)}
     </div>
-    <ScreenSurveyImport screenId={screenId} beforeOpen={() => activeTab === "hardware" ? !leaveHardware.current || leaveHardware.current() : selectTab("hardware")} onImported={() => setInventoryRevision(value => value + 1)}/>
+    <ScreenSurveyImport screenId={screenId} beforeOpen={() => activeTab === "hardware" ? canLeaveActiveTab() : selectTab("hardware")} onImported={() => setInventoryRevision(value => value + 1)}/>
     <div className="onsign-tab-panel" role="tabpanel" id={`${tabId}-device-panel`} aria-labelledby={`${tabId}-device-tab`} hidden={activeTab !== "device"} tabIndex={0}>
       {!p ? <p className="onsign-hint">{linked ? onsignLoading ? "Loading OnSign device information…" : "OnSign device information is unavailable." : "Link an OnSign player to see live device and network information."}</p> : visitedTabs.includes("device") && <div className="onsign-tab-columns">
         <div className="onsign-tab-column">

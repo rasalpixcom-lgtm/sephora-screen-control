@@ -48,7 +48,7 @@ try{
  }
  await pool.query('INSERT INTO location_photos(id,location_id,position,label) VALUES($1,$2,0,$3)',[locPhoto,ids.location,'Store entrance reference']);
  await pool.query('INSERT INTO location_details(location_id,fields,version) VALUES($1,$2,$3)',[ids.location,{address:'Unit 42',contact_name:'Example contact',access_notes:'Use the service entrance.'},crypto.randomUUID()]);
- for(const [key,section,fields] of [['LED','ledDisplay',{manufacturer:'LEDManufacturer',resolution:'2000 x 800',width_mm:'5100',height_mm:'2100'}],['LED','lcd',{tv_model:'INACTIVE-HARDWARE-DO-NOT-EXPORT'}],['LCD','lcd',{tv_model:'LCDModel32',tv_size:'32'}],['Video Wall','video_wall',{display_qty:'25',total_width_mm:'6500'}]])await pool.query('INSERT INTO screen_hardware_sections(screen_id,section,fields,version,updated_at) VALUES($1,$2,$3,$4,now())',[ids[key],section,fields,crypto.randomUUID()]);
+ for(const [key,section,fields] of [['LED','ledDisplay',{manufacturer:'LEDManufacturer',resolution:'2000 x 800',width_mm:'5100',height_mm:'2100'}],['LED','lcd',{tv_model:'INACTIVE-HARDWARE-DO-NOT-EXPORT'}],['LCD','lcd',{tv_model:'LCDModel32',tv_size:'32',resolution:'1920 × 1080'}],['Video Wall','video_wall',{display_qty:'25',total_width_mm:'6500',resolution:'3840 × 2160',playback_resolution:'5760 × 2160'}]])await pool.query('INSERT INTO screen_hardware_sections(screen_id,section,fields,version,updated_at) VALUES($1,$2,$3,$4,now())',[ids[key],section,fields,crypto.randomUUID()]);
  await pool.query('INSERT INTO screen_ppm_inspections(screen_id,fields,version,updated_at) VALUES($1,$2,$3,now())',[ids.LED,{ppmDate:'2026-11-03',overallStatus:'Follow-up',network_cables:'Fail',findings:'Network requires attention.',correctiveAction:'Inspect cable.'},crypto.randomUUID()]);
  check((await get('?screenId='+ids.location)).status===404,'location cannot be exported as a screen');
  check((await get('?screenId='+ids.LED+'&locationPhotos=yes')).status===400,'invalid photo option rejected');
@@ -85,7 +85,10 @@ for expected in ['LEDManufacturer','5100','2100','Network requires attention.','
 assert 'Store entrance reference' not in a and 'Store entrance reference' in b
 assert 'INACTIVE-HARDWARE-DO-NOT-EXPORT' not in a
 assert 'LCDModel32' in c and 'LED display' not in c
+assert 'Playback resolution (px)\n1920 × 1080' in c.split('LCD TV',1)[0] and c.count('1920 × 1080') == 1
 assert '6500' in d and 'LCD TV' not in d
+assert 'Playback resolution (px)\n5760 × 2160' in d and d.count('5760 × 2160') == 1
+assert 'Resolution per display (px)' in d and d.count('3840 × 2160') == 1
 for content,own,model in [(c,'LCD TV','LCD shared player'),(d,'Video Wall','Video Wall shared player')]:
  assert content.index(own) < content.index('Media player') < content.index('PPM inspection')
  assert model in content and 'Screen photos (1)' in content

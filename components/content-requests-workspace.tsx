@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, type CSSProperties } from "react";
-import Link from "next/link";
 import { ArrowLeftRight, FileVideo, FolderOpen, Menu, Monitor, UserRound } from "lucide-react";
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -22,13 +21,13 @@ export default function ContentRequestsWorkspace({ clientId, clientName, clientL
   const [view, setView] = useState<"requests" | "media">("requests");
   const [busy, setBusy] = useState(false);
   return <SidebarProvider className="adm-shell cr-shell" data-client-workspace={clientId} style={{ "--sidebar-width": "15rem" } as CSSProperties}>
-    <Sidebar collapsible="offcanvas" className="adm-sidebar"><SidebarHeader className="adm-sidebar-header"><Link href="/content-requests" className="adm-brand"><ClientLogo className="adm-brand-icon" clientId={clientId} version={clientLogoKey} fallback={<Monitor size={23}/>}/><span><strong>{clientName.toUpperCase()}</strong><small>CONTENT PORTAL</small></span></Link></SidebarHeader>
+    <Sidebar collapsible="offcanvas" className="adm-sidebar"><SidebarHeader className="adm-sidebar-header"><a href="/content-requests" className="adm-brand"><ClientLogo className="adm-brand-icon" clientId={clientId} version={clientLogoKey} fallback={<Monitor size={23}/>}/><span><strong>{clientName.toUpperCase()}</strong><small>CONTENT PORTAL</small></span></a></SidebarHeader>
       <SidebarContent className="adm-sidebar-content">
         <SidebarGroup><SidebarGroupContent><ContentNavigation view={view} change={setView} busy={busy}/></SidebarGroupContent></SidebarGroup>
         <div className="adm-sidebar-divider"/>
         <SidebarGroup><SidebarGroupContent><SidebarMenu>
-          {canSwitchClient && <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><Link href="/workspaces"><ArrowLeftRight size={19}/><span>Switch client</span></Link></SidebarMenuButton></SidebarMenuItem>}
-          <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><Link href="/account"><UserRound size={19}/><span>My account</span></Link></SidebarMenuButton></SidebarMenuItem>
+          {canSwitchClient && <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><a href="/workspaces"><ArrowLeftRight size={19}/><span>Switch client</span></a></SidebarMenuButton></SidebarMenuItem>}
+          <SidebarMenuItem><SidebarMenuButton asChild size="lg" className="adm-nav-button"><a href="/account"><UserRound size={19}/><span>My account</span></a></SidebarMenuButton></SidebarMenuItem>
         </SidebarMenu></SidebarGroupContent></SidebarGroup>
       </SidebarContent>
       <SidebarFooter className="adm-sidebar-footer"><div className="adm-account"><span className="adm-account-avatar">{accountEmail.slice(0, 1).toUpperCase()}</span><div><strong>Client account</strong><small>{accountEmail}</small></div><SignOut className="adm-signout"/></div></SidebarFooter>

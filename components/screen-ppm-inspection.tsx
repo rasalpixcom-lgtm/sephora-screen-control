@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { clientFetch } from "@/lib/client-fetch";
 import {
   ppmChecks,
@@ -67,10 +68,9 @@ export default function ScreenPpmInspection({ screenId, onLeaveGuard }: Props) {
       return true;
     };
     onLeaveGuard?.(guard);
-    const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty || saving) { event.preventDefault(); event.returnValue = ""; } };
-    window.addEventListener("beforeunload", beforeUnload);
-    return () => { onLeaveGuard?.(null); window.removeEventListener("beforeunload", beforeUnload); };
+    return () => onLeaveGuard?.(null);
   }, [dirty, onLeaveGuard, record.fields, saving]);
+  useUnsavedWork(dirty, saving);
 
   function setField(key: keyof PpmFields, value: string) {
     setDraft(current => {

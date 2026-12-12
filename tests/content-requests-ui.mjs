@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { build } from "esbuild";
-import { contentAssignmentsChanged, contentScreenSize } from "../lib/content-requests.ts";
+import { contentAssignmentsChanged, contentScreenSize, matchContentVideo } from "../lib/content-requests.ts";
 
 for (const separator of ["x", "X", "×", "*"]) {
   assert.deepEqual(contentScreenSize(`Animation Table 1920 ${separator} 1080`, null), { width: 1920, height: 1080 });
@@ -10,6 +10,47 @@ assert.deepEqual(contentScreenSize("Animation Table", "1920*1080"), { width: 192
 assert.deepEqual(contentScreenSize("Animation Table 1920 × 1080", "1920*1080"), { width: 1920, height: 1080 });
 assert.deepEqual(contentScreenSize("Animation Table 2300 x 800", "1920*1080"), { width: null, height: null });
 assert.deepEqual(contentScreenSize("Animation Table 1920", "x1080"), { width: null, height: null });
+assert.deepEqual(contentScreenSize("LCD portrait 1080×1920", " ", "LCD"), { width: 1080, height: 1920 });
+assert.deepEqual(contentScreenSize("LCD without a size in its name", "1080x1920", "LCD"), { width: 1080, height: 1920 });
+assert.deepEqual(contentScreenSize("LCD portrait 1080×1920", "1080*1920", "LCD"), { width: 1080, height: 1920 });
+const lcdConflict = contentScreenSize("LCD portrait 1080×1920", "1920 × 1080", "LCD");
+assert.deepEqual([lcdConflict.width, lcdConflict.height], [1920, 1080]);
+assert.match(lcdConflict.resolutionWarning, /1080 × 1920.*saved playback resolution of 1920 × 1080/);
+assert.deepEqual(contentScreenSize("LCD 1920×1080", "1080×1920x2", "LCD"), { width: null, height: null });
+assert.deepEqual(contentScreenSize("Video Wall 4098 × 1536", null, "Video Wall"), { width: 4098, height: 1536 });
+assert.deepEqual(contentScreenSize("Video Wall", "1366x768", "Video Wall"), { width: 1366, height: 768 });
+const wallConflict = contentScreenSize("Video Wall 4098 × 1536", "1366 × 768", "Video Wall");
+assert.match(wallConflict.resolutionWarning, /4098 × 1536.*saved playback resolution of 1366 × 768/);
+assert.equal(matchContentVideo(wallConflict, { width: 1366, height: 768, status: "ready" }), "ready");
+assert.equal(matchContentVideo(wallConflict, { width: 4098, height: 1536, status: "ready" }), "mismatch");
+for (const measurements of ["2.5 x 1.5", "2.5 x 1", "2 x 1.5", "2,5 × 1,5", ".5 x 2"]) {
+  const wallName = `Front Video Wall ${measurements} m`;
+  assert.deepEqual(contentScreenSize(wallName, null, "Video Wall"), { width: null, height: null }, wallName);
+  assert.deepEqual(contentScreenSize(wallName, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080 }, wallName);
+}
+assert.deepEqual(contentScreenSize("Wall 2.5 x 1.5 m,1920x1080.", null, "Video Wall"), { width: 1920, height: 1080 });
+for (const measurement of ["3 × 2 m", "300x200cm", "3000 X 2000 mm", "3 x 2 (metres)", "6 x 4 feet", "36 x 24 in", "36x24in", "3 × 2′", "36 × 24 ″", "3 × 2'", '36 × 24"', '36 × 24 "']) {
+  assert.deepEqual(contentScreenSize(`Video Wall ${measurement}`, null, "Video Wall"), { width: null, height: null }, measurement);
+}
+for (const measurement of ["3 × 2 m", "3 × 2′", "36 × 24″", "36 × 24 in.", "3 × 2'", '36 × 24"', '36 × 24 "']) {
+  const wallWithMeasurements = `Front Video Wall ${measurement}, 1920 × 1080 px`;
+  assert.deepEqual(contentScreenSize(wallWithMeasurements, null, "Video Wall"), { width: 1920, height: 1080 }, measurement);
+  assert.deepEqual(contentScreenSize(wallWithMeasurements, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080 }, measurement);
+}
+for (const name of [
+  "1920x1080 in the lobby", "1920x1080 Main Wall", "1920x1080 München",
+  "1920x1080 in-store entrance", "1920x1080 in‑store entrance", "1920x1080in-store entrance",
+  'Monitor "1920x1080"', "Monitor ' 1920x1080 '", 'Monitor "Lobby 1920x1080"', "Monitor “1920x1080”",
+  'Monitor 1920x1080 "Lobby"', 'Wall 36 × 24", 1920x1080', 'Wall 36 × 24 ", 1920x1080', "36 x 24 in - 1920x1080 px",
+]) {
+  assert.deepEqual(contentScreenSize(name, null, "Video Wall"), { width: 1920, height: 1080 }, name);
+}
+const ledPlayback = contentScreenSize("LED 2300×800", "2300 × 800", "LED", "1920x720");
+assert.deepEqual(ledPlayback, { width: 1920, height: 720 });
+assert.equal(matchContentVideo(ledPlayback, { width: 1920, height: 720, status: "ready" }), "ready");
+assert.equal(matchContentVideo(ledPlayback, { width: 2300, height: 800, status: "ready" }), "mismatch");
+assert.deepEqual(contentScreenSize("LED 2300×800", "2300 × 800", "LED", ""), { width: 2300, height: 800 });
+assert.deepEqual(contentScreenSize("LED 2300×800", "1920 × 720", "LED"), { width: null, height: null });
 
 const mocks = {
   react: "export const useState=hooks.state,useRef=value=>hooks.state(()=>({current:value}))[0],useMemo=compute=>compute(),useCallback=hooks.callback,useEffect=hooks.effect;",
@@ -79,7 +120,8 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
     }
     if (url.searchParams.has("page")) {
       if (optionsForList && url.searchParams.get("page") === "2") return optionsForList();
-      return Response.json({ requests: requestFixtures, screens: options.screens ?? [], groups: [], hasMore });
+      const data = { requests: requestFixtures, screens: options.screens ?? [], groups: [], hasMore };
+      return options.listResponse?.(data, fetchOptions.signal) ?? Response.json(data);
     }
     if (url.searchParams.has("id")) {
       if (detailResponse) return detailResponse(url.searchParams.get("id"));
@@ -89,24 +131,15 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
   }
   const { writeResponse, detailResponse, hasMore = false, pageTwoResponse: optionsForList } = options;
   const { adminAccountId = "review-admin", clientId = "review-client", reviewDrafts = new Map() } = options;
-  const documentListeners = new Map();
+  const windowListeners = new Map();
   const location = new URL("http://127.0.0.1/admin/content-requests");
-  class LinkElement {
-    constructor(props) {
-      this.props = props;
-      this.href = new URL(props.href, location).href;
-    }
-    closest(selector) { return selector === "a[href]" ? this : null; }
-    getAttribute(name) { return this.props[name] ?? null; }
-    hasAttribute(name) { return Object.hasOwn(this.props, name); }
-  }
   const context = vm.createContext({
-    module: { exports: {} }, hooks, testFetch, reviewDrafts, AbortController, TextEncoder, URL, URLSearchParams, Element: LinkElement,
+    module: { exports: {} }, hooks, testFetch, reviewDrafts, AbortController, TextEncoder, URL, URLSearchParams,
     crypto: { getRandomValues: crypto.getRandomValues.bind(crypto) },
-    window: { location, addEventListener: ignore, removeEventListener: ignore, confirm: options.confirm ?? (() => true), setTimeout: setImmediate, clearTimeout: clearImmediate },
-    document: {
-      addEventListener: (name, listener) => documentListeners.set(name, listener),
-      removeEventListener: name => documentListeners.delete(name),
+    window: {
+      location, confirm: options.confirm ?? (() => true), setTimeout: setImmediate, clearTimeout: clearImmediate,
+      addEventListener: (name, listener) => windowListeners.set(name, listener),
+      removeEventListener: (name, listener) => { if (windowListeners.get(name) === listener) windowListeners.delete(name); },
     },
   });
   vm.runInContext(outputFiles[0].text, context);
@@ -124,17 +157,17 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
   render();
   await settle();
   const button = label => find("button", item => text(item).trim() === label);
-  function clickLink(label) {
-    const { props } = find("a", item => text(item).trim() === label);
+  function wouldWarnOnUnload() {
+    render();
     const event = {
-      target: new LinkElement(props), button: 0, defaultPrevented: false,
-      preventDefault() { this.defaultPrevented = true; }, stopPropagation: ignore,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
     };
-    documentListeners.get("click")?.(event);
-    return !event.defaultPrevented;
+    windowListeners.get("beforeunload")?.(event);
+    return event.defaultPrevented;
   }
   function unmount() { for (const slot of slots) slot?.cleanup?.(); }
-  return { render, find, button, clickLink, unmount, refreshes, writes, mediaQueries, open: label => find("button", item => text(item).startsWith(label)).props.onClick() };
+  return { render, find, button, wouldWarnOnUnload, unmount, refreshes, writes, mediaQueries, open: label => find("button", item => text(item).startsWith(label)).props.onClick() };
 }
 
 const failedPage = await panel(false, fixtures, { hasMore: true,
@@ -232,7 +265,7 @@ await settle();
 assert.deepEqual(reviewPanel.writes, [{ action: "cms", id: fixtures[0].id, version: fixtures[0].version }], "Creating CMS drafts does not publish the review note");
 assert.equal(reviewNote().value, "Please verify the display before rollout.", "Creating CMS drafts preserves the pending note");
 
-// Browser Back/Forward can remount the panel in the same document without a link click.
+// Remounting within the same document preserves an active review note.
 reviewPanel.unmount();
 reviewPanel = await openReviewPanel();
 reviewPanel.open("Second request");
@@ -261,15 +294,10 @@ reviewPanel.open("First request");
 assert.equal(reviewNote().value, fixtures[0].reviewNote, "Reopening after an explicit discard restores the saved note");
 
 reviewNote().onChange({ target: { value: "Keep this note before opening CMS." } });
-confirmDiscard = false;
-assert.equal(reviewPanel.clickLink("CMS update"), false, "Canceling the CMS link leaves the request open");
-assert.equal(reviewNote().value, "Keep this note before opening CMS.");
-confirmDiscard = true;
-assert.equal(reviewPanel.clickLink("CMS update"), true, "Confirming discard allows the CMS link");
-reviewPanel.unmount();
-reviewPanel = await openReviewPanel();
-reviewPanel.open("First request");
-assert.equal(reviewNote().value, fixtures[0].reviewNote, "Confirming discard from an app link clears the pending note");
+assert.equal(reviewPanel.find("a", item => text(item).trim() === "CMS update").props.href, "/admin/cms-support?id=cms-fixture");
+assert.equal(reviewPanel.wouldWarnOnUnload(), true, "Browser navigation asks before leaving a pending note");
+assert.equal(discardPrompts.length, 2, "Document navigation relies on a single browser prompt");
+assert.equal(reviewNote().value, "Keep this note before opening CMS.", "Canceling the browser prompt keeps the note");
 
 reviewNote().onChange({ target: { value: "Please provide a matching video." } });
 reviewPanel.button("Request changes").props.onClick();
@@ -279,7 +307,8 @@ assert.deepEqual(reviewPanel.writes.at(-1), {
 });
 reviewPanel.button("All requests").props.onClick();
 await settle();
-assert.equal(discardPrompts.length, 4, "Saving the review note clears the navigation warning");
+assert.equal(discardPrompts.length, 2, "Saving the review note clears the in-page navigation warning");
+assert.equal(reviewPanel.wouldWarnOnUnload(), false, "Saving the review note clears the browser navigation warning");
 reviewFixtures[0] = { ...reviewFixtures[0], reviewNote: "Newer published feedback" };
 reviewPanel.unmount();
 reviewPanel = await openReviewPanel();
@@ -299,7 +328,7 @@ assert.equal(reviewPanel.render().some(node => node.type === "textarea"), false,
 assert.ok(reviewPanel.find("p", node => text(node) === "Playback was verified."));
 reviewPanel.button("All requests").props.onClick();
 await settle();
-assert.equal(discardPrompts.length, 4, "A completed request does not restore a dirty draft or prompt when closing");
+assert.equal(discardPrompts.length, 2, "A completed request does not restore a dirty draft or prompt when closing");
 reviewPanel.unmount();
 console.log("Admin notes survive a remount, are isolated by request, client, and account, and clear after discard or publish. Completed requests show published feedback.");
 
@@ -380,14 +409,18 @@ assert.ok(lostDraft.find("p", item => text(item).includes("private correction dr
 
 const submittedFixture = { ...fixtures[0], targets: [{ ...archiveTarget, archived: false, cmsId: "cms-fixture" }] };
 let receiptChecks = 0;
+let committedFingerprint;
 const lostSubmission = await panel(false, [submittedFixture], {
-  writeResponse(_body, count) {
-    if (count === 1) throw new TypeError("The submit response was lost");
+  writeResponse(body, count) {
+    if (count === 1) {
+      committedFingerprint = body.assignmentFingerprint;
+      throw new TypeError("The submit response was lost");
+    }
     return Response.json({ error: "This request changed elsewhere." }, { status: 409 });
   },
   detailResponse() {
     if (++receiptChecks === 1) return Response.json({ error: "Unavailable" }, { status: 503 });
-    return Response.json({ request: { ...submittedFixture, version: "saved-submission", status: "submitted", editable: false } });
+    return Response.json({ request: { ...submittedFixture, assignmentFingerprint: committedFingerprint, version: "saved-submission", status: "submitted", editable: false } });
   },
 });
 lostSubmission.open("First request");
@@ -406,6 +439,23 @@ submitForm(lostSubmission);
 await settle();
 assert.deepEqual(lostSubmission.writes[0], lostSubmission.writes[1], "trying again keeps the original ID and version");
 assert.ok(lostSubmission.find("div", item => item.props.role === "status" && text(item) === "Request submitted for review."));
+
+const differentlyReviewedSubmission = await panel(false, [submittedFixture], {
+  writeResponse() { return Response.json({ error: "This request changed elsewhere." }, { status: 409 }); },
+  detailResponse() {
+    return Response.json({ request: {
+      ...submittedFixture, assignmentFingerprint: "0".repeat(64), version: "another-submission", status: "submitted", editable: false,
+    } });
+  },
+});
+differentlyReviewedSubmission.open("First request");
+differentlyReviewedSubmission.button("Edit request").props.onClick();
+differentlyReviewedSubmission.render();
+await settle();
+submitForm(differentlyReviewedSubmission);
+await settle();
+assert.ok(differentlyReviewedSubmission.find("div", item => item.props.role === "alert" && text(item).includes("This request changed elsewhere.")));
+assert.ok(differentlyReviewedSubmission.find("form", () => true), "a conflict cannot confirm a submission from a different assignment review");
 
 const changedElsewhere = await panel(false, [fixtures[0]], {
   writeResponse() { return Response.json({ error: "This request changed elsewhere." }, { status: 409 }); },
@@ -522,8 +572,41 @@ submitForm(pendingMedia);
 assert.equal(pendingMedia.writes[0].action, "submit");
 assert.equal(pendingMedia.writes[0].folderId, otherFolderId);
 assert.equal(pendingMedia.writes[0].targets[0].assetId, shared.id);
+assert.match(pendingMedia.writes[0].assignmentFingerprint, /^[a-f0-9]{64}$/);
 assert.equal(pendingMedia.writes[0].incompleteAcknowledgement, undefined);
 await settle();
+
+const movedInventory = [{ ...singleScreen[0], location: "Original destination" }];
+const movedAssignment = await panel(false, [], {
+  screens: movedInventory,
+  mediaResponse: () => commonAssets,
+  writeResponse(body, count) {
+    if (count === 1) {
+      movedInventory[0] = { ...movedInventory[0], locationId: "new-location", location: "New destination", region: "New region" };
+      return Response.json({ error: "Screen assignments changed. Review the updated locations, videos and warnings before submitting again.", code: contentAssignmentsChanged }, { status: 409 });
+    }
+    return Response.json({ request: { ...fixtures[0], id: body.id, status: "submitted", editable: false } });
+  },
+});
+movedAssignment.button("New request").props.onClick();
+movedAssignment.render();
+await settle();
+movedAssignment.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+movedAssignment.button("Use video").props.onClick();
+assert.ok(movedAssignment.find("small", item => text(item).startsWith("Original destination")));
+submitForm(movedAssignment);
+await settle();
+movedAssignment.render();
+await settle();
+assert.equal(movedAssignment.writes.length, 1, "a refreshed move never submits automatically");
+assert.ok(movedAssignment.find("small", item => text(item).startsWith("New destination · New region")));
+assert.ok(movedAssignment.find("div", item => item.props.role === "alert" && text(item).includes("updated locations")));
+submitForm(movedAssignment);
+await settle();
+assert.notEqual(movedAssignment.writes[1].assignmentFingerprint, movedAssignment.writes[0].assignmentFingerprint);
+assert.equal(movedAssignment.writes[1].incompleteAcknowledgement, undefined);
+assert.ok(movedAssignment.find("div", item => text(item) === "Request submitted for review."));
+console.log("PASS a ready assignment refreshes the visible destination and waits for the uploader to submit again");
 
 const mismatchInventory = [...singleScreen];
 const mismatched = await panel(false, [], {
@@ -555,6 +638,7 @@ await settle();
 mismatched.render();
 await settle();
 assert.match(mismatched.writes[0].incompleteAcknowledgement, /^[a-f0-9]{64}$/);
+assert.equal(mismatched.writes[0].assignmentFingerprint, mismatched.writes[0].incompleteAcknowledgement);
 assert.ok(mismatched.find("span", item => text(item) === "2560 × 1080"));
 assert.ok(mismatched.find("div", item => item.props.role === "alert" && text(item).includes("Screen assignments changed")));
 assert.equal(acknowledgement().checked, false);
@@ -567,5 +651,184 @@ assert.match(mismatched.writes[1].incompleteAcknowledgement, /^[a-f0-9]{64}$/);
 assert.notEqual(mismatched.writes[1].incompleteAcknowledgement, mismatched.writes[0].incompleteAcknowledgement);
 assert.ok(mismatched.find("div", item => text(item) === "Request submitted for review."));
 console.log("PASS submission waits for current folder data and requires a fresh confirmation after a screen size changes");
+
+const resolutionWarning = "The screen name says 1280 × 720. LCD hardware records 1920 × 1080. Using 1920 × 1080 for video matching.";
+const lcdScreen = { ...singleScreen[0], id: "lcd-screen", name: "LCD 1280 x 720", resolutionWarning };
+const lcdAssignment = await panel(false, [], { screens: [lcdScreen], mediaResponse: () => commonAssets });
+lcdAssignment.button("New request").props.onClick();
+lcdAssignment.render();
+await settle();
+lcdAssignment.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+const assignmentWarning = lcdAssignment.find("small", item => text(item) === resolutionWarning);
+const lcdSelect = children(lcdAssignment.find("label", item => text(item).startsWith("Video for LCD")))
+  .find(item => item.type === "select");
+assert.ok(assignmentWarning.props.id);
+assert.equal(lcdSelect.props["aria-describedby"], assignmentWarning.props.id, "The video selector announces the resolution warning");
+assert.equal(lcdAssignment.render().filter(item => item.type === "small" && text(item) === resolutionWarning).length, 1);
+lcdAssignment.button("Use video").props.onClick();
+assert.ok(lcdAssignment.find("span", item => text(item) === "1 of 1 ready"));
+submitForm(lcdAssignment);
+await settle();
+assert.equal(lcdAssignment.writes[0].action, "submit");
+assert.equal(lcdAssignment.writes[0].incompleteAcknowledgement, undefined, "The resolution note does not turn a matching video into an incomplete assignment");
+
+const lcdReview = await panel(true, [{
+  ...fixtures[0], status: "submitted", editable: false,
+  targets: [{ ...archiveTarget, screen: lcdScreen, assetId: shared.id, assetName: shared.name }],
+}]);
+lcdReview.open("First request");
+assert.ok(lcdReview.find("small", item => text(item) === resolutionWarning));
+assert.equal(lcdReview.button("Create CMS drafts").props.disabled, false);
+console.log("PASS LCD disagreement appears for uploaders and admins without blocking a matching video");
+
+const newRequestInventory = Promise.withResolvers();
+const currentLcdVideo = { ...shared, id: "current-lcd-video", name: "Current LCD.mp4", width: 1280, height: 720 };
+let newRequestInventoryReads = 0;
+const lcdCreator = await panel(false, [], {
+  screens: [lcdScreen],
+  mediaResponse: () => ({ ...commonAssets, assets: [shared, currentLcdVideo] }),
+  listResponse: data => ++newRequestInventoryReads === 1 ? Response.json(data) : newRequestInventory.promise,
+});
+lcdCreator.button("New request").props.onClick();
+const addToNewRequest = () => lcdCreator.find("button", item => text(item).startsWith("Add matching"));
+assert.ok(lcdCreator.find("span", item => text(item) === "Refreshing screens…"));
+assert.equal(addToNewRequest().props.disabled, true);
+assert.equal(lcdCreator.button("Submit request").props.disabled, true);
+newRequestInventory.resolve(Response.json({ requests: [], groups: [], screens: [{ ...lcdScreen, width: 1280, height: 720, resolutionWarning: undefined }] }));
+await settle();
+assert.equal(newRequestInventoryReads, 2);
+assert.equal(addToNewRequest().props.disabled, false);
+addToNewRequest().props.onClick();
+lcdCreator.button("Use video").props.onClick();
+assert.ok(lcdCreator.find("span", item => text(item) === "1 of 1 ready"));
+submitForm(lcdCreator);
+await settle();
+assert.equal(lcdCreator.writes[0].targets[0].assetId, currentLcdVideo.id);
+assert.equal(lcdCreator.writes[0].incompleteAcknowledgement, undefined);
+console.log("PASS a new request waits for updated screen inventory and suggests the video for the new size");
+
+const formerLcdSize = { ...lcdScreen, width: 1280, height: 720, resolutionWarning: undefined };
+const formerLcdTarget = { ...archiveTarget, screen: formerLcdSize, assetId: shared.id, assetName: shared.name, match: "mismatch" };
+const lcdCorrection = { ...fixtures[0], folderId, targets: [formerLcdTarget] };
+const currentLcdCorrection = { ...lcdCorrection, targets: [{ ...formerLcdTarget, screen: lcdScreen, match: "ready" }] };
+const editInventory = Promise.withResolvers(), retryInventory = Promise.withResolvers();
+let lcdInventoryReads = 0, listWithCurrentInventory;
+const lcdEditor = await panel(false, [lcdCorrection], {
+  screens: [formerLcdSize], mediaResponse: () => commonAssets,
+  detailResponse: () => Response.json({ request: currentLcdCorrection }),
+  listResponse(data) {
+    lcdInventoryReads++;
+    if (lcdInventoryReads === 2) return editInventory.promise;
+    if (lcdInventoryReads === 3) {
+      listWithCurrentInventory = { ...data, requests: [currentLcdCorrection], screens: [lcdScreen] };
+      return retryInventory.promise;
+    }
+    return Response.json(data);
+  },
+});
+lcdEditor.open("First request");
+lcdEditor.button("Refresh status").props.onClick();
+await settle();
+assert.ok(lcdEditor.find("small", item => text(item) === resolutionWarning));
+lcdEditor.button("Edit request").props.onClick();
+lcdEditor.render();
+await settle();
+const editingLcdSelect = () => children(lcdEditor.find("label", item => text(item).startsWith("Video for LCD")))
+  .find(item => item.type === "select");
+assert.ok(lcdEditor.find("span", item => text(item) === "Refreshing screens…"));
+assert.equal(editingLcdSelect().props.disabled, true);
+assert.equal(lcdEditor.button("Submit request").props.disabled, true);
+lcdEditor.find("textarea", () => true).props.onChange({ target: { value: "Keep these correction notes." } });
+submitForm(lcdEditor);
+assert.equal(lcdEditor.writes.length, 0);
+
+editInventory.resolve(Response.json({ error: "Could not load screen inventory." }, { status: 503 }));
+await settle();
+assert.ok(lcdEditor.find("div", item => item.props.role === "alert" && text(item).includes("Could not load screen inventory.")));
+assert.equal(lcdEditor.button("Submit request").props.disabled, true);
+lcdEditor.button("Retry loading screens").props.onClick();
+assert.equal(editingLcdSelect().props.disabled, true);
+retryInventory.resolve(Response.json(listWithCurrentInventory));
+await settle();
+assert.ok(lcdEditor.find("small", item => text(item) === resolutionWarning));
+assert.ok(lcdEditor.find("span", item => text(item) === "1 of 1 ready"));
+assert.ok(lcdEditor.render().every(item => item.props.role !== "alert"));
+assert.equal(editingLcdSelect().props.disabled, false);
+assert.ok(children(editingLcdSelect()).some(item => item.type === "option" && item.props.value === shared.id && !item.props.disabled));
+assert.equal(lcdEditor.button("Submit request").props.disabled, false);
+submitForm(lcdEditor);
+await settle();
+assert.equal(lcdEditor.writes[0].notes, "Keep these correction notes.");
+assert.equal(lcdEditor.writes[0].incompleteAcknowledgement, undefined);
+console.log("PASS editing a refreshed LCD request waits for inventory and preserves the correction on retry");
+
+for (const { action, failBeforeSave = false } of [
+  { action: "Cancel" },
+  { action: "Save draft" },
+  { action: "Save draft", failBeforeSave: true },
+]) {
+  const inventory = Promise.withResolvers(), saveResponse = Promise.withResolvers();
+  const original = { ...fixtures[0], status: "draft" };
+  let inventorySignal, reads = 0;
+  const editor = await panel(false, [original], {
+    listResponse(data, signal) {
+      if (++reads !== 2) return Response.json(data);
+      inventorySignal = signal;
+      return inventory.promise;
+    },
+    writeResponse: body => saveResponse.promise.then(() => Response.json({
+      request: { ...original, version: "version-2", notes: body.notes },
+    })),
+  });
+  editor.open(original.campaignName);
+  editor.button("Edit request").props.onClick();
+  assert.equal(inventorySignal?.aborted, false);
+  editor.find("textarea", () => true).props.onChange({ target: { value: "Draft notes before inventory loads." } });
+  assert.equal(editor.button(action).props.disabled, false);
+  editor.button(action).props.onClick();
+
+  const failInventory = () => inventory.resolve(Response.json({ error: "Screen refresh failed." }, { status: 503 }));
+  if (failBeforeSave) {
+    failInventory();
+    await settle();
+  }
+  if (action === "Save draft") {
+    assert.equal(editor.writes.at(0)?.notes, "Draft notes before inventory loads.");
+    saveResponse.resolve();
+    await settle();
+  } else assert.equal(editor.writes.length, 0);
+
+  assert.equal(editor.button("Refresh status").props.disabled, false);
+  if (!failBeforeSave) {
+    assert.equal(inventorySignal.aborted, true);
+    failInventory();
+    await settle();
+  }
+  assert.ok(editor.render().every(item => item.props.role !== "alert"));
+  if (action === "Save draft") assert.ok(editor.find("div", item => item.props.role === "status" && text(item) === "Draft saved."));
+}
+console.log("PASS canceling or saving a draft cancels its inventory refresh and clears edit errors");
+
+const failedEditInventory = Promise.withResolvers();
+const draftSaveError = "Choose a valid playback period.";
+const retainedDraftNotes = "Keep the notes after both failures.";
+let failedEditReads = 0;
+const failedEdit = await panel(false, [{ ...fixtures[0], status: "draft" }], {
+  listResponse: data => ++failedEditReads === 2 ? failedEditInventory.promise : Response.json(data),
+  writeResponse: () => Response.json({ error: draftSaveError }, { status: 400 }),
+});
+failedEdit.open("First request");
+failedEdit.button("Edit request").props.onClick();
+failedEdit.find("textarea", () => true).props.onChange({ target: { value: retainedDraftNotes } });
+failedEdit.button("Save draft").props.onClick();
+await settle();
+const visibleSaveError = () => failedEdit.find("div", item => item.props.role === "alert" && text(item).includes(draftSaveError));
+assert.ok(visibleSaveError());
+failedEditInventory.resolve(Response.json({ error: "Screen refresh failed." }, { status: 503 }));
+await settle();
+assert.ok(visibleSaveError());
+assert.equal(failedEdit.find("textarea", () => true).props.value, retainedDraftNotes);
+assert.equal(failedEdit.button("Retry loading screens").props.disabled, false);
+console.log("PASS a failed inventory refresh preserves the save error and draft notes");
 
 console.log("Content request resolution, recovery after lost writes, refresh cancellation, LAN creation, release selection, and staff media navigation checks passed.");

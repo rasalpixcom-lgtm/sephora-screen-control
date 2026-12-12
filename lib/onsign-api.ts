@@ -50,7 +50,13 @@ function player(value: unknown): OnSignPlayer {
 // One cache per integration instance, with workspace and credential identity. Dependencies are injectable for tests; production
 // always uses the fixed HTTPS endpoint, and never sends a mutation to OnSign.
 export function createOnSignClient(environment: { token: () => string | undefined; organizationId?: () => string | undefined; clientId?: () => string; fetch: typeof fetch; now: () => number }) {
-  type Entry = { until: number; task: Promise<unknown> };
+  type Entry = {
+    until: number;
+    task: Promise<unknown>;
+    status: "pending" | "success" | "error" | "rate-limited";
+    stale?: boolean;
+    invalidatePagesOnSuccess?: string;
+  };
   type Context = { clientId: string; credential: string; organizationId: string | null; identity: string };
   const cache = new Map<string, Entry>();
   let identity = "";
@@ -82,25 +88,52 @@ export function createOnSignClient(environment: { token: () => string | undefine
       return object(result.data);
     } catch (error) { if (error instanceof OnSignApiError) throw error; throw unavailable(); }
   }
-  async function cached<T>(scope: Context, name: string, ttl: number, work: () => Promise<T>): Promise<T> {
+  function invalidatePages(prefix: string) {
+    for (const [key, page] of cache) {
+      if (!key.startsWith(prefix) || page.status === "rate-limited") continue;
+      // A pending page can still return a provider rate limit. Keep its request
+      // shared, but require a fresh result when it finishes without a rate limit.
+      if (page.status === "pending") page.stale = true;
+      else cache.delete(key);
+    }
+  }
+
+  async function cached<T>(scope: Context, name: string, ttl: number, work: () => Promise<T>, options: {
+    refresh?: "result" | "error";
+    invalidatePagesOnSuccess?: string;
+  } = {}): Promise<T> {
     const key = `${scope.identity}:${name}`;
     const prior = cache.get(key);
-    if (prior && prior.until > environment.now()) return prior.task as Promise<T>;
+    const { refresh, invalidatePagesOnSuccess } = options;
+    if (prior?.status === "pending") {
+      if (invalidatePagesOnSuccess) prior.invalidatePagesOnSuccess = invalidatePagesOnSuccess;
+      if (!prior.stale) return prior.task as Promise<T>;
+      await prior.task.catch(() => {});
+      return cached(scope, name, ttl, work, options);
+    }
+    const canRefresh = prior?.stale || (refresh && (prior?.status === "error" || (refresh === "result" && prior?.status === "success")));
+    if (prior && prior.until > environment.now() && (prior.status === "rate-limited" || !canRefresh)) return prior.task as Promise<T>;
     // Bound memory while retaining concurrent request deduplication.
-    if (cache.size >= 256) cache.delete(cache.keys().next().value!);
-    const entry: Entry = { until: Infinity, task: Promise.resolve() };
+    if (!prior && cache.size >= 256) cache.delete(cache.keys().next().value!);
+    const entry: Entry = { until: Infinity, task: Promise.resolve(), status: "pending", invalidatePagesOnSuccess };
     entry.task = work().then(value => {
       entry.until = environment.now() + ttl;
+      entry.status = "success";
+      if (entry.invalidatePagesOnSuccess) {
+        const current = cache.get(key);
+        if (!current || current === entry) invalidatePages(entry.invalidatePagesOnSuccess);
+      }
       return value;
     }, error => {
       entry.until = environment.now() + 30000;
+      entry.status = error instanceof OnSignApiError && error.status === 429 ? "rate-limited" : "error";
       throw error;
     });
     cache.set(key, entry);
     return entry.task as Promise<T>;
   }
 
-  async function organization(scope: Context) {
+  async function organization(scope: Context, retryFailure = false) {
     if (scope.organizationId) return scope.organizationId;
     if (scope.clientId !== "sephora") throw new OnSignApiError("Set an explicit OnSign organization ID for this client on the server.");
     return cached(scope, "organization", 300000, async () => {
@@ -126,7 +159,7 @@ export function createOnSignClient(environment: { token: () => string | undefine
         cursors.add(cursor); after = cursor;
       }
       throw new OnSignApiError("The OnSign organization list is too large. Set ONSIGN_ORGANIZATION_ID on the server.");
-    });
+    }, { refresh: retryFailure ? "error" : undefined });
   }
   function scopedOrganization(data: ObjectValue, id: string) {
     const nodes = object(data.organizations).nodes;
@@ -226,15 +259,18 @@ export function createOnSignClient(environment: { token: () => string | undefine
         return { player: result, fetchedAt: new Date(environment.now()).toISOString() };
       });
     },
-    section: async (id: string, section: OnSignSection, after: string | null = null, loop: OnSignLoop = "PRIMARY", groupId: string | null = null): Promise<OnSignSectionResult> => {
+    section: async (id: string, section: OnSignSection, after: string | null = null, loop: OnSignLoop = "PRIMARY", groupId: string | null = null, refresh = false): Promise<OnSignSectionResult> => {
       if (!validOnSignPlayerId(id) || !onSignSections.includes(section) || !onSignLoops.includes(loop)
         || (after !== null && (!after || after.length > 2048)) || (groupId !== null && !validOnSignPlayerId(groupId))
-        || (groupId !== null && section !== "content") || (section === "extended" && after !== null)) {
+        || (groupId !== null && section !== "content") || ((refresh || section === "extended") && after !== null)) {
         throw new OnSignApiError("Choose valid OnSign detail options.", 400);
       }
       const scope = context();
-      return cached(scope, JSON.stringify(["section", id, section, after, loop, groupId]), 60000, async () => {
-        const organizationId = await organization(scope), signal = AbortSignal.timeout(5000);
+      const sectionName = JSON.stringify(["section", id, section, loop, groupId]);
+      const pages = `${sectionName}:after:`;
+      const name = after === null ? sectionName : `${pages}${JSON.stringify(after)}`;
+      return cached(scope, name, 60000, async () => {
+        const organizationId = await organization(scope, refresh), signal = AbortSignal.timeout(5000);
         const variables = { organizationId, id, after, loop, groupId };
         if (groupId) {
           // A group is reachable only through the linked player's membership,
@@ -269,7 +305,7 @@ export function createOnSignClient(environment: { token: () => string | undefine
         const list = section === "content" ? result.loop === null ? null : object(result.loop)[loop === "TRIGGER" ? "triggers" : "items"] : result[{ alerts: "activeAlerts", captures: "screenCaptures", groups: "playerGroups" }[section]];
         return { section, fetchedAt, values: section === "content" && result.loop ? { loopId: text(object(result.loop).id), kind: text(object(result.loop).kind) } : null,
           ...(list === null ? { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null } } : connection(list, section === "content" && loop !== "TRIGGER")) };
-      });
+      }, refresh ? { refresh: "result", invalidatePagesOnSuccess: `${scope.identity}:${pages}` } : undefined);
     },
   };
 }
