@@ -12,7 +12,6 @@ const mocks = {
   "@/components/ui/dropdown-menu": 'export const DropdownMenu="menu",DropdownMenuContent="menu-content",DropdownMenuItem="menu-item",DropdownMenuTrigger="menu-trigger";',
   "@/components/sign-out": 'export default "sign-out";',
   "@/components/theme-toggle": 'export const ThemeToggle="theme-toggle";',
-  "./client-access-info": 'export default "client-access-info";',
   "./client-logo": 'export default "client-logo";',
   "@/lib/client-fetch": 'export const clientFetch=(...args)=>globalThis.networkCalls.push(args);',
 };

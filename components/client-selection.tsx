@@ -4,28 +4,30 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Pointer
 import Link from "next/link";
 import { ArrowLeft, ArrowLeftToLine, ArrowRight, Check, ChevronDown, GripVertical, RotateCcw, ShieldCheck } from "lucide-react";
 
+import { canAccessClient } from "@/lib/auth-policy";
 import { clientFetch } from "@/lib/client-fetch";
 import { clientCardIds, moveClientCard, sameClientCardOrder } from "@/lib/client-card-ordering";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import SignOut from "@/components/sign-out";
 import { ThemeToggle } from "@/components/theme-toggle";
-import ClientAccessInfo from "./client-access-info";
 import ClientLogo from "./client-logo";
 import "./client-selection.css";
 
 type Client = { id: string; name: string; logoKey?: string | null; backgroundKey?: string | null; role: string };
+type AdminOption = { id: string; label: string; clientIds: string[] | null };
 type Drag = {
   id: string; name: string; pointerId: number; startX: number; startY: number;
   x: number; y: number; active: boolean; original: string[]; originalReset: boolean;
 };
 
-export default function ClientSelection({ clients, email, orderUserId, admin = false, initialOrder = [], orderVersion = null }: {
-  admin?: boolean; clients: Client[]; email: string; orderUserId: string; initialOrder?: string[]; orderVersion?: string | null;
+export default function ClientSelection({ clients, email, orderUserId, admin = false, adminOptions = [], initialOrder = [], orderVersion = null }: {
+  admin?: boolean; adminOptions?: AdminOption[]; clients: Client[]; email: string; orderUserId: string; initialOrder?: string[]; orderVersion?: string | null;
 }) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [announcement, setAnnouncement] = useState("");
   const [saved, setSaved] = useState({ order: initialOrder, version: orderVersion });
+  const [adminFilter, setAdminFilter] = useState("");
   const [arranging, setArranging] = useState(false);
   const [saving, setSaving] = useState(false);
   const [draft, setDraft] = useState(() => clientCardIds(clients, initialOrder));
@@ -42,11 +44,14 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
   const frameRef = useRef<number | null>(null);
   const alphabetical = clientCardIds(clients);
   const savedIds = clientCardIds(clients, saved.order);
-  const displayedIds = arranging ? draft : savedIds;
+  const selectedAdmin = admin ? adminOptions.find(option => option.id === adminFilter) : undefined;
+  const filteredIds = selectedAdmin ? savedIds.filter(id => canAccessClient(selectedAdmin.clientIds, id)) : savedIds;
+  const displayedIds = arranging ? draft : filteredIds;
   const byId = new Map(clients.map(client => [client.id, client]));
   const dirty = !sameClientCardOrder(draft, savedIds) || (resetRequested && saved.order.length > 0);
   const editBusy = saving || draggingId !== null;
-  const canArrange = clients.some(client => client.role === "admin" || client.role === "controller");
+  const canArrange = (clients.length > 1 || saved.order.length > 0)
+    && clients.some(client => client.role === "admin" || client.role === "controller");
 
   useLayoutEffect(() => {
     const moved = movedControl.current;
@@ -75,6 +80,7 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
   }
 
   function arrange() {
+    if (selectedAdmin) return;
     updateDraft(savedIds);
     setResetRequested(false); setError(""); setArranging(true);
     setAnnouncement("Arrange your clients. Drag a handle or use the Move menu.");
@@ -223,18 +229,29 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
   return <main className="client-selection">
     <header>
       <span className="client-selection-brand">PIXCOM <small>SCREEN CONTROL</small></span>
-      {canArrange && (clients.length > 1 || saved.order.length > 0) && <div className="client-selection-order-actions">
+      {(admin || canArrange) && <div className="client-selection-order-actions">
           {arranging ? <>
             <button type="button" className="client-selection-order-reset" disabled={editBusy || (sameClientCardOrder(draft, alphabetical) && (resetRequested || saved.order.length === 0))} onClick={reset}><RotateCcw size={16} aria-hidden="true"/>Reset to A–Z</button>
             <button type="button" className="client-selection-order-button" disabled={editBusy} onClick={cancel}>Cancel</button>
             <button type="button" className="client-selection-order-button client-selection-order-save" disabled={editBusy || !dirty} onClick={() => void save()} aria-busy={saving}><Check size={16} aria-hidden="true"/>{saving ? "Saving…" : "Save order"}</button>
-          </> : <button ref={arrangeRef} type="button" className="client-selection-order-button" disabled={pending !== null} onClick={arrange}><GripVertical size={18} aria-hidden="true"/>Arrange clients</button>}
+          </> : <>
+            {admin && <label className="client-selection-admin-filter">Filter by admin
+              <select value={selectedAdmin?.id ?? ""} disabled={pending !== null} onChange={event => setAdminFilter(event.target.value)}>
+                <option value="">All clients</option>
+                {adminOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+              </select>
+            </label>}
+            {canArrange && <button ref={arrangeRef} type="button" className="client-selection-order-button"
+              disabled={pending !== null || Boolean(selectedAdmin)} title={selectedAdmin ? "Choose All clients to arrange the cards." : undefined}
+              onClick={arrange}><GripVertical size={18} aria-hidden="true"/>Arrange clients</button>}
+          </>}
       </div>}
       <div className="client-selection-session-actions"><ThemeToggle/><SignOut/></div>
     </header>
     <section>
       <div className="client-selection-heading">
         <div><h1>Choose client</h1><p>{email}</p></div>
+        {selectedAdmin && <p role="status">{selectedAdmin.clientIds === null ? "Access to all clients" : `${filteredIds.length} of ${savedIds.length} clients`}</p>}
       </div>
       {error && <p className="client-selection-error" role="alert">{error}</p>}
       <div className="client-selection-announcement" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
@@ -268,17 +285,15 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
                 <DropdownMenuItem disabled={index === draft.length - 1} onSelect={() => move(client, index + 1)}><ArrowRight aria-hidden="true"/>Move later</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div> : <div key={client.id} className="client-selection-card-slot">
-            <button type="button" disabled={pending !== null} onClick={() => void choose(client.id)} className={cardClass}
-              aria-label={pending === client.id ? `Opening ${client.name}` : `Open ${client.name}`} aria-busy={pending === client.id}>
-              {artwork(client)}
-              {pending === client.id && <span className="client-selection-opening" aria-hidden="true">Opening…</span>}
-            </button>
-            {admin && <ClientAccessInfo clientId={client.id} clientName={client.name} disabled={pending !== null}/>}
-          </div>;
+          </div> : <button type="button" key={client.id} disabled={pending !== null} onClick={() => void choose(client.id)} className={cardClass}
+            aria-label={pending === client.id ? `Opening ${client.name}` : `Open ${client.name}`} aria-busy={pending === client.id}>
+            {artwork(client)}
+            {pending === client.id && <span className="client-selection-opening" aria-hidden="true">Opening…</span>}
+          </button>;
         })}
       </div>
       {draggingId && <div ref={ghostRef} className="client-selection-drag-ghost" aria-hidden="true"><GripVertical size={18}/>{byId.get(draggingId)?.name}</div>}
+      {selectedAdmin && !filteredIds.length && <p>No active clients are assigned to this admin.</p>}
       {!clients.length && !admin && <><p>No clients are available. Contact your administrator.</p><Link href="/account">Manage your account</Link></>}
     </section>
   </main>;

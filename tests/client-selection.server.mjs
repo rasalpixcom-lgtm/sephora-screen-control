@@ -69,45 +69,42 @@ try {
  await pool.query("INSERT INTO client_memberships(client_id,user_id,role) VALUES('other',$1,'admin')",[adminId]);
  const select=async(id,session=cookie)=>{const r=await request('/api/workspaces',{clientId:id},session);assert.ok(r.ok,await r.clone().text());return session+'; '+r.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');};
  check((await fetch(origin+'/workspaces',{redirect:'manual'})).status===307,'picker requires sign in');
- const picker=await (await fetch(origin+'/workspaces',{headers:{Cookie:cookie}})).text();
+ const pickerResponse=await fetch(origin+'/workspaces',{headers:{Cookie:cookie}});
+ const picker=await pickerResponse.text();
  check(picker.includes('Sephora')&&picker.includes('Other Client')&&picker.includes('Private Client'),'picker lists every active client');
- const accessRoute='/api/workspaces/users?clientId=';
- check((picker.match(/aria-label="View users with access to /g) ?? []).length===3 && !picker.includes('View users with access to Administration'),
-  'all-clients Admin sees the info button on each client card');
- check((await request(accessRoute+'sephora')).status===401,'client user list requires sign-in');
- check((await request(accessRoute+'../other',undefined,cookie)).status===400,'client user list validates the client ID');
- check((await request(accessRoute+'unknown-client',undefined,cookie)).status===404,'client user list rejects an unknown client');
- const scopedEmail='scoped-roster@example.test', uploaderEmail='other-roster@example.test';
+ check(picker.includes('>Administration</strong>')&&picker.includes('Filter by admin')&&/<option[^>]*selected[^>]*>All clients<\/option>/.test(picker),
+  'All Clients Admin sees the Administration card and the filter defaults to All clients');
+ check(!picker.includes('View users with access to')&&(await request('/api/workspaces/users?clientId=sephora',undefined,cookie)).status===404,
+  'the client cards and application omit the retired user roster');
+ check(pickerResponse.headers.get('cache-control').includes('private') && pickerResponse.headers.get('cache-control').includes('no-store'),
+  'the signed-in picker and its admin filter data are private');
+ const scopedEmail='sara-filter@example.test';
  for (const account of [
-  {name:'Sephora Admin',email:scopedEmail,role:'admin',clientIds:['sephora']},
-  {name:'Other Uploader',email:uploaderEmail,role:'client_uploader',clientIds:['other']},
-  {name:'Global Controller',email:'global-roster@example.test',role:'controller'},
-  {name:'Disabled Controller',email:'disabled-roster@example.test',role:'controller',clientIds:['sephora']},
+  {name:'Sara Filter',email:scopedEmail,role:'admin',clientIds:['sephora']},
+  {name:'John Filter',email:'john-all-filter@example.test',role:'admin'},
+  {name:'John Filter',email:'john-other-filter@example.test',role:'admin',clientIds:['other']},
+  {name:'Disabled Filter Admin',email:'disabled-filter@example.test',role:'admin',clientIds:['sephora']},
+  {name:'Global Filter Controller',email:'controller-filter@example.test',role:'controller'},
+  {name:'Other Filter Uploader',email:'uploader-filter@example.test',role:'client_uploader',clientIds:['other']},
  ]) {
   const createdUser=await request('/api/users',{action:'create',...account,password},cookie);
   assert.ok(createdUser.ok,await createdUser.clone().text());
  }
- await pool.query("UPDATE auth_user SET disabled=true WHERE email='disabled-roster@example.test'");
- const rosterResponse=await request(accessRoute+'sephora',undefined,cookie);
- assert.ok(rosterResponse.ok);
- check(rosterResponse.headers.get('cache-control')==='private, no-store'&&rosterResponse.headers.get('vary').includes('Cookie')&&!rosterResponse.headers.has('set-cookie'),
-  'reading a client roster is private and never changes the selected workspace');
- const globalUsers=[
-  {name:'Administrator',email:'cms-admin@example.test',role:'admin',allClients:true},
-  {name:'Global Controller',email:'global-roster@example.test',role:'controller',allClients:true},
- ];
- assert.deepEqual((await rosterResponse.json()).users,[...globalUsers,{name:'Sephora Admin',email:scopedEmail,role:'admin',allClients:false}]);
- const otherRoster=await request(accessRoute+'other',undefined,cookie);
- assert.deepEqual((await otherRoster.json()).users,[...globalUsers,{name:'Other Uploader',email:uploaderEmail,role:'client_uploader',allClients:false}]);
- console.log('PASS client rosters return only the required fields for enabled users with assigned or all-client access');
+ await pool.query("UPDATE auth_user SET disabled=true WHERE email='disabled-filter@example.test'");
+ const fullPicker=await (await fetch(origin+'/workspaces',{headers:{Cookie:cookie}})).text();
+ check(fullPicker.includes('>Sara Filter</option>')&&fullPicker.includes('>John Filter (john-all-filter@example.test)</option>')
+  &&fullPicker.includes('>John Filter (john-other-filter@example.test)</option>')&&!fullPicker.includes(scopedEmail)
+  &&!fullPicker.includes('Disabled Filter Admin')&&!fullPicker.includes('Global Filter Controller')&&!fullPicker.includes('Other Filter Uploader'),
+  'filter lists enabled admins by name and uses email only to distinguish duplicate names');
  const scopedLogin=await request('/api/auth/sign-in/email',{email:scopedEmail,password});
  assert.ok(scopedLogin.ok);
  const scopedCookie=scopedLogin.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');
  const scopedPicker=await (await fetch(origin+'/workspaces',{headers:{Cookie:scopedCookie}})).text();
- check(scopedPicker.includes('Open Sephora')&&!scopedPicker.includes('View users with access to'),'scoped Admin can choose the client without seeing its user list button');
- check((await request(accessRoute+'sephora',undefined,scopedCookie)).status===403,'scoped Admin cannot read account lists through the client picker');
+ check(scopedPicker.includes('Open Sephora')&&!scopedPicker.includes('>Administration</strong>')&&!scopedPicker.includes('Filter by admin')&&!scopedPicker.includes('John Filter'),
+  'scoped Admin can open assigned clients without receiving admin filter data');
  await pool.query("UPDATE auth_user SET controller_client_ids=ARRAY['sephora'] WHERE id=$1",[adminId]);
- check((await request(accessRoute+'sephora',undefined,cookie)).status===403,'client user list rechecks permissions for an existing login');
+ const restrictedPicker=await (await fetch(origin+'/workspaces',{headers:{Cookie:cookie}})).text();
+ check(!restrictedPicker.includes('Filter by admin')&&!restrictedPicker.includes('John Filter'),'the picker rechecks the existing session before sending admin filter data');
  await pool.query("UPDATE auth_user SET controller_client_ids=NULL WHERE id=$1",[adminId]);
  check((await request('/api/workspaces',{clientId:'unassigned'},cookie)).status===200,'client selection needs no individual assignment');
  check((await fetch(origin+'/api/workspaces',{method:'POST',headers:{Origin:'https://evil.example','Content-Type':'application/json',Cookie:cookie},body:'{"clientId":"other"}'})).status===403,'selection requires same origin');
@@ -169,7 +166,8 @@ try {
  await pool.query("UPDATE clients SET archived_at=now() WHERE id='other'");
  check((await request('/api/state',undefined,other)).status===401,'archived client rejected on current session');
  check((await request('/api/workspaces',{clientId:'other'},cookie)).status===403,'archived client cannot be selected');
- check((await request(accessRoute+'other',undefined,cookie)).status===404,'archived client has no user list');
+ const archivedPicker=await (await fetch(origin+'/workspaces',{headers:{Cookie:cookie}})).text();
+ check(!archivedPicker.includes('Open Other Client'),'the admin filter page omits archived clients');
  check((await request('/api/state',undefined,sephora)).ok,'archiving another client leaves Sephora working');
  await pool.query("UPDATE clients SET archived_at=NULL WHERE id='other'");
  check((await request('/api/state',undefined,other)).ok,'unarchive restores authorized selection');
@@ -183,7 +181,9 @@ try {
  await pool.query("DELETE FROM client_memberships WHERE user_id=$1",[onlyId]);await pool.query("INSERT INTO client_memberships(client_id,user_id,role) VALUES('other',$1,'admin')",[onlyId]);
  const loginOnly=await request('/api/auth/sign-in/email',{email:'only-other@example.test',password});const onlyCookie=loginOnly.headers.getSetCookie().map(x=>x.split(';')[0]).join('; ');
  check((await request('/api/session',undefined,onlyCookie)).ok,'other-only account can complete login');
- check((await request(accessRoute+'other',undefined,onlyCookie)).status===403,'Controller cannot read a client user list despite legacy admin membership');
+ const controllerPicker=await (await fetch(origin+'/workspaces',{headers:{Cookie:onlyCookie}})).text();
+ check(!controllerPicker.includes('Filter by admin')&&!controllerPicker.includes('John Filter'),
+  'Controller does not receive admin filter data despite legacy admin membership');
  const only=await select('other',onlyCookie);
  check((await names(only)).includes('Other only'),'other-only account can open its permitted workspace');
  check((await request('/api/state',{action:'create',type:'country',name:'No elevation'},only)).status===403,'client membership cannot elevate global controller');
@@ -208,8 +208,8 @@ try {
  const pendingPicker = await fetch(origin + '/workspaces', {headers:{Cookie:pendingCookie},redirect:'manual'});
  const uploaderPicker = await pendingPicker.text();
  check(pendingPicker.ok && uploaderPicker.includes('Pending workspace'), 'the sole uploader stays in the picker until provisioning');
- check(!uploaderPicker.includes('View users with access to')&&(await request(accessRoute+pendingClient,undefined,pendingCookie)).status===403,
-  'Client Uploader has neither the info button nor access to client user lists');
+ check(!uploaderPicker.includes('Filter by admin')&&!uploaderPicker.includes('John Filter'),
+  'Client Uploader does not receive admin filter data');
  const pendingRequest = await request('/api/content-requests', undefined, pendingCookie);
  check(pendingRequest.status === 403 && /needs server setup/.test((await pendingRequest.json()).error),
    'direct Content Requests access returns a clear setup error');
