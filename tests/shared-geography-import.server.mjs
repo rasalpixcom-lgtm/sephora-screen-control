@@ -1,4 +1,4 @@
-// Run against a local development PostgreSQL cluster with DATABASE_URL set.
+// Run against a disposable local PostgreSQL cluster with TEST_DATABASE_URL set.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,11 +9,9 @@ import { promisify } from "node:util";
 import pg from "pg";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 
-const sourceUrl = URL.parse(process.env.DATABASE_URL);
-assert.ok(sourceUrl && ["postgres:", "postgresql:"].includes(sourceUrl.protocol) &&
-  ["127.0.0.1", "localhost", "[::1]"].includes(sourceUrl.hostname) && !sourceUrl.search && !sourceUrl.hash,
-"Set DATABASE_URL to the isolated local PostgreSQL test cluster with no URL options.");
+const sourceUrl = requireTestDatabaseUrl();
 
 const databaseName = `sephora_shared_geo_import_test_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
 const clientId = `client-${randomUUID()}`;

@@ -6,14 +6,15 @@ import { once } from "node:events";
 import net from "node:net";
 import fs from "node:fs";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const databaseName = "sephora_onsign_test_" + crypto.randomBytes(8).toString("hex");
-const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
-const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + databaseName;
+const adminUrl = requireTestDatabaseUrl(); adminUrl.pathname = "/postgres";
+const testUrl = requireTestDatabaseUrl(); testUrl.pathname = "/" + databaseName;
 const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
 const pool = new pg.Pool({ connectionString: testUrl.toString() });
 let server, media, logs = "", created = false, checks = 0;

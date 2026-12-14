@@ -112,7 +112,7 @@ Set `CONTENT_VIDEO_ARCHIVE_DIR` to an absolute private folder on a separate pers
 
 Restore the database and folders from the same backup into an isolated environment. Point the storage settings at the restored copies and confirm the service account can read and write them. Preview and download samples of active and archived videos through the original requests. Compare the downloads' sizes and SHA-256 hashes with the originals. Resume an incomplete upload with its original file if the backup contains one. During the approved rollout, verify `/api/health` and download an archived original through its historical request. Health checks the active storage path and opens a recorded active file per workspace with active media. If archiving is configured or any workspace has an archive record, health checks the archive volume and tests hard-link publication in existing workspace directories. Workspaces with archive records must have their archive directory. The sample downloads verify restored video bytes. Archive copy and explicit archive verification can take several minutes on slower volumes. If a reverse proxy times out, check Media Library before retrying the same video. For older archives without a recorded checksum, use a verified backup to confirm the original.
 
-`/api/health` verifies authentication configuration, database access and required feature tables, including Hardware, Notes, Location photos and Remote access. It returns 503 when these checks fail and exposes no credentials or inventory. Monitor it and the Windows service logs.
+`/api/health` verifies authentication configuration, database access and required feature tables, including Hardware, Notes, Location photos and Remote access. It returns 503 when a check fails. Look for `Readiness check failed` in the Windows service logs for the failed check and any safe database or filesystem error code. Repeated identical failures produce one log entry until recovery or a different failure.
 
 Stop old app and email worker processes before applying `0043_email_alert_recipient_progress.sql` and starting the new build. If you roll back after the new build processes automatic email, start the older build with `EMAIL_ALERT_WORKER_DISABLED=true` until pending deliveries with recipient progress have been reconciled. Older workers can resend those alerts to recipients who already received them.
 
@@ -131,7 +131,7 @@ node scripts/import-shared-geography.mjs --plan 'C:\PrivateBackups\shared-geogra
 
 The first command previews the import in a read-only transaction. Verify the target database, digest, and totals before running the second command. Apply rechecks the inventory and refuses conflicting or unreviewed data. It inserts only catalog places and links to existing client records. The import commits as one transaction, and repeating the same import reuses the existing rows. If the plan no longer matches the inventory, review an updated plan before proceeding. After a successful import, start the new build and check health, existing screens, and the Shared Locations picker.
 
-After `npm run build`, run `npm run test:auth` on a development PostgreSQL cluster. The suite creates and drops its own random test database and runs the actual standalone Node server. It does not mutate the real Sephora database. Production HTTPS/IIS and Windows service startup must still be verified on the actual company server; they cannot be verified without its domain and access.
+After `npm run build`, set `TEST_DATABASE_URL` as described in [Verification](README.md#verification) and run `npm run test:auth`. It creates a database in the disposable test cluster and runs the standalone Node server against it. Verify production HTTPS, IIS, and Windows service startup during the company rollout.
 
 ## Private monitor link
 
@@ -336,11 +336,10 @@ selection. These controls use the existing display API and require no additional
 schema change. Existing location browsing and individual screen selection remain
 available.
 
-On the development cluster, run the rename integration suite with
-`node --env-file=.env.local tests/client-rename.server.mjs` and the Controller
+Set `TEST_DATABASE_URL` and run the rename integration suite with
+`node tests/client-rename.server.mjs` and the Controller
 suites with `node --experimental-strip-types tests/controller-group-filters.mjs`
-and `node --experimental-strip-types --env-file=.env.local tests/controller-groups.server.mjs`.
-Their fixtures use disposable databases. These commands do not deploy a release.
+and `node --experimental-strip-types tests/controller-groups.server.mjs`.
 
 ## Personal client-card order: migration 0036
 
@@ -439,8 +438,8 @@ changing the complaint tracker's mode, then start one Screen Control consumer
 for that feed by setting the matching mode on Screen Control and restarting it.
 Share the central wall link with operators authorized to see all clients' alerts.
 
-After building, run `node --env-file=.env.local tests/complaint-monitor.server.mjs`
-against the isolated local development PostgreSQL service. It creates a disposable
+After building, set `TEST_DATABASE_URL` and run `node tests/complaint-monitor.server.mjs`.
+It creates a disposable
 database and replaces the complaint tracker connection with a local fixture.
 
 ## Monitoring wall after inventory deletion

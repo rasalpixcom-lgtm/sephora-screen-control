@@ -1,7 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
+const targetUrl = requireTestDatabaseUrl({ variable: "MIGRATION_TEST_DATABASE_URL", maintenance: false });
 const sqlite = new DatabaseSync(process.argv[2], { readOnly: true });
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({ connectionString: targetUrl.href });
 try {
   for (const table of ["entities", "group_members", "display_state", "activity_log", "auth_user", "auth_account", "auth_bootstrap"]) {
     const source = sqlite.prepare(`SELECT * FROM "${table}"`).all();

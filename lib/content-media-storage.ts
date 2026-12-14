@@ -49,8 +49,10 @@ function storageRoots() {
   return { active, publicRoots, configured: Boolean(activeSetting) };
 }
 
-function activeStorageUnavailable() {
-  return new RequestError("Private video storage is unavailable. Check that its active volume is mounted and retry.", 503);
+function activeStorageUnavailable(cause?: unknown) {
+  const failure = new RequestError("Private video storage is unavailable. Check that its active volume is mounted and retry.", 503);
+  failure.cause = cause;
+  return failure;
 }
 
 async function activeVolumeMarker() {
@@ -59,7 +61,7 @@ async function activeVolumeMarker() {
     return await safeEntry(path.join(active, ".content-video-active"));
   } catch (error) {
     if (!configured && missingVideoFile(error)) return null;
-    throw activeStorageUnavailable();
+    throw activeStorageUnavailable(error);
   }
 }
 

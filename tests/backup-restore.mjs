@@ -7,8 +7,12 @@ import { execFileSync } from "node:child_process";
 import pg from "pg";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
-const sourceUrl = new URL(process.env.DATABASE_URL);
-if (!["127.0.0.1", "localhost"].includes(sourceUrl.hostname) || sourceUrl.port !== "55432" || sourceUrl.pathname !== "/sephora") throw new Error("This review script only supports the separate local Sephora database on port 55432.");
+const sourceUrl = URL.parse(process.env.BACKUP_RESTORE_TEST_SOURCE_URL ?? "");
+if (!sourceUrl || !["postgres:", "postgresql:"].includes(sourceUrl.protocol) ||
+    !["127.0.0.1", "localhost"].includes(sourceUrl.hostname) || sourceUrl.port !== "55432" ||
+    sourceUrl.pathname !== "/sephora" || sourceUrl.search || sourceUrl.hash) {
+  throw new Error("Set BACKUP_RESTORE_TEST_SOURCE_URL to the separate local Sephora database on port 55432, without URL options.");
+}
 const stamp = crypto.randomBytes(8).toString("hex");
 const destination = "sephora_restore_review_" + stamp;
 const container = "sephora-server-postgres";

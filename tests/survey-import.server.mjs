@@ -6,13 +6,14 @@ import net from "node:net";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const name = "sephora_survey_test_" + crypto.randomBytes(8).toString("hex");
-const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
-const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + name;
+const adminUrl = requireTestDatabaseUrl(); adminUrl.pathname = "/postgres";
+const testUrl = requireTestDatabaseUrl(); testUrl.pathname = "/" + name;
 const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
 const pool = new pg.Pool({ connectionString: testUrl.toString() });
 let created = false, server, media, logs = "", checks = 0;

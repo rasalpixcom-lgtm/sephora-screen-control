@@ -7,13 +7,13 @@ import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.port === "55432", "Use the separate local development PostgreSQL service");
+const base = requireTestDatabaseUrl();
 const controllerMigration = "0037_controller_client_access.sql";
 const migrationName = "0038_staff_client_access.sql";
 const databaseName = "sephora_controller_access_test_" + crypto.randomBytes(8).toString("hex");

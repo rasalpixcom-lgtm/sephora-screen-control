@@ -26,6 +26,7 @@ export type ContentScreen = {
   width: number | null;
   height: number | null;
   groupIds: string[];
+  hasSavedPlaybackResolution?: true;
   resolutionWarning?: string;
 };
 
@@ -40,6 +41,7 @@ export const contentAssignmentsChanged = "content_assignments_changed";
 export type ContentTarget = {
   screen: ContentScreen;
   assetId: string | null;
+  autoMatch?: boolean;
   assetName: string | null;
   archived?: boolean;
   videoAvailable?: boolean;
@@ -49,6 +51,8 @@ export type ContentTarget = {
   cmsId: string | null;
 };
 
+export type ContentDraftTarget = { screenId: string; assetId: string | null; autoMatch?: boolean };
+
 export type ContentRequestDraft = {
   campaignName: string;
   folderId?: string;
@@ -56,7 +60,7 @@ export type ContentRequestDraft = {
   playbackEnd: string;
   mode: ContentMode;
   notes: string;
-  targets: { screenId: string; assetId: string | null }[];
+  targets: ContentDraftTarget[];
 };
 
 export type ContentRequest = Omit<ContentRequestDraft, "targets"> & {
@@ -83,6 +87,32 @@ export function matchContentVideo(
   return asset.width === screen.width && asset.height === screen.height ? "ready" : "mismatch";
 }
 
+type VideoDimensions = Pick<ContentAsset, "id" | "width" | "height">;
+
+export function groupContentVideosBySize<Video extends VideoDimensions>(videos: Video[]) {
+  const groups = new Map<string, Video[]>();
+  for (const video of videos) {
+    const size = `${video.width}x${video.height}`;
+    const group = groups.get(size);
+    if (group) group.push(video);
+    else groups.set(size, [video]);
+  }
+  return groups;
+}
+
+export function contentVideoCandidates<Video extends VideoDimensions>(
+  screen: Pick<ContentScreen, "width" | "height">,
+  videosBySize: ReadonlyMap<string, Video[]>,
+) {
+  return screen.width && screen.height ? videosBySize.get(`${screen.width}x${screen.height}`) ?? [] : [];
+}
+
+export function automaticContentVideo(screen: ContentScreen | undefined, videosBySize: ReadonlyMap<string, VideoDimensions[]>) {
+  if (!screen?.hasSavedPlaybackResolution) return null;
+  const candidates = contentVideoCandidates(screen, videosBySize);
+  return candidates.length === 1 ? candidates[0].id : null;
+}
+
 type AssignmentVideo = Pick<ContentAsset, "name" | "status" | "width" | "height" | "archiveState">;
 
 export function contentAssignmentMatch(screen: ContentScreen | undefined, asset: AssignmentVideo | undefined, assetId: string | null): ContentMatch {
@@ -97,12 +127,12 @@ export function reviewContentAssignments(
   linkedScreens: ReadonlySet<string>,
 ) {
   let warningCount = 0;
-  const reviewed = draft.targets.filter(({ screenId }) => !linkedScreens.has(screenId)).map(({ screenId, assetId }) => {
+  const reviewed = draft.targets.filter(({ screenId }) => !linkedScreens.has(screenId)).map(({ screenId, assetId, autoMatch }) => {
     const screen = screens.get(screenId);
     const asset = assetId ? assets.get(assetId) : undefined;
     const match = contentAssignmentMatch(screen, asset, assetId);
     if (match !== "ready") warningCount++;
-    return { screenId, assetId, match,
+    return { screenId, assetId, match, ...(autoMatch && { autoMatch }),
       screen: screen && [screen.name, screen.locationId, screen.location, screen.regionId, screen.region, screen.countryId, screen.country, screen.width, screen.height],
       video: asset && [asset.name, asset.status, asset.width, asset.height, asset.archiveState ?? null] };
   });
@@ -147,7 +177,7 @@ export function contentScreenSize(
   hardwareResolution: string | null,
   screenType?: string | null,
   ledPlaybackResolution: string | null = null,
-): Pick<ContentScreen, "width" | "height" | "resolutionWarning"> {
+): Pick<ContentScreen, "width" | "height" | "hasSavedPlaybackResolution" | "resolutionWarning"> {
   const usesPlaybackResolution = screenType === "LCD" || screenType === "Video Wall";
   const dimensions = new Map<string, { width: number; height: number }>();
   for (const source of usesPlaybackResolution ? [name] : [name, hardwareResolution ?? ""]) {
@@ -162,17 +192,15 @@ export function contentScreenSize(
   if (savedPlayback) {
     const [match] = savedPlayback.matchAll(resolutionInText);
     if (!match || match[0] !== savedPlayback) return { width: null, height: null };
-    const width = Number(match[1]);
-    const height = Number(match[2]);
+    const resolved = { width: Number(match[1]), height: Number(match[2]), hasSavedPlaybackResolution: true as const };
     // An LED screen name can describe the full display independently of the playback window.
-    if (screenType === "LED") return { width, height };
-    dimensions.delete(width + "x" + height);
+    if (screenType === "LED") return resolved;
+    dimensions.delete(resolved.width + "x" + resolved.height);
     const differingSizes = [...dimensions.values()].map(size => `${size.width} × ${size.height} px`);
-    if (!differingSizes.length) return { width, height };
+    if (!differingSizes.length) return resolved;
     return {
-      width,
-      height,
-      resolutionWarning: `The current screen name contains ${differingSizes.join(", ")}. Video matching uses the saved playback resolution of ${width} × ${height} px.`,
+      ...resolved,
+      resolutionWarning: `The current screen name contains ${differingSizes.join(", ")}. Video matching uses the saved playback resolution of ${resolved.width} × ${resolved.height} px.`,
     };
   }
   // Without a saved playback size, require one unambiguous size from the available sources.

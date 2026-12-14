@@ -11,14 +11,14 @@ assert.deepEqual(contentScreenSize("Animation Table 1920 × 1080", "1920*1080"),
 assert.deepEqual(contentScreenSize("Animation Table 2300 x 800", "1920*1080"), { width: null, height: null });
 assert.deepEqual(contentScreenSize("Animation Table 1920", "x1080"), { width: null, height: null });
 assert.deepEqual(contentScreenSize("LCD portrait 1080×1920", " ", "LCD"), { width: 1080, height: 1920 });
-assert.deepEqual(contentScreenSize("LCD without a size in its name", "1080x1920", "LCD"), { width: 1080, height: 1920 });
-assert.deepEqual(contentScreenSize("LCD portrait 1080×1920", "1080*1920", "LCD"), { width: 1080, height: 1920 });
+assert.deepEqual(contentScreenSize("LCD without a size in its name", "1080x1920", "LCD"), { width: 1080, height: 1920, hasSavedPlaybackResolution: true });
+assert.deepEqual(contentScreenSize("LCD portrait 1080×1920", "1080*1920", "LCD"), { width: 1080, height: 1920, hasSavedPlaybackResolution: true });
 const lcdConflict = contentScreenSize("LCD portrait 1080×1920", "1920 × 1080", "LCD");
 assert.deepEqual([lcdConflict.width, lcdConflict.height], [1920, 1080]);
 assert.match(lcdConflict.resolutionWarning, /1080 × 1920.*saved playback resolution of 1920 × 1080/);
 assert.deepEqual(contentScreenSize("LCD 1920×1080", "1080×1920x2", "LCD"), { width: null, height: null });
 assert.deepEqual(contentScreenSize("Video Wall 4098 × 1536", null, "Video Wall"), { width: 4098, height: 1536 });
-assert.deepEqual(contentScreenSize("Video Wall", "1366x768", "Video Wall"), { width: 1366, height: 768 });
+assert.deepEqual(contentScreenSize("Video Wall", "1366x768", "Video Wall"), { width: 1366, height: 768, hasSavedPlaybackResolution: true });
 const wallConflict = contentScreenSize("Video Wall 4098 × 1536", "1366 × 768", "Video Wall");
 assert.match(wallConflict.resolutionWarning, /4098 × 1536.*saved playback resolution of 1366 × 768/);
 assert.equal(matchContentVideo(wallConflict, { width: 1366, height: 768, status: "ready" }), "ready");
@@ -26,7 +26,7 @@ assert.equal(matchContentVideo(wallConflict, { width: 4098, height: 1536, status
 for (const measurements of ["2.5 x 1.5", "2.5 x 1", "2 x 1.5", "2,5 × 1,5", ".5 x 2"]) {
   const wallName = `Front Video Wall ${measurements} m`;
   assert.deepEqual(contentScreenSize(wallName, null, "Video Wall"), { width: null, height: null }, wallName);
-  assert.deepEqual(contentScreenSize(wallName, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080 }, wallName);
+  assert.deepEqual(contentScreenSize(wallName, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080, hasSavedPlaybackResolution: true }, wallName);
 }
 assert.deepEqual(contentScreenSize("Wall 2.5 x 1.5 m,1920x1080.", null, "Video Wall"), { width: 1920, height: 1080 });
 for (const measurement of ["3 × 2 m", "300x200cm", "3000 X 2000 mm", "3 x 2 (metres)", "6 x 4 feet", "36 x 24 in", "36x24in", "3 × 2′", "36 × 24 ″", "3 × 2'", '36 × 24"', '36 × 24 "']) {
@@ -35,7 +35,7 @@ for (const measurement of ["3 × 2 m", "300x200cm", "3000 X 2000 mm", "3 x 2 (me
 for (const measurement of ["3 × 2 m", "3 × 2′", "36 × 24″", "36 × 24 in.", "3 × 2'", '36 × 24"', '36 × 24 "']) {
   const wallWithMeasurements = `Front Video Wall ${measurement}, 1920 × 1080 px`;
   assert.deepEqual(contentScreenSize(wallWithMeasurements, null, "Video Wall"), { width: 1920, height: 1080 }, measurement);
-  assert.deepEqual(contentScreenSize(wallWithMeasurements, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080 }, measurement);
+  assert.deepEqual(contentScreenSize(wallWithMeasurements, "1920 × 1080", "Video Wall"), { width: 1920, height: 1080, hasSavedPlaybackResolution: true }, measurement);
 }
 for (const name of [
   "1920x1080 in the lobby", "1920x1080 Main Wall", "1920x1080 München",
@@ -46,7 +46,7 @@ for (const name of [
   assert.deepEqual(contentScreenSize(name, null, "Video Wall"), { width: 1920, height: 1080 }, name);
 }
 const ledPlayback = contentScreenSize("LED 2300×800", "2300 × 800", "LED", "1920x720");
-assert.deepEqual(ledPlayback, { width: 1920, height: 720 });
+assert.deepEqual(ledPlayback, { width: 1920, height: 720, hasSavedPlaybackResolution: true });
 assert.equal(matchContentVideo(ledPlayback, { width: 1920, height: 720, status: "ready" }), "ready");
 assert.equal(matchContentVideo(ledPlayback, { width: 2300, height: 800, status: "ready" }), "mismatch");
 assert.deepEqual(contentScreenSize("LED 2300×800", "2300 × 800", "LED", ""), { width: 2300, height: 800 });
@@ -81,6 +81,7 @@ const fixtures = ["First request", "Second request"].map((campaignName, index) =
 
 async function panel(admin = false, requestFixtures = fixtures, options = {}) {
   const slots = [], effects = [], refreshes = [], writes = [], mediaQueries = [];
+  let view = "requests";
   let cursor;
   const sameDependencies = (previous, current) => previous?.length === current.length && current.every((value, index) => value === previous[index]);
   const hooks = {
@@ -145,7 +146,7 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
   vm.runInContext(outputFiles[0].text, context);
   function render() {
     cursor = 0;
-    const tree = children(context.module.exports.default({ admin, adminAccountId, clientId }));
+    const tree = children(context.module.exports.default({ admin, adminAccountId, clientId, view }));
     for (const effect of effects.splice(0)) effect();
     return tree;
   }
@@ -167,7 +168,10 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
     return event.defaultPrevented;
   }
   function unmount() { for (const slot of slots) slot?.cleanup?.(); }
-  return { render, find, button, wouldWarnOnUnload, unmount, refreshes, writes, mediaQueries, open: label => find("button", item => text(item).startsWith(label)).props.onClick() };
+  return { render, find, button, wouldWarnOnUnload, unmount, refreshes, writes, mediaQueries,
+    setView(nextView) { view = nextView; render(); },
+    open: label => find("button", item => text(item).startsWith(label)).props.onClick(),
+  };
 }
 
 const failedPage = await panel(false, fixtures, { hasMore: true,
@@ -471,9 +475,9 @@ assert.equal(changedElsewhere.find("textarea", () => true).props.value, "Keep my
 
 const folderId = "benefit-folder", otherFolderId = "other-folder";
 const screens = [
-  ...Array.from({ length: 47 }, (_, index) => ({ id: `animation-${index}`, name: `Animation Table ${index}`, width: 1920, height: 1080 })),
-  { id: "portrait", name: "Portrait", width: 420, height: 1008 },
-  { id: "shared", name: "Shared landscape", width: 1920, height: 1080 },
+  ...Array.from({ length: 47 }, (_, index) => ({ id: `animation-${index}`, name: `Animation Table ${index}`, width: 1920, height: 1080, hasSavedPlaybackResolution: true })),
+  { id: "portrait", name: "Portrait", width: 420, height: 1008, hasSavedPlaybackResolution: true },
+  { id: "shared", name: "Shared landscape", width: 1920, height: 1080, hasSavedPlaybackResolution: true },
 ];
 const landscape = { id: "benefit-video", name: "BENEFIT.mp4", status: "ready", width: 1920, height: 1080 };
 const portrait = { id: "benefit-portrait", name: "BENEFIT portrait.mp4", status: "ready", width: 420, height: 1008 };
@@ -500,6 +504,9 @@ addMatches.props.onClick();
 const videoSelect = screen => folderPanel.find("label", item => text(item).startsWith(`Video for ${screen}Choose`)).props.children[2];
 assert.deepEqual(children(videoSelect("Animation Table 0")).filter(item => item.type === "option").map(item => item.props.value), ["", landscape.id, shared.id]);
 assert.deepEqual(children(videoSelect("Portrait")).filter(item => item.type === "option").map(item => item.props.value), ["", portrait.id]);
+assert.equal(videoSelect("Animation Table 0").props.value, "", "two videos with the same dimensions require a choice");
+assert.equal(videoSelect("Portrait").props.value, portrait.id, "one exact folder match is assigned when the screen is selected");
+videoSelect("Portrait").props.onChange({ target: { value: "" } });
 videoSelect("Shared landscape").props.onChange({ target: { value: shared.id } });
 const bulkPicker = () => children(folderPanel.find("label", item => text(item).startsWith("Video for matching screens")))
   .find(item => item.type === "select");
@@ -524,10 +531,121 @@ assert.equal(folderPanel.writes[0].targets.find(target => target.screenId === "s
 assert.equal(folderPanel.writes[0].targets.find(target => target.screenId === "portrait").assetId, null);
 console.log("PASS folder change replaces 47 assignments in bulk and preserves an existing matching video shared across folders");
 
+const autoFolder = Promise.withResolvers();
+const exactPortrait = { ...portrait, id: "upright-video", width: 1080, height: 1920 };
+const uprightScreen = { id: "upright", name: "Upright", ...contentScreenSize("Upright", "1080x1920", "LCD") };
+const namedWall = { id: "named-wall", name: "Video Wall 1920 × 1080", ...contentScreenSize("Video Wall 1920 × 1080", null, "Video Wall") };
+const autoAssets = { assets: [
+  landscape, exactPortrait,
+  { ...landscape, id: "archived-match", archiveState: "archived" },
+  { ...landscape, id: "uploading-match", status: "uploading" },
+], folders: [{ id: folderId, name: "BENEFIT" }], maxBytes: 1024, chunkBytes: 256 };
+const autoPanel = await panel(false, [], {
+  screens: [
+    screens[0], screens[1], screens[2],
+    uprightScreen, namedWall,
+    { id: "unknown", name: "Unknown", width: null, height: null },
+    { id: "unmatched", name: "Unmatched", width: 2560, height: 1440 },
+  ],
+  mediaResponse: folder => folder === folderId ? autoFolder.promise : autoAssets,
+});
+autoPanel.button("New request").props.onClick();
+autoPanel.render();
+await settle();
+const screenCheckbox = name => children(autoPanel.find("label", item => item.props.className === "cr-screen-choice" && text(item).startsWith(name)))[1];
+for (const name of ["Animation Table 0", "Upright", namedWall.name, "Unknown", "Unmatched"]) {
+  screenCheckbox(name).props.onChange({ target: { checked: true } });
+}
+const autoVideo = name => children(autoPanel.find("label", item => text(item).startsWith(`Video for ${name}`))).find(item => item.type === "select");
+assert.equal(autoVideo("Animation Table 0").props.value, "", "All folders leaves the matching video for the uploader to choose");
+autoPanel.find("label", item => text(item).startsWith("Video folder")).props.children[1]
+  .props.onChange({ target: { value: folderId } });
+assert.equal(autoVideo("Animation Table 0").props.disabled, true);
+screenCheckbox("Animation Table 2").props.onChange({ target: { checked: true } });
+autoFolder.resolve(autoAssets);
+await settle();
+autoPanel.render();
+await settle();
+assert.equal(autoVideo("Animation Table 0").props.value, landscape.id);
+assert.equal(autoVideo("Animation Table 2").props.value, landscape.id, "screens added while the folder loads get the same exact match");
+assert.equal(autoVideo("Upright").props.value, exactPortrait.id);
+assert.equal(autoVideo(namedWall.name).props.value, "", "dimensions inferred from a screen name must not auto-assign a video");
+assert.ok(autoPanel.find("small", item => text(item).startsWith("Playback resolution is estimated")));
+autoPanel.button("Use video").props.onClick();
+assert.equal(autoVideo(namedWall.name).props.value, landscape.id, "the inferred size is still available as a manual suggestion");
+assert.equal(autoVideo("Unknown").props.value, "");
+assert.equal(autoVideo("Unmatched").props.value, "");
+assert.ok(autoPanel.find("span", item => text(item) === "No matching video"));
+assert.equal(autoPanel.writes.length, 0, "proposed folder assignments remain in the draft until a save or submission");
+autoVideo("Animation Table 0").props.onChange({ target: { value: "" } });
+screenCheckbox("Animation Table 1").props.onChange({ target: { checked: true } });
+assert.equal(autoVideo("Animation Table 1").props.value, landscape.id);
+assert.equal(autoVideo("Animation Table 0").props.value, "", "adding another screen preserves a manual clear");
+console.log("PASS automatic folder assignments wait for current videos and preserve manual choices");
+
 const delayedFolder = Promise.withResolvers();
 const retriedFolder = Promise.withResolvers();
-const singleScreen = [{ id: "matching-screen", name: "Matching Screen", width: 1920, height: 1080 }];
+const singleScreen = [{ id: "matching-screen", name: "Matching Screen", width: 1920, height: 1080, hasSavedPlaybackResolution: true }];
 const commonAssets = { assets: [shared], folders: [{ id: folderId, name: "BENEFIT" }, { id: otherFolderId, name: "Other" }], maxBytes: 1024, chunkBytes: 256 };
+const requestFolderSelect = viewer => viewer.find("label", item => text(item).startsWith("Video folder")).props.children[1];
+const assignedVideo = (viewer, name) => viewer.find("label", item => text(item).startsWith(`Video for ${name}`)).props.children[2].props.value;
+
+const viewFolder = Promise.withResolvers();
+const switchView = await panel(false, [], {
+  screens: singleScreen,
+  mediaResponse: folder => folder === folderId ? viewFolder.promise : { ...commonAssets, assets: [replacement] },
+});
+switchView.button("New request").props.onClick();
+switchView.render();
+await settle();
+requestFolderSelect(switchView).props.onChange({ target: { value: folderId } });
+switchView.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+assert.equal(assignedVideo(switchView, "Matching Screen"), "");
+switchView.setView("media");
+await settle();
+assert.equal(switchView.find("media-library", () => true).props.data.assets[0].id, replacement.id);
+await settle();
+switchView.setView("requests");
+assert.equal(assignedVideo(switchView, "Matching Screen"), "", "the draft must ignore Media Library results");
+viewFolder.resolve(commonAssets);
+await settle();
+switchView.render();
+await settle();
+assert.equal(assignedVideo(switchView, "Matching Screen"), shared.id);
+switchView.button("Save draft").props.onClick();
+await settle();
+assert.equal(switchView.writes[0].targets[0].assetId, shared.id);
+console.log("PASS pending assignments wait for the draft folder across Media Library navigation");
+
+const uploadMatch = await panel(false, [], {
+  screens: [screens[0], screens[1], screens[47], uprightScreen],
+  mediaResponse: () => ({ ...commonAssets, assets: [landscape] }),
+});
+uploadMatch.button("New request").props.onClick();
+requestFolderSelect(uploadMatch).props.onChange({ target: { value: folderId } });
+uploadMatch.render();
+await settle();
+uploadMatch.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+const cleared = uploadMatch.find("label", item => text(item).startsWith("Video for Animation Table 0")).props.children[2];
+assert.equal(cleared.props.value, landscape.id);
+cleared.props.onChange({ target: { value: "" } });
+const draftUpload = uploadMatch.find("media-library", () => true).props;
+draftUpload.onBusyChange(true);
+draftUpload.onAsset(landscape);
+draftUpload.onAsset(portrait);
+draftUpload.onAsset(exactPortrait);
+assert.equal(assignedVideo(uploadMatch, "Portrait"), "", "auto-matching waits until the entire upload batch finishes");
+await settle();
+draftUpload.onAsset({ ...exactPortrait, id: "second-upright-video" });
+draftUpload.onBusyChange(false);
+uploadMatch.render();
+await settle();
+assert.equal(assignedVideo(uploadMatch, "Portrait"), portrait.id);
+assert.equal(assignedVideo(uploadMatch, "Upright"), "", "two same-size uploads leave the decision to the uploader");
+assert.equal(assignedVideo(uploadMatch, "Animation Table 0"), "", "reusing a ready video must respect a manual clear");
+assert.equal(assignedVideo(uploadMatch, "Animation Table 1"), landscape.id, "uploads leave an existing assignment in place");
+console.log("PASS inline uploads match blank screens after the batch and preserve manual choices");
+
 let otherFolderReads = 0;
 const pendingMedia = await panel(false, [], {
   screens: singleScreen,
@@ -543,7 +661,6 @@ chooseFolder(folderId);
 pendingMedia.render();
 await settle();
 pendingMedia.find("button", item => text(item).startsWith("Add matching")).props.onClick();
-pendingMedia.button("Use video").props.onClick();
 assert.ok(pendingMedia.find("span", item => text(item) === "1 of 1 ready"));
 
 chooseFolder(otherFolderId);
@@ -563,7 +680,7 @@ submitForm(pendingMedia);
 assert.equal(pendingMedia.writes.length, 0);
 pendingMedia.button("Retry loading videos").props.onClick();
 assert.equal(pendingMedia.button("Submit request").props.disabled, true);
-retriedFolder.resolve(commonAssets);
+retriedFolder.resolve({ ...commonAssets, assets: [replacement] });
 await settle();
 assert.ok(pendingMedia.find("span", item => text(item) === "1 of 1 ready"));
 assert.equal(pendingMedia.render().some(item => item.props.role === "alert"), false);
@@ -571,10 +688,93 @@ assert.equal(pendingMedia.button("Submit request").props.disabled, false);
 submitForm(pendingMedia);
 assert.equal(pendingMedia.writes[0].action, "submit");
 assert.equal(pendingMedia.writes[0].folderId, otherFolderId);
-assert.equal(pendingMedia.writes[0].targets[0].assetId, shared.id);
+assert.equal(pendingMedia.writes[0].targets[0].assetId, replacement.id, "a new folder replaces a provisional match with its unique video");
+assert.equal(pendingMedia.writes[0].targets[0].autoMatch, true);
 assert.match(pendingMedia.writes[0].assignmentFingerprint, /^[a-f0-9]{64}$/);
 assert.equal(pendingMedia.writes[0].incompleteAcknowledgement, undefined);
 await settle();
+
+const laterDuplicate = await panel(false, [], { screens: [screens[0], screens[1]], mediaResponse: () => commonAssets });
+laterDuplicate.button("New request").props.onClick();
+requestFolderSelect(laterDuplicate).props.onChange({ target: { value: folderId } });
+laterDuplicate.render();
+await settle();
+laterDuplicate.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+assert.equal(assignedVideo(laterDuplicate, "Animation Table 0"), shared.id);
+laterDuplicate.find("button", item => item.props["aria-label"] === "Keep video for Animation Table 1").props.onClick();
+const lateUpload = laterDuplicate.find("media-library", () => true).props;
+lateUpload.onBusyChange(true);
+lateUpload.onAsset(replacement);
+lateUpload.onBusyChange(false);
+assert.equal(assignedVideo(laterDuplicate, "Animation Table 0"), "");
+assert.equal(assignedVideo(laterDuplicate, "Animation Table 1"), shared.id);
+assert.ok(laterDuplicate.find("small", item => text(item) === "2 videos match this screen size."));
+submitForm(laterDuplicate);
+assert.equal(laterDuplicate.writes.length, 0, "a newly ambiguous automatic match requires a choice or acknowledgement");
+console.log("PASS a later upload clears ambiguous automatic matches and keeps explicitly confirmed videos");
+
+const draftFolderLoad = Promise.withResolvers();
+const resumableDraft = await panel(false, [], {
+  screens: [screens[0], screens[1]],
+  mediaResponse: folder => folder === folderId ? draftFolderLoad.promise : commonAssets,
+  writeResponse(body, count) {
+    return Response.json({ request: { ...fixtures[0], ...body, version: `draft-save-${count}`, status: "draft",
+      targets: body.targets.map(({ screenId, assetId, autoMatch }) => ({
+        screen: screens.find(screen => screen.id === screenId), assetId, autoMatch, cmsId: null,
+        match: assetId ? "ready" : "missing", progress: "pending",
+      })),
+    } });
+  },
+});
+resumableDraft.button("New request").props.onClick();
+resumableDraft.render();
+await settle();
+requestFolderSelect(resumableDraft).props.onChange({ target: { value: folderId } });
+resumableDraft.find("button", item => text(item).startsWith("Add matching")).props.onClick();
+resumableDraft.button("Save draft").props.onClick();
+await settle();
+assert.ok(resumableDraft.writes[0].targets.every(target => target.autoMatch === true && target.assetId === null));
+draftFolderLoad.resolve(commonAssets);
+resumableDraft.button("Edit request").props.onClick();
+resumableDraft.render();
+await settle();
+assert.equal(assignedVideo(resumableDraft, "Animation Table 0"), shared.id);
+resumableDraft.find("label", item => text(item).startsWith("Video for Animation Table 0")).props.children[2]
+  .props.onChange({ target: { value: "" } });
+resumableDraft.button("Save draft").props.onClick();
+await settle();
+assert.equal(resumableDraft.writes[1].targets[0].autoMatch, false);
+resumableDraft.button("Edit request").props.onClick();
+resumableDraft.render();
+await settle();
+assert.equal(assignedVideo(resumableDraft, "Animation Table 0"), "");
+assert.equal(assignedVideo(resumableDraft, "Animation Table 1"), shared.id);
+console.log("PASS a saved draft resumes pending matches and preserves an explicitly cleared assignment");
+
+const linkedCorrectionRequest = { ...fixtures[0], folderId, targets: [
+  { screen: screens[0], cmsId: "linked-cms", assetId: shared.id, assetName: shared.name, match: "ready", progress: "scheduled" },
+  { screen: screens[47], cmsId: null, assetId: null, assetName: null, match: "missing", progress: "pending", autoMatch: true },
+  { screen: { ...screens[47], id: "cleared-portrait", name: "Cleared portrait" }, cmsId: null, assetId: null, assetName: null,
+    match: "missing", progress: "pending", autoMatch: false },
+] };
+const linkedCorrection = await panel(false, [linkedCorrectionRequest], {
+  screens: linkedCorrectionRequest.targets.map(target => target.screen),
+  mediaResponse: () => commonAssets,
+});
+linkedCorrection.open(linkedCorrectionRequest.campaignName);
+linkedCorrection.button("Edit request").props.onClick();
+linkedCorrection.render();
+await settle();
+assert.equal(requestFolderSelect(linkedCorrection).props.disabled, true, "a linked screen keeps the folder locked during corrections");
+assert.equal(assignedVideo(linkedCorrection, "Portrait"), "");
+const correctionUpload = linkedCorrection.find("media-library", () => true).props;
+correctionUpload.onBusyChange(true);
+correctionUpload.onAsset(portrait);
+correctionUpload.onBusyChange(false);
+assert.equal(assignedVideo(linkedCorrection, "Portrait"), portrait.id);
+assert.equal(assignedVideo(linkedCorrection, "Cleared portrait"), "");
+assert.equal(assignedVideo(linkedCorrection, "Animation Table 0"), shared.id);
+console.log("PASS a matching correction upload fills only the unresolved automatic screen in a locked folder");
 
 const movedInventory = [{ ...singleScreen[0], location: "Original destination" }];
 const movedAssignment = await panel(false, [], {

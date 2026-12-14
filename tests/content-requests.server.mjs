@@ -14,14 +14,12 @@ import { contentAssignmentsChanged, reviewContentAssignments } from "../lib/cont
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { progressiveContentVideoFixture } from "./fixtures/content-media.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 
-const databaseFixture = process.env.CONTENT_REQUESTS_TEST_DATABASE_URL;
-assert.ok(databaseFixture, "Set CONTENT_REQUESTS_TEST_DATABASE_URL to the dedicated PostgreSQL loopback fixture.");
-const base = new URL(databaseFixture);
-assert.ok(["postgres:", "postgresql:"].includes(base.protocol)
-  && ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)
-  && base.port && !["5432", "55432", "55433"].includes(base.port)
-  && base.pathname === "/postgres", "Use the dedicated loopback PostgreSQL /postgres maintenance database on a nondefault, unused fixture port.");
+const base = requireTestDatabaseUrl({
+  variable: process.env.TEST_DATABASE_URL === undefined && process.env.CONTENT_REQUESTS_TEST_DATABASE_URL !== undefined
+    ? "CONTENT_REQUESTS_TEST_DATABASE_URL" : "TEST_DATABASE_URL",
+});
 const serverPath = path.resolve(".next/standalone/server.js");
 await access(serverPath);
 const temporaryDirectory = await realpath(tmpdir());
@@ -126,6 +124,20 @@ try {
     await delay(200);
   }
   assert.ok(ready, "The pilot test server must be healthy.");
+  const activeMarker = path.join(mediaDirectory, ".content-video-active");
+  const hiddenMarker = path.join(storageFixture, "active-marker-hidden");
+  await rename(activeMarker, hiddenMarker);
+  try {
+    assert.deepEqual(await bodyAt(request("/api/health"), 503, "missing active marker blocks readiness"), { status: "unavailable" });
+    const diagnostic = "Readiness check failed active video storage | ENOENT";
+    for (let attempt = 0; attempt < 40 && !logs.includes(diagnostic); attempt++) await delay(25);
+    assert.ok(logs.includes(diagnostic), "the service log identifies the failing storage check and safe file error code");
+    assert.ok(!logs.includes(mediaDirectory) && !logs.includes(testUrl.href), "the health diagnostic omits private paths and database configuration");
+  } finally {
+    await rename(hiddenMarker, activeMarker);
+  }
+  assert.equal((await request("/api/health")).status, 200, "restoring the active marker restores readiness");
+
   const readinessPublishGate = `${archiveGate}.publish`;
   const readinessFaultFiles = ["pause", "resume", "fail"].map(suffix => `${readinessPublishGate}.${suffix}`);
   await Promise.all(readinessFaultFiles.map(file => writeFile(file, "")));
@@ -1641,9 +1653,16 @@ try {
   } }), 200, "create a Video Wall with a size in its name");
   const wallScreen = wallEntities.find(entity => entity.name === wallName);
   assert.ok(wallScreen);
+  async function readWallInventory() {
+    const { screens } = await bodyAt(request(route, { session: secondaryUploader }), 200, "read Video Wall playback size in request inventory");
+    const screen = screens.find(item => item.id === wallScreen.id);
+    assert.ok(screen);
+    return screen;
+  }
   const updateWallHardware = (fields, version = null) => bodyAt(request("/api/screen-hardware", { session: secondaryAdmin,
     method: "PUT", body: { screenId: wallScreen.id, section: "video_wall", fields, version } }), 200, "update Video Wall hardware");
   const { record: perDisplay } = await updateWallHardware({ resolution: "1366x768", layout: "3 columns × 2 rows", display_qty: "6" });
+  assert.equal((await readWallInventory()).hasSavedPlaybackResolution, undefined, "a name or per-display size cannot qualify for auto-matching");
   const { id: wallVideo } = await uploadVideo(secondaryUploader, "wall-playback.mp4", { width: 1366, height: 768 }, false, secondaryFolder.id);
   const wallDraft = { ...content, id: randomUUID(), campaignName: "Video Wall playback fixture", folderId: secondaryFolder.id,
     targets: [{ screenId: wallScreen.id, assetId: wallVideo }] };
@@ -1654,6 +1673,7 @@ try {
   assert.equal(namedTarget.screen.resolutionWarning, undefined);
 
   const { record: savedWall } = await updateWallHardware({ ...perDisplay.fields, playback_resolution: "1366*768" }, perDisplay.version);
+  assert.equal((await readWallInventory()).hasSavedPlaybackResolution, true);
   const { request: publishedWall } = await submitReviewed(secondaryUploader, { ...wallDraft, version: namedWall.version }, 200,
     "submit a video matching the saved wall playback resolution");
   const [wallTarget] = publishedWall.targets;
@@ -1666,6 +1686,7 @@ try {
   assert.equal(wallCms.request.targets[0].cmsId, wallCms.cmsIds[0]);
 
   const { record: clearedWall } = await updateWallHardware({ ...savedWall.fields, playback_resolution: "" }, savedWall.version);
+  assert.equal((await readWallInventory()).hasSavedPlaybackResolution, undefined);
   assert.equal(clearedWall.fields.resolution, "1366 × 768");
   assert.equal(clearedWall.fields.playback_resolution, undefined);
   const { request: wallAfterClear } = await bodyAt(request(`${route}?id=${wallDraft.id}`, { session: secondaryUploader }), 200,
@@ -1749,6 +1770,91 @@ try {
     "read the CMS draft for the moved screen");
   assert.equal(movedUpdate.payload.screens[0].location, "New destination fixture");
   console.log("PASS ready requests require review of updated screen locations before submitting and creating CMS drafts");
+
+  const { folder: automaticFolder } = await bodyAt(request(folders, { session: secondaryUploader,
+    body: { name: "Automatic matching fixture" } }), 200, "create an isolated folder for automatic matching");
+  const { entities: automaticInventory } = await bodyAt(request("/api/state", { session: secondaryAdmin,
+    body: { action: "create", type: "screen", screenType: "LCD", name: "Automatic fixture 1488 x 744", parentId: originalLocation },
+  }), 200, "create a screen whose name includes its playback size");
+  const automaticScreen = automaticInventory.find(entity => entity.name === "Automatic fixture 1488 x 744");
+  assert.ok(automaticScreen);
+  const automaticHardware = { screenId: automaticScreen.id, section: "lcd", version: null, fields: { resolution: "1488x744" } };
+  const updateAutomaticHardware = body => bodyAt(request("/api/screen-hardware", { session: secondaryAdmin, method: "PUT", body }),
+    200, "update saved playback resolution during automatic matching");
+  const { record: confirmedHardware } = await updateAutomaticHardware(automaticHardware);
+
+  const automaticDraft = { ...content, id: randomUUID(), campaignName: "Automatic matching fixture", folderId: automaticFolder.id,
+    targets: [{ screenId: automaticScreen.id, assetId: null, autoMatch: true }, { screenId: secondaryScreen, assetId: null, autoMatch: false }] };
+  const { request: waitingForMatch } = await write(secondaryUploader, { ...automaticDraft, action: "save" }, 200, "save while waiting for automatic matches");
+  const { request: reopenedAutomatic } = await bodyAt(request(`${route}?id=${automaticDraft.id}`, { session: secondaryUploader }),
+    200, "reopen the request with pending and deliberately blank assignments");
+  assert.deepEqual(reopenedAutomatic.targets.map(target => [target.assetId, target.autoMatch]), [[null, true], [null, false]]);
+
+  const videoSize = { width: 1488, height: 744 };
+  const selectedAutomaticVideo = await uploadVideo(secondaryUploader, "automatic-first.mp4", videoSize, false, automaticFolder.id);
+  const automaticSubmission = { ...automaticDraft, version: waitingForMatch.version,
+    targets: [{ screenId: automaticScreen.id, assetId: selectedAutomaticVideo.id, autoMatch: true }] };
+  const { request: uniqueSubmission } = await submitReviewed(secondaryUploader, { ...automaticSubmission, id: randomUUID(), version: undefined },
+    200, "submit a unique automatic match");
+  assert.equal(uniqueSubmission.targets[0].assetId, selectedAutomaticVideo.id);
+  assert.equal(uniqueSubmission.targets[0].autoMatch, undefined, "a submitted assignment is fixed for subsequent review");
+  const automaticReview = await reviewAssignments(secondaryUploader, automaticSubmission);
+  const checkedAutomaticSubmission = { ...automaticSubmission, action: "submit", assignmentFingerprint: automaticReview.fingerprint };
+  const { record: clearedAutomatic } = await updateAutomaticHardware({ ...automaticHardware, version: confirmedHardware.version, fields: { resolution: "" } });
+  const lostPlaybackSize = await write(secondaryUploader, checkedAutomaticSubmission, 409, "reject an automatic match when only the name still supplies the size");
+  assert.equal(lostPlaybackSize.code, contentAssignmentsChanged);
+  assert.match(lostPlaybackSize.error, /Automatic matches changed/);
+  await updateAutomaticHardware({ ...automaticHardware, version: clearedAutomatic?.version ?? null });
+
+  const secondAutomaticVideo = await uploadVideo(secondaryUploader, "automatic-second.mp4", videoSize, false, automaticFolder.id);
+  assert.notEqual(secondAutomaticVideo.id, selectedAutomaticVideo.id);
+  const newlyAmbiguous = await write(secondaryUploader, checkedAutomaticSubmission, 409, "reject a formerly unique match after a second video becomes ready");
+  assert.equal(newlyAmbiguous.code, contentAssignmentsChanged);
+  assert.match(newlyAmbiguous.error, /Automatic matches changed/);
+  const manualSubmission = { ...automaticSubmission, targets: [{ screenId: automaticScreen.id, assetId: selectedAutomaticVideo.id }] };
+  const { request: confirmedAutomatic } = await submitReviewed(secondaryUploader, manualSubmission, 200, "accept an explicit choice from the ambiguous folder");
+  assert.equal(confirmedAutomatic.targets[0].assetId, selectedAutomaticVideo.id);
+  console.log("PASS pending matches survive saving and submissions recheck saved resolutions and folder uniqueness");
+
+  const { folder: correctionMatchFolder } = await bodyAt(request(folders, { session: secondaryUploader,
+    body: { name: "Automatic correction fixture" } }), 200, "create the correction matching folder");
+  const readyForCorrection = await uploadVideo(secondaryUploader, "correction-first.mp4", videoSize, false, correctionMatchFolder.id);
+  const pendingSize = { width: 1280, height: 720 };
+  await updateLedHardware({ ...clearedLed.fields, playback_resolution: "1280x720" }, clearedLed.version);
+  const incompleteAutomatic = { ...content, id: randomUUID(), campaignName: "Automatic correction fixture", folderId: correctionMatchFolder.id,
+    targets: [
+      { screenId: automaticScreen.id, assetId: readyForCorrection.id, autoMatch: true },
+      { screenId: ledScreen.id, assetId: null, autoMatch: true },
+      { screenId: secondaryScreen, assetId: null, autoMatch: false },
+    ] };
+  const incompleteReview = await reviewAssignments(secondaryUploader, incompleteAutomatic);
+  assert.equal(incompleteReview.warningCount, 2);
+  const { request: incompleteSubmitted } = await write(secondaryUploader, { ...incompleteAutomatic, action: "submit",
+    assignmentFingerprint: incompleteReview.fingerprint, incompleteAcknowledgement: incompleteReview.fingerprint,
+  }, 200, "submit an automatic choice with pending and deliberately blank screens");
+  assert.deepEqual(incompleteSubmitted.targets.map(target => target.autoMatch), [undefined, true, false]);
+  const convertedReady = await write(secondaryAdmin, { id: incompleteSubmitted.id, version: incompleteSubmitted.version, action: "cms" },
+    200, "create a linked CMS draft for the ready screen only");
+  assert.equal(convertedReady.cmsIds.length, 1);
+  await write(secondaryAdmin, { id: incompleteSubmitted.id, version: convertedReady.request.version, action: "review",
+    status: "changes_requested", reviewNote: "Upload the remaining matching video.",
+  }, 200, "request a correction after linking the ready screen");
+  const { request: correctionReopened } = await bodyAt(request(`${route}?id=${incompleteSubmitted.id}`, { session: secondaryUploader }),
+    200, "reopen a partially linked request for correction");
+  assert.deepEqual(correctionReopened.targets.map(target => target.autoMatch), [undefined, true, false]);
+  const replacementForCorrection = await uploadVideo(secondaryUploader, "correction-pending.mp4", pendingSize, false, correctionMatchFolder.id);
+  const correctedAutomatic = { ...incompleteAutomatic, version: correctionReopened.version, targets: correctionReopened.targets.map(({ screen, assetId, autoMatch }) => ({
+    screenId: screen.id, assetId: autoMatch ? replacementForCorrection.id : assetId, autoMatch,
+  })) };
+  const correctedReview = await reviewAssignments(secondaryUploader, correctedAutomatic);
+  assert.equal(correctedReview.warningCount, 1);
+  const { request: revisedAutomatic } = await write(secondaryUploader, { ...correctedAutomatic, action: "submit",
+    assignmentFingerprint: correctedReview.fingerprint, incompleteAcknowledgement: correctedReview.fingerprint,
+  }, 200, "resubmit the new automatic match while retaining the linked and deliberately blank screens");
+  assert.deepEqual(revisedAutomatic.targets.map(target => [target.assetId, target.cmsId, target.autoMatch]), [
+    [readyForCorrection.id, convertedReady.cmsIds[0], undefined], [replacementForCorrection.id, null, undefined], [null, null, false],
+  ]);
+  console.log("PASS incomplete submissions retain automatic matching and manual clears through a CMS-linked correction");
 
   await pool.query("UPDATE clients SET archived_at=now() WHERE id=$1", [secondaryId]);
   const unavailablePortal = await request("/content-requests", { session: secondaryUploader });

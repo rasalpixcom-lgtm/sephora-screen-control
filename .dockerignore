@@ -7,6 +7,10 @@ node_modules
 uploads
 .sites-runtime
 .wrangler
+.agents
+.codex
+outputs
+work
 dist
 build
 examples

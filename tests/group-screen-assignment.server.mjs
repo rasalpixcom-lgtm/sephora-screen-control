@@ -7,12 +7,12 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["127.0.0.1", "localhost"].includes(base.hostname) && base.port === "55432", "Use the separate local development PostgreSQL service only");
+const base = requireTestDatabaseUrl();
 const suffix = crypto.randomBytes(8).toString("hex");
 const name = "sephora_group_assignment_test_" + suffix;
 const otherClient = "group-fixture-" + suffix;

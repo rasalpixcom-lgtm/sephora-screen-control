@@ -7,13 +7,13 @@ import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { verifyQueuedWriteRevocation } from "./fixtures/queued-write.mjs";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["127.0.0.1", "localhost"].includes(base.hostname) && base.port === "55432", "Use the separate local development PostgreSQL service only");
+const base = requireTestDatabaseUrl();
 const name = "sephora_access_revocation_test_" + randomBytes(8).toString("hex");
 const adminUrl = new URL(base); adminUrl.pathname = "/postgres";
 const fixtureUrl = new URL(base); fixtureUrl.pathname = "/" + name;

@@ -139,14 +139,15 @@ export async function requireAvailableContentVideo(clientId: string, asset: Pick
 
 export async function startContentUpload(clientId: string, userId: string, upload: Upload, lock: ContentMediaWriter) {
   return database().transaction(async db => {
+    const unfiled = upload.folderId === "unfiled";
+    const folderId = unfiled ? undefined : upload.folderId;
+    if (folderId) await db.prepare(inventoryLockSql()).run();
     // Reserve the declared bytes once under a workspace lock before accepting a new upload.
     await db.prepare("SELECT pg_advisory_xact_lock(724045,hashtext(pixcom_workspace()))").run();
     const find = () => db.prepare(`SELECT ${assetFields} FROM content_media WHERE uploaded_by=? AND upload_key=? FOR UPDATE`)
       .bind(userId, upload.uploadKey).first<AssetRow>();
     let row = await find();
     await lock(db);
-    const unfiled = upload.folderId === "unfiled";
-    const folderId = unfiled ? undefined : upload.folderId;
     if (folderId) await requireContentFolder(db, folderId);
     if (!row) {
       if (upload.size > maxVideoBytes()) throw new RequestError("This video exceeds the server upload limit.", 413);
@@ -257,6 +258,7 @@ export async function appendContentChunk(clientId: string, userId: string, id: s
     const digest = checkpoint.expectedDigest;
     const { dimensions, error, checkAvailable } = await verifyContentUpload(clientId, id, asset.size, digest);
     asset = await database().transaction(async db => {
+      if (dimensions) await db.prepare(inventoryLockSql()).run();
       const current = await lockContentUpload(db, userId, id, lock);
       if (current.asset.status !== "uploading") return current.asset;
       if (current.asset.receivedBytes !== asset.size || current.asset.size !== asset.size || current.expectedDigest !== digest) {

@@ -7,12 +7,12 @@ import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.port === "55432", "Use the isolated local development PostgreSQL service");
+const base = requireTestDatabaseUrl();
 const databaseName = "sephora_complaint_monitor_test_" + randomBytes(8).toString("hex");
 const adminUrl = new URL(base);
 adminUrl.pathname = "/postgres";

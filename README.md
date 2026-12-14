@@ -191,7 +191,7 @@ See SERVER-DEPLOYMENT.md for Windows/IIS, HTTPS, service startup, database confi
 
 ## Verification
 
-After npm run build, run npm run test:auth on a development PostgreSQL cluster. It exercises the actual standalone production server in an isolated random database and deletes that test database afterward. The development PostgreSQL role needs CREATE DATABASE for this test only. The production account should not have that privilege.
+Build the app and set `TEST_DATABASE_URL` to a disposable PostgreSQL cluster on an explicit loopback test port. Use its `/postgres` maintenance database with a fixture login that can create and drop test databases. The fixture URL must omit connection options and use a port other than `5432`, `55432`, or `55433`.
 
 See CODE-REVIEW.md for the latest review, test results, browser checks and backup restoration results. Run `node tests/preview-health.mjs` for the server checker regression suite. Actual company-server verification of new releases remains a rollout step.
 
@@ -200,6 +200,7 @@ The current development regression commands are:
 npm run lint
 npm run test:client-fetch
 npm run build
+$env:TEST_DATABASE_URL = 'postgresql://fixture_user:fixture_password@127.0.0.1:55434/postgres'
 node --experimental-strip-types tests/network-origin.mjs
 node --experimental-strip-types tests/screens.logic.mjs
 node --experimental-strip-types tests/onsign-stream.mjs
@@ -215,7 +216,7 @@ npm run test:import
 ```
 The PDF layout/content suite additionally needs a Python installation with `pypdf` and `pdfplumber`; set `PDF_TEST_PYTHON` to its executable when it is not the default `python`. These are development-only verification tools, not application runtime dependencies.
 
-Run these on the development checkout with its private `.env.local` and a development database role. The server integration suites create and drop disposable databases; they are not company-server startup commands.
+Run these in the development checkout. The npm test commands use `TEST_DATABASE_URL` for the isolated PostgreSQL suites. The application and the `db:migrate` and `db:import` commands continue to use `.env.local`.
 
 The legacy build directory, Sites scripts, D1 schema/migrations, and .openai metadata document the previous deployment and are not part of the active server runtime.
 

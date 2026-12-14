@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { cmsEmptyDetails, cmsId, cmsScreenLimit, parseCmsPayload, type CmsPayload } from "@/lib/cms-support";
 import {
-  contentScreenSize, matchContentVideo, reviewContentAssignments,
+  automaticContentVideo, contentScreenSize, groupContentVideosBySize, matchContentVideo, reviewContentAssignments,
   type ContentAsset, type ContentGroup, type ContentProgress, type ContentRequest, type ContentRequestDraft, type ContentScreen, type ContentStatus,
 } from "@/lib/content-requests";
 import { recoverableContentDraft } from "@/lib/content-request-assignee";
@@ -10,8 +10,8 @@ import { readContentFolderId, requireContentFolder } from "@/lib/content-media-f
 import type { ServerDatabase } from "@/lib/database";
 import { RequestError } from "@/lib/request";
 
-type ScreenSnapshot = Omit<ContentScreen, "resolutionWarning">;
-type SavedTarget = { screen: ScreenSnapshot; assetId: string | null };
+type ScreenSnapshot = Omit<ContentScreen, "resolutionWarning" | "hasSavedPlaybackResolution">;
+type SavedTarget = { screen: ScreenSnapshot; assetId: string | null; autoMatch?: boolean };
 type RequestPayload = Omit<ContentRequestDraft, "targets"> & {
   submittedNotes?: string;
   assignmentFingerprint?: string;
@@ -119,7 +119,7 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
       ? row.correctionDraft ?? (submittedNotes === undefined ? undefined : draftInput(row.payload))
       : undefined;
     const releasableCmsScreenIds: string[] = [];
-    const targets = saved.map(({ screen: snapshot, assetId }) => {
+    const targets = saved.map(({ screen: snapshot, assetId, autoMatch }) => {
       const screen = byScreen.get(snapshot.id);
       const sameLocation = screen && screen.locationId === snapshot.locationId && screen.regionId === snapshot.regionId
         && screen.countryId === snapshot.countryId;
@@ -131,6 +131,7 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
           ? { ...snapshot, width: screen.width, height: screen.height, resolutionWarning: screen.resolutionWarning }
           : snapshot,
         assetId, assetName: asset?.name ?? null, archived: Boolean(asset?.archiveState), videoAvailable: asset?.status === "ready",
+        ...(autoMatch !== undefined && { autoMatch }),
         match: sameLocation ? matchContentVideo(screen, asset) : "unavailable" as const,
         progress: link?.progress ?? "pending", playbackVerified: link?.playbackVerified ?? false, cmsId: link?.cmsId ?? null,
       };
@@ -222,7 +223,9 @@ function readDate(value: unknown, required: boolean) {
 }
 
 function draftInput({ campaignName, folderId, playbackStart, playbackEnd, mode, notes, targets }: RequestPayload): ContentRequestDraft {
-  return { campaignName, ...(folderId && { folderId }), playbackStart, playbackEnd, mode, notes, targets: targets.map(({ screen, assetId }) => ({ screenId: screen.id, assetId })) };
+  return { campaignName, ...(folderId && { folderId }), playbackStart, playbackEnd, mode, notes,
+    targets: targets.map(({ screen, assetId, autoMatch }) => ({ screenId: screen.id, assetId, ...(autoMatch !== undefined && { autoMatch }) })),
+  };
 }
 
 function readRequestInput(body: Record<string, unknown>, submit: boolean): ContentRequestDraft {
@@ -240,12 +243,13 @@ function readRequestInput(body: Record<string, unknown>, submit: boolean): Conte
   const seen = new Set<string>();
   const targets = body.targets.map((input: unknown) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError("Choose valid screen assignments.");
-    const { screenId, assetId } = input as Record<string, unknown>;
-    if (typeof screenId !== "string" || seen.has(screenId) || (assetId !== null && !cmsId(assetId))) {
+    const { screenId, assetId, autoMatch } = input as Record<string, unknown>;
+    if (typeof screenId !== "string" || seen.has(screenId) || (assetId !== null && !cmsId(assetId)) ||
+        (autoMatch !== undefined && typeof autoMatch !== "boolean")) {
       throw new RequestError("Choose distinct screens and valid videos.");
     }
     seen.add(screenId);
-    return { screenId, assetId };
+    return { screenId, assetId, ...(autoMatch !== undefined && { autoMatch }) };
   });
   return { campaignName, ...(folderId && { folderId }), playbackStart, playbackEnd, mode, notes, targets };
 }
@@ -268,12 +272,15 @@ async function readPayload(
     throw new RequestError("Invalid acknowledgement of incomplete screen assignments.");
   }
   const byId = entriesById(screens);
-  const targets = assignments.map(({ screenId, assetId }) => {
+  const targets = assignments.map(({ screenId, assetId, autoMatch }) => {
     const screen: ContentScreen | undefined = linkedTargets.get(screenId)?.screen ?? byId.get(screenId);
     if (!screen) throw new ContentAssignmentConflict("A selected screen is no longer available. Review the refreshed screen list.");
     const snapshot = { ...screen };
     delete snapshot.resolutionWarning;
-    return { screen: snapshot, assetId };
+    delete snapshot.hasSavedPlaybackResolution;
+    // Submitted videos are fixed. Blank rows retain the uploader's choice for a later correction.
+    const keepMatchingChoice = autoMatch !== undefined && !linkedTargets.has(screenId) && (!submit || assetId === null);
+    return { screen: snapshot, assetId, ...(keepMatchingChoice && { autoMatch }) };
   });
   const assets = await loadAssets(db, targets.map(target => target.assetId));
   if (linkedTargets.size && details.folderId !== previous?.folderId) {
@@ -297,6 +304,17 @@ async function readPayload(
   const payload = { ...details, targets };
   if (!submit) return payload;
 
+  const automatic = assignments.filter(target => target.autoMatch && !linkedTargets.has(target.screenId));
+  if (automatic.length) {
+    const folderVideos = details.folderId ? (await db.prepare(`SELECT media.id,media.width,media.height
+      FROM content_media_folder_entries entry JOIN content_media media ON (media.client_id,media.id)=(entry.client_id,entry.media_id)
+      WHERE entry.folder_id=? AND media.status='ready' AND media.archive_state IS NULL`)
+      .bind(details.folderId).all<Pick<ContentAsset, "id" | "width" | "height">>()).results : [];
+    const videosBySize = groupContentVideosBySize(folderVideos);
+    if (automatic.some(({ screenId, assetId }) => automaticContentVideo(byId.get(screenId), videosBySize) !== assetId)) {
+      throw new ContentAssignmentConflict("Automatic matches changed. Review the refreshed screen resolutions and videos before submitting again.");
+    }
+  }
   const { fingerprint, warningCount } = reviewContentAssignments({ ...details, targets: assignments }, byId, assets, new Set(linkedTargets.keys()));
   // Older incomplete submissions already supplied the fingerprint for the whole review.
   const reviewedFingerprint = reviewedAssignments ?? acknowledgement;

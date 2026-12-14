@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -13,7 +14,7 @@ import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 const globalTables = ["auth_user", "auth_account", "auth_session", "auth_verification", "auth_bootstrap", "auth_rate_limit"];
 const migrationName = "0024_client_ownership.sql";
-const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
+const adminUrl = requireTestDatabaseUrl(); adminUrl.pathname = "/postgres";
 const admin = new pg.Pool({ connectionString: adminUrl.href });
 const resources = [];
 let checks = 0;
@@ -31,7 +32,7 @@ async function rows(pool, table, legacy = false) {
 async function createDb() {
   const name = "sephora_ownership_test_" + crypto.randomBytes(8).toString("hex");
   await admin.query(`CREATE DATABASE "${name}"`);
-  const url = new URL(process.env.DATABASE_URL); url.pathname = "/" + name;
+  const url = requireTestDatabaseUrl(); url.pathname = "/" + name;
   const pool = new pg.Pool({ connectionString: url.href }); resources.push({ name, pool }); return pool;
 }
 async function oldMigrations(pool) {

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
+const pool = new pg.Pool({ connectionString: requireTestDatabaseUrl().href });
 const client = await pool.connect();
 try {
   await client.query("BEGIN");

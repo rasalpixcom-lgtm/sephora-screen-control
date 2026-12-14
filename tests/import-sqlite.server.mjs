@@ -6,11 +6,12 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 
 const databaseName = "sephora_import_test_" + crypto.randomBytes(8).toString("hex");
-const adminUrl = new URL(process.env.DATABASE_URL); adminUrl.pathname = "/postgres";
-const testUrl = new URL(process.env.DATABASE_URL); testUrl.pathname = "/" + databaseName;
+const adminUrl = requireTestDatabaseUrl(); adminUrl.pathname = "/postgres";
+const testUrl = requireTestDatabaseUrl(); testUrl.pathname = "/" + databaseName;
 const admin = new pg.Pool({connectionString:adminUrl.toString()});
 const pool = new pg.Pool({connectionString:testUrl.toString()});
 fs.mkdirSync(".server-runtime", {recursive:true});

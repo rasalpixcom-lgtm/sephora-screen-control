@@ -8,14 +8,15 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import { queuedPostChecks } from "./fixtures/queued-write.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 
 const root=process.cwd(),databaseName="sephora_email_test_"+crypto.randomBytes(8).toString("hex");
-const adminUrl=new URL(process.env.DATABASE_URL);adminUrl.pathname="/postgres";
-const testUrl=new URL(process.env.DATABASE_URL);testUrl.pathname="/"+databaseName;
+const adminUrl=requireTestDatabaseUrl();adminUrl.pathname="/postgres";
+const testUrl=requireTestDatabaseUrl();testUrl.pathname="/"+databaseName;
 const adminPool=new pg.Pool({connectionString:adminUrl.toString()}),pool=new pg.Pool({connectionString:testUrl.toString()});
 await adminPool.query('CREATE DATABASE "'+databaseName+'"');
 await migrate(pool);await migrate(pool);

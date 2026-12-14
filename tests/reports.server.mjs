@@ -11,14 +11,15 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
 const root=process.cwd(), databaseName="sephora_reports_test_"+crypto.randomBytes(8).toString("hex");
-const adminUrl=new URL(process.env.DATABASE_URL); adminUrl.pathname="/postgres";
+const adminUrl=requireTestDatabaseUrl(); adminUrl.pathname="/postgres";
 const adminPool=new pg.Pool({connectionString:adminUrl.toString()});
-const testUrl=new URL(process.env.DATABASE_URL); testUrl.pathname="/"+databaseName;
+const testUrl=requireTestDatabaseUrl(); testUrl.pathname="/"+databaseName;
 const pool=new pg.Pool({connectionString:testUrl.toString()});
 const bundlePath=new URL("../.server-runtime/reports-test.cjs",import.meta.url);
 let checks=0; const check=(condition,name)=>{assert.ok(condition,name);checks++;console.log("PASS "+name);};

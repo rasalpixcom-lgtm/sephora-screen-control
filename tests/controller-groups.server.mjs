@@ -7,12 +7,12 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { emptyGroupScreenFilters, filteredGroupSelection, groupScreenView } from "../components/controller-group-filters.ts";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["127.0.0.1", "localhost"].includes(base.hostname) && base.port === "55432", "Use the separate local development database only");
+const base = requireTestDatabaseUrl();
 const name = "sephora_controller_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(base); adminUrl.pathname = "/postgres";
 const testUrl = new URL(base); testUrl.pathname = "/" + name;

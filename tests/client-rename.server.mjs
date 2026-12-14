@@ -9,13 +9,13 @@ import { once } from "node:events";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
 import pg from "pg";
+import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import sharp from "sharp";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 
-const base = new URL(process.env.DATABASE_URL);
-assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.port === "55432", "Use the separate local development PostgreSQL service");
+const base = requireTestDatabaseUrl();
 const name = "sephora_rename_test_" + crypto.randomBytes(8).toString("hex");
 const adminUrl = new URL(base); adminUrl.pathname = "/postgres";
 const testUrl = new URL(base); testUrl.pathname = "/" + name;
