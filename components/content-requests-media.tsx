@@ -174,7 +174,8 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
           <Archive size={15}/>{operation?.id === asset.id && operation.kind === "archive" ? "Archiving…" : asset.archiveState === "copied" ? "Finish archiving" : "Archive video"}
         </button>}
         {onDiscard && !asset.archiveState && (manage ? !asset.inUse : asset.status !== "ready") && <button type="button" className="adm-secondary-btn" disabled={Boolean(disabled || active || operation)} onClick={() => void discard(asset)}>
-          <Trash2 size={15}/>{operation?.id === asset.id && operation.kind === "discard" ? "Removing…" : manage ? "Remove upload" : "Discard upload"}
+          <Trash2 size={15}/>{operation?.id === asset.id && operation.kind === "discard" ? "Removing…"
+            : asset.status === "ready" ? "Delete video" : manage ? "Remove upload" : "Discard upload"}
         </button>}
       </div>
     </article>)}</div>}
