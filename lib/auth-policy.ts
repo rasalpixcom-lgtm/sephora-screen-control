@@ -1,6 +1,7 @@
 export type Role = "admin" | "controller" | "client_uploader";
 export type WorkspacePage = "admin" | "controller" | "monitor" | "content-requests";
 export type AuthUser = { id: string; name: string; email: string; role: Role; clientId?: string; clientName?: string; clientLogoKey?: string | null };
+export type ClientAccessUser = Pick<AuthUser, "name" | "email" | "role"> & { allClients: boolean };
 export const roles: Role[] = ["admin", "controller", "client_uploader"];
 export const roleNames: Record<Role, string> = { admin: "Admin", controller: "Controller", client_uploader: "Client Uploader" };
 export function canAccessClient(clientIds: readonly string[] | null, clientId: string) { return clientIds === null || clientIds.includes(clientId); }

@@ -9,6 +9,7 @@ import { clientCardIds, moveClientCard, sameClientCardOrder } from "@/lib/client
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import SignOut from "@/components/sign-out";
 import { ThemeToggle } from "@/components/theme-toggle";
+import ClientAccessInfo from "./client-access-info";
 import ClientLogo from "./client-logo";
 import "./client-selection.css";
 
@@ -267,11 +268,14 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
                 <DropdownMenuItem disabled={index === draft.length - 1} onSelect={() => move(client, index + 1)}><ArrowRight aria-hidden="true"/>Move later</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div> : <button type="button" key={client.id} disabled={pending !== null} onClick={() => void choose(client.id)} className={cardClass}
-            aria-label={pending === client.id ? `Opening ${client.name}` : `Open ${client.name}`} aria-busy={pending === client.id}>
-            {artwork(client)}
-            {pending === client.id && <span className="client-selection-opening" aria-hidden="true">Opening…</span>}
-          </button>;
+          </div> : <div key={client.id} className="client-selection-card-slot">
+            <button type="button" disabled={pending !== null} onClick={() => void choose(client.id)} className={cardClass}
+              aria-label={pending === client.id ? `Opening ${client.name}` : `Open ${client.name}`} aria-busy={pending === client.id}>
+              {artwork(client)}
+              {pending === client.id && <span className="client-selection-opening" aria-hidden="true">Opening…</span>}
+            </button>
+            {admin && <ClientAccessInfo clientId={client.id} clientName={client.name} disabled={pending !== null}/>}
+          </div>;
         })}
       </div>
       {draggingId && <div ref={ghostRef} className="client-selection-drag-ghost" aria-hidden="true"><GripVertical size={18}/>{byId.get(draggingId)?.name}</div>}

@@ -9,6 +9,11 @@
 .client-selection h1{font-size:clamp(26px,2.4vw,32px);font-weight:600;margin:0 0 8px}
 .client-selection section>p{opacity:.75;margin-bottom:24px;overflow-wrap:anywhere}
 .client-selection-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),260px));gap:20px;justify-content:start}
+.client-selection-card-slot{position:relative;min-width:0}
+.client-selection-info{position:absolute;z-index:1;top:10px;right:10px;display:grid;place-items:center;width:44px;height:44px;border:1px solid #fff4;border-radius:50%;background:#17211feb;color:#fff;cursor:pointer}
+.client-selection-info:hover:not(:disabled){background:#263934}
+.client-selection-info:focus-visible{outline:2px solid #32b68f;outline-offset:3px}
+.client-selection-info:disabled{cursor:wait;opacity:.6}
 .client-selection-card{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:1;width:100%;min-width:0;min-height:0;border:1px solid var(--border);border-radius:14px;background:var(--card);color:inherit;cursor:pointer;text-align:center;transition:border-color .18s ease,box-shadow .18s ease}
 .client-selection-card:hover,.client-selection-card:focus-visible{border-color:#32b68f;outline:2px solid #32b68f;outline-offset:4px;box-shadow:0 8px 24px #0002}
 .client-selection-card:disabled{cursor:wait;opacity:.65}
