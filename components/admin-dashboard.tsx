@@ -41,6 +41,7 @@ import { matchesOnSignScreen } from "@/lib/onsign-screen-filters";
 import OnSignPlayerPicker from "@/components/onsign-player-picker";
 import ScreenDetailsDownload from "@/components/screen-details-download";
 import OnSignScreenDetails from "@/components/onsign-screen-details";
+import { rememberScreenListPosition, updateScreenListFilters, useRestoreScreenListPosition, useScreenListNavigation, type ScreenListFilterChanges } from "@/components/screen-list-navigation";
 import { screenInventoryRows } from "@/lib/screen-inventory-report";
 import { LocationDetailsInput, LocationDetailsView } from "@/components/location-details";
 import type { LocationDetails, LocationDetailFields } from "@/lib/location-details";
@@ -116,8 +117,13 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   // also run on Back and Forward.
   const NavigationLink = screenDetails || section === "cms-support" || section === "content-requests" ? "a" : Link;
 
-  const [search, setSearch] = useState("");
-  const [screenFilters, setScreenFilters] = useState({countryId: "", regionId: "", storeId: ""});
+  const screenNavigation = useScreenListNavigation(section === "screens" ? clientId : null);
+  const screenTable = useRef<HTMLDivElement>(null);
+  const setScreenFilters = (changes: ScreenListFilterChanges) => updateScreenListFilters(clientId, changes);
+  const [inventorySearch, setInventorySearch] = useState("");
+  const search = section === "screens" ? screenNavigation.search : inventorySearch;
+  const setSearch = section === "screens" ? (search: string) => setScreenFilters({ search }) : setInventorySearch;
+  const screenFilters = screenNavigation.geography;
   const [screenPath, setScreenPath] = useState({countryId: "", regionId: ""});
 
   const [editor, setEditor] = useState<{ type: EntityType; item?: Entity } | null>(null);
@@ -285,10 +291,11 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   const searchable = useMemo(() => entities.filter((item) => `${item.name} ${item.shortName || ""} ${parentNames(item, entities)}`.toLowerCase().includes(search.trim().toLowerCase())), [entities, search]);
 
   const onSignScreens = useMemo(() => entities.filter(item => item.type === "screen"), [entities]);
-  const onSignFilters = useOnSignScreenFilters(onSignScreens, usersRefreshKey, currentType === "screen");
+  const onSignFilters = useOnSignScreenFilters(onSignScreens, usersRefreshKey, currentType === "screen", screenNavigation.onSign, setScreenFilters);
   const hasOnSignFilters = Object.values(onSignFilters.filters).some(Boolean);
   const hasScreenFilters = Object.values(screenFilters).some(Boolean) || hasOnSignFilters;
   const visibleScreens = useMemo(() => currentType === "screen" ? screenInventoryRows(entities, { ...screenFilters, search }).map(row => row.screen).filter(screen => !hasOnSignFilters || (onSignFilters.ready && matchesOnSignScreen(screen, onSignFilters.filters, onSignFilters.players))) : [], [currentType, entities, screenFilters, search, hasOnSignFilters, onSignFilters.ready, onSignFilters.filters, onSignFilters.players]);
+  useRestoreScreenListPosition(screenNavigation.position, screenTable, currentType === "screen" && !loading && !error && (!hasOnSignFilters || onSignFilters.ready));
   async function downloadScreenReport() {
     setDownloadingScreens(true); setScreenReportError("");
     try {
@@ -362,13 +369,13 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
     const hasFilters = search.trim() || (type === "screen" && hasScreenFilters);
     const gettingStarted = type === "screen" ? "Add a screen to get started." : "These appear when you save a screen using Shared Locations.";
 
-    return <div className="adm-table-wrap"><table className={`adm-table${type === "country" ? " adm-country-table" : (type === "region" || type === "store") ? ` adm-region-table${type === "store" ? " adm-location-table" : ""}` : type === "screen" ? " adm-screen-table" : ""}`}>
+    return <div ref={type === "screen" ? screenTable : undefined} className="adm-table-wrap"><table className={`adm-table${type === "country" ? " adm-country-table" : (type === "region" || type === "store") ? ` adm-region-table${type === "store" ? " adm-location-table" : ""}` : type === "screen" ? " adm-screen-table" : ""}`}>
       <thead><tr><th>Name</th><th>{type === "country" ? "Regions" : type === "region" ? "Country" : type === "store" ? "Region / country" : "Location / region"}</th>{(type === "country" || type === "region") && <th>Locations</th>}{type === "screen" && <th>Details</th>}<th>{type === "screen" ? "Preview link" : "Screens"}</th>{type === "store" && <th>Photos</th>}<th>Actions</th></tr></thead>
-      <tbody>{list.map((item) => <tr key={item.id}>
+      <tbody>{list.map((item) => <tr key={item.id} id={type === "screen" ? `screen-row-${item.id}` : undefined}>
         <td><div className="adm-name-cell"><span className="adm-list-icon">{type === "screen" ? <Monitor size={17}/> : type === "country" ? <Globe2 size={17}/> : <MapPin size={17}/>}</span><div><strong>{item.name}</strong>{type === "country" && item.shortName && <small>Abbreviation: {item.shortName}</small>}{item.isDemo ? <small>Sample data</small> : null}</div></div></td>
         <td>{type === "country" ? byType("region").filter((child) => child.parentId === item.id).length : parentNames(item, entities)}</td>
         {(type === "country" || type === "region") && <td>{(type === "country" ? countryLocationCounts : regionLocationCounts).get(item.id) || 0}</td>}
-        {type === "screen" && <td><a href={`/admin/screens/${encodeURIComponent(item.id)}`} className="adm-secondary-btn onsign-details-button" aria-label={`Details for ${item.name}`}>Details</a></td>}
+        {type === "screen" && <td><a href={screenNavigation.detailsHref(item.id)} onClick={event => rememberScreenListPosition(event, clientId)} className="adm-secondary-btn onsign-details-button" aria-label={`Details for ${item.name}`}>Details</a></td>}
         <td>{type === "screen" ? item.liveUrl ? <span className="adm-source-ready">Link saved</span> : <span className="adm-source-missing">No link</span> : entities.filter((screen) => screen.type === "screen" && (type === "store" ? screen.parentId === item.id : type === "region" ? entities.find((store) => store.id === screen.parentId)?.parentId === item.id : entities.find((region) => region.id === entities.find((store) => store.id === screen.parentId)?.parentId)?.parentId === item.id)).length}</td>
         {type === "store" && <td><LocationPhotosView locationId={item.id} name={item.name} photos={state.locationPhotos.filter(photo => photo.locationId === item.id)}/></td>}
         <td><div className="adm-row-actions">{type === "store" && <button aria-label={`Details for ${item.name}`} onClick={() => setViewLocation(item)}>Details</button>}<button aria-label={`Edit ${item.name}`} onClick={() => openEditor(type, item)}>Edit</button><button className="adm-delete" onClick={() => openDelete(item)} aria-label={`Delete ${item.name}`}><Trash2 size={16}/></button></div></td>
@@ -404,7 +411,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
       <SidebarHeader className="adm-sidebar-header"><NavigationLink href="/admin" className="adm-brand"><ClientLogo className="adm-brand-icon" clientId={clientId} version={clientLogoKey} fallback={<Monitor size={23}/>}/><span><strong>{clientName.toUpperCase()}</strong><small>SCREEN CONTROL</small></span></NavigationLink></SidebarHeader>
       <SidebarContent className="adm-sidebar-content">
         <SidebarGroup><SidebarGroupContent><SidebarMenu>{navigation.map(({ id, icon: Icon }) => {
-          const SectionLink = id === "cms-support" || id === "content-requests" ? "a" : NavigationLink;
+          const SectionLink = id === "cms-support" || id === "content-requests" || (id === "screens" && section === "screens") ? "a" : NavigationLink;
           return <SidebarMenuItem key={id}><SidebarMenuButton asChild isActive={section === id} size="lg" className="adm-nav-button"><SectionLink href={id === "dashboard" ? "/admin" : `/admin/${id}`}><Icon size={19}/><span>{sectionNames[id]}</span></SectionLink></SidebarMenuButton></SidebarMenuItem>;
         })}</SidebarMenu></SidebarGroupContent></SidebarGroup>
         <div className="adm-sidebar-divider"/>
@@ -420,7 +427,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
     <SidebarInset className="adm-inset">
 
       <div className="adm-content">{screenDetails ? <OnSignScreenDetails key={`${screenDetails.screen.id}:${screenDetails.screen.onsignPlayerId || ""}`} screen={screenDetails.screen} header={connection => <>
-        <NavigationLink className="onsign-back-link" href="/admin/screens"><ArrowLeft size={16}/>Back to screens</NavigationLink>
+        <NavigationLink className="onsign-back-link" href={screenNavigation.backHref}><ArrowLeft size={16}/>Back to screens</NavigationLink>
         <header className="adm-page-head onsign-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>Screen details</h1></div><p>{[screenDetails.screen.name, screenDetails.location].filter(Boolean).join(" · ")}</p></div><div className="adm-head-actions">{connection}<ScreenPhotoView key={`${screenDetails.screen.id}:${screenDetails.screen.photoKey || "none"}`} screenId={screenDetails.screen.id} photoKey={screenDetails.screen.photoKey} name={screenDetails.screen.name}/><ScreenDetailsDownload key={screenDetails.screen.id} screenId={screenDetails.screen.id}/><ThemeToggle/></div></header>
       </>}/> : <header className="adm-page-head"><div className="adm-page-heading"><div className="adm-title-row"><SidebarTrigger className="adm-menu-trigger" aria-label="Toggle menu"><Menu size={19}/></SidebarTrigger><h1>{sectionNames[section]}</h1></div><p>{sectionDescription[section]}</p></div><div className="adm-head-actions"><ThemeToggle/><button className="adm-icon-btn" onClick={() => void load()} aria-label="Refresh data"><RefreshCw size={17}/></button>{currentType === "screen" && <button className="adm-primary-btn" onClick={() => openEditor("screen")}><Plus size={17}/> Add screen</button>}{section === "groups" && <button className="adm-primary-btn" onClick={() => openEditor("group")}><Plus size={17}/> Add group</button>}</div></header>}
 
@@ -443,9 +450,9 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
         {currentType && <section className="adm-panel adm-list-panel"><div className={`adm-list-toolbar${currentType === "screen" ? " adm-screen-list-toolbar" : ""}`}><div className="adm-search"><Search size={17}/><input value={search} maxLength={currentType === "screen" ? 200 : undefined} onChange={(event) => setSearch(event.target.value)} placeholder={`Search ${sectionNames[section].toLowerCase()}`} aria-label={`Search ${sectionNames[section].toLowerCase()}`}/></div>{currentType === "screen" && <OnSignScreenFilters screens={onSignScreens} state={onSignFilters}/>}<div className="adm-list-toolbar-actions"><span aria-live="polite">{search.trim() || (currentType === "screen" && hasScreenFilters) ? `${currentType === "screen" ? visibleScreens.length : searchable.filter((item) => item.type === currentType).length} of ${byType(currentType).length}` : `${byType(currentType).length} total`}</span>{currentType === "screen" && <button type="button" className="adm-secondary-btn" disabled={downloadingScreens || !visibleScreens.length || (hasOnSignFilters && (!onSignFilters.ready || onSignFilters.loading))} onClick={() => void downloadScreenReport()}><Download size={16}/>{downloadingScreens ? "Creating PDF..." : "Download PDF"}</button>}</div></div>{currentType === "screen" && screenReportError && <div className="adm-error adm-screen-report-error" role="alert"><span>{screenReportError}</span><button type="button" onClick={() => setScreenReportError("")} aria-label="Dismiss report error"><X size={16}/></button></div>}
           {currentType === "screen" && <div className="adm-screen-filters">
           <LocationPicker label="Country" value={screenFilters.countryId} placeholder="All countries" options={[{id:"",name:"All countries"},...sortedOptions("country")]} onChange={countryId=>setScreenFilters({countryId,regionId:"",storeId:""})}/>
-          <LocationPicker label="Region" value={screenFilters.regionId} placeholder="All regions" disabled={!screenFilters.countryId} options={[{id:"",name:"All regions"},...sortedOptions("region",screenFilters.countryId)]} onChange={regionId=>setScreenFilters({...screenFilters,regionId,storeId:""})}/>
-          <LocationPicker label="Location" value={screenFilters.storeId} placeholder="All locations" disabled={!screenFilters.regionId} options={[{id:"",name:"All locations"},...sortedOptions("store",screenFilters.regionId)]} onChange={storeId=>setScreenFilters({...screenFilters,storeId})}/>
-          <button className="adm-secondary-btn" disabled={!Object.values(screenFilters).some(Boolean) && !search} onClick={()=>{setScreenFilters({countryId:"",regionId:"",storeId:""});setSearch("");}}>Clear filters</button>
+          <LocationPicker label="Region" value={screenFilters.regionId} placeholder="All regions" disabled={!screenFilters.countryId} options={[{id:"",name:"All regions"},...sortedOptions("region",screenFilters.countryId)]} onChange={regionId=>setScreenFilters({regionId,storeId:""})}/>
+          <LocationPicker label="Location" value={screenFilters.storeId} placeholder="All locations" disabled={!screenFilters.regionId} options={[{id:"",name:"All locations"},...sortedOptions("store",screenFilters.regionId)]} onChange={storeId=>setScreenFilters({storeId})}/>
+          <button className="adm-secondary-btn" disabled={!Object.values(screenFilters).some(Boolean) && !search} onClick={() => setScreenFilters({ countryId: "", regionId: "", storeId: "", search: "" })}>Clear filters</button>
         </div>}{entityTable(currentType)}</section>}
 
         {section === "groups" && <div className="adm-group-grid">

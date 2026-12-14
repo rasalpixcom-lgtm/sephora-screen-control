@@ -4,12 +4,11 @@ import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { clientFetch } from "@/lib/client-fetch";
 import type { OnSignFilterPlayer } from "@/lib/onsign-api-shared";
-import { emptyOnSignScreenFilters, onSignFilterLabels, onSignFilterValueLabel, onSignScreenValues, type OnSignScreenFilterKey } from "@/lib/onsign-screen-filters";
+import { emptyOnSignScreenFilters, onSignFilterLabels, onSignFilterValueLabel, onSignScreenValues, type OnSignScreenFilterKey, type OnSignScreenFilters } from "@/lib/onsign-screen-filters";
 import "./onsign-screen-filters.css";
 
 type Screen = { id: string; onsignPlayerId?: string | null };
-export function useOnSignScreenFilters(screens: Screen[], refreshKey: number, enabled: boolean) {
-  const [filters, setFilters] = useState(emptyOnSignScreenFilters);
+export function useOnSignScreenFilters(screens: Screen[], refreshKey: number, enabled: boolean, filters: OnSignScreenFilters, setFilters: (filters: OnSignScreenFilters) => void) {
   const [field, setField] = useState<OnSignScreenFilterKey | "">("");
   const [snapshot, setSnapshot] = useState<OnSignFilterPlayer[] | null>(null);
   const [loading, setLoading] = useState(false), [error, setError] = useState("");

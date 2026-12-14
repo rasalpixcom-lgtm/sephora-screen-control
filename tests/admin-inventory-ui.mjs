@@ -26,7 +26,11 @@ const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? 
 const component = (tree, type) => tree.find(node => node.type === type)?.props ?? assert.fail(`Missing ${type}`);
 const settle = () => new Promise(setImmediate);
 
-async function mount(file, props) {
+const loadModule = async file => (await transform(await fs.readFile(new URL(`../${file}`, import.meta.url), "utf8"), { format: "cjs", loader: file.endsWith(".tsx") ? "tsx" : "ts", jsx: "automatic" })).code;
+const filterCode = await loadModule("lib/onsign-screen-filters.ts");
+const navigationCode = await loadModule("components/screen-list-navigation.ts");
+
+async function mount(file, props, browser = {}) {
   const slots = [];
   const effects = [];
   let cursor = 0;
@@ -49,6 +53,7 @@ async function mount(file, props) {
       useCallback: (callback, deps) => memo(() => callback, deps),
       useRef: initial => memo(() => ({ current: initial }), []),
       useId: () => "screen-details",
+      useSyncExternalStore: (_subscribe, snapshot, serverSnapshot) => browser.window ? snapshot() : serverSnapshot(),
       useEffect(callback, deps) { memo(() => effects.push(callback), deps); },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
@@ -56,18 +61,27 @@ async function mount(file, props) {
     "@/lib/screen-type": { screenTypes: ["LED", "LCD", "Video Wall"] },
     "@/lib/screen-inventory-report": { screenInventoryRows: rows => rows.filter(row => row.type === "screen").map(screen => ({ screen })) },
     "@/lib/location-filters": { locationCountsByCountry: () => new Map(), locationCountsByRegion: () => new Map() },
-    "@/components/onsign-screen-filters": { default: "screen-filters", useOnSignScreenFilters: () => ({ filters: {}, players: {} }) },
+    "@/components/onsign-screen-filters": {
+      __esModule: true, default: "screen-filters",
+      useOnSignScreenFilters: (_screens, _revision, _enabled, filters, setFilters) => ({ filters, setFilters, players: new Map(), ready: browser.onSignReady ?? false }),
+    },
   };
-  const source = await fs.readFile(new URL(`../components/${file}.tsx`, import.meta.url), "utf8");
-  const { code } = await transform(source, { format: "cjs", loader: "tsx", jsx: "automatic" });
-  const fixtureModule = { exports: {} };
-  vm.runInNewContext(code, {
-    module: fixtureModule,
-    require: path => mocks[path] ?? new Proxy({ __esModule: true, default: path }, { get: (value, key) => Reflect.get(value, key) ?? key }),
-  });
+  function evaluate(code) {
+    const fixtureModule = { exports: {} };
+    vm.runInNewContext(code, {
+      module: fixtureModule, URLSearchParams, Event, window: browser.window, document: browser.document,
+      require: path => mocks[path] ?? new Proxy({ __esModule: true, default: path }, { get: (value, key) => Reflect.get(value, key) ?? key }),
+    });
+    return fixtureModule.exports;
+  }
+  mocks["@/lib/onsign-screen-filters"] = evaluate(filterCode);
+  mocks["@/components/screen-list-navigation"] = evaluate(navigationCode);
+  const { default: view } = evaluate(await loadModule(`components/${file}.tsx`));
   return () => {
     cursor = 0;
-    const tree = nodes(fixtureModule.exports.default(props));
+    const tree = nodes(view(props));
+    const screenTable = tree.find(node => node.props.className === "adm-table-wrap")?.props.ref;
+    if (screenTable && browser.table) screenTable.current = browser.table;
     for (const effect of effects.splice(0)) effect();
     return tree;
   };
@@ -81,7 +95,7 @@ const renderHeader = await mount("onsign-screen-details", detailProps);
 const expandedProps = component(renderHeader(), "./onsign-expanded-details");
 const renderTabs = await mount("onsign-expanded-details", expandedProps);
 const links = [...dashboard, ...nodes(detailProps.header(null))].filter(node => node.type === "a" || node.type === "next/link");
-assert.ok(links.some(link => link.props.className === "onsign-back-link"));
+assert.ok(links.some(link => link.props.className === "onsign-back-link" && link.props.href === "/admin/screens"));
 assert.ok(links.some(link => link.props.href === "/workspaces"));
 assert.ok(links.some(link => link.props.href === "/admin/settings"));
 assert.ok(links.every(link => link.type === "a"), "Screen Details exits honor native browser history and the editors' beforeunload guards");
@@ -144,5 +158,91 @@ for (const [section, name, fieldCount] of [["screens", "Screen", 3], ["countries
   assert.equal(fields()[0].props.value, `Edited ${name}`);
   assert.ok(fields().every(node => !node.props.disabled));
 }
+
+const listUrl = "http://localhost/admin/screens";
+const scrolls = [];
+const tableScrolls = [];
+const browser = {
+  window: {
+    location: new URL(listUrl), scrollY: 540,
+    history: { state: { fixture: true }, replaceState(state, _title, path) {
+      assert.equal(state, this.state, "Preserves framework history state");
+      browser.window.location = new URL(path, listUrl);
+    } },
+    dispatchEvent() {},
+    requestAnimationFrame(callback) { callback(); return 1; },
+    cancelAnimationFrame() {},
+    scrollTo(options) { scrolls.push(options.top); },
+  },
+  document: { getElementById: () => null },
+  table: { scrollLeft: 340, scrollTo: options => tableScrolls.push(options.left) },
+};
+const screenList = await mount("admin-dashboard", { section: "screens" }, browser);
+screenList();
+await settle();
+screenList().find(node => node.props["aria-label"] === "Search screens").props.onChange({ target: { value: "Screen & Café" } });
+const picker = label => screenList().find(node => node.type === "@/components/location-picker" && node.props.label === label).props;
+picker("Country").onChange("country");
+picker("Region").onChange("region");
+picker("Location").onChange("store");
+assert.equal(new URLSearchParams(browser.window.location.hash.slice(1)).get("search"), "Screen & Café");
+screenList().find(node => node.props["aria-label"] === "Search screens").props.onChange({ target: { value: "Screen" } });
+const details = screenList().find(node => node.props["aria-label"] === "Details for Screen");
+const link = new URL(details.props.href, listUrl);
+link.closest = selector => selector === ".adm-table-wrap" ? browser.table : { id: "screen-row-screen", getBoundingClientRect: () => ({ top: 90 }) };
+details.props.onClick({ button: 0, ctrlKey: true, currentTarget: link });
+assert.ok(!link.hash.includes("scroll=") && !browser.window.location.hash.includes("scroll="), "Opening another tab leaves the list history untouched");
+details.props.onClick({ button: 0, currentTarget: link });
+const originalListUrl = browser.window.location.href;
+const savedParams = new URLSearchParams(browser.window.location.hash.slice(1));
+assert.equal(savedParams.get("client"), "sephora");
+assert.equal(savedParams.get("scroll"), "540");
+assert.equal(savedParams.get("left"), "340");
+assert.equal(browser.window.location.hash, link.hash);
+
+browser.window.location = link;
+const returnDetails = await mount("admin-dashboard", { section: "screens", screenDetails: { screen } }, browser);
+const back = nodes(component(returnDetails(), "@/components/onsign-screen-details").header(null)).find(node => node.props.className === "onsign-back-link");
+assert.equal(new URL(back.props.href, listUrl).href, originalListUrl);
+
+browser.window.location = new URL(back.props.href + "&ssid=v%3AStore+%26+Caf%C3%A9", listUrl);
+browser.window.scrollY = 0;
+const returnedList = await mount("admin-dashboard", { section: "screens" }, browser);
+returnedList();
+await settle();
+const restored = returnedList();
+assert.deepEqual(scrolls, [], "Waits for the OnSign snapshot before scrolling the results");
+assert.deepEqual(tableScrolls, []);
+assert.equal(restored.find(node => node.props["aria-label"] === "Search screens").props.value, "Screen");
+assert.equal(restored.find(node => node.props.label === "Location").props.value, "store");
+assert.equal(component(restored, "screen-filters").state.filters.ssid, "v:Store & Café");
+browser.onSignReady = true;
+returnedList();
+assert.deepEqual(scrolls, [540], "Restores the saved position when the previous row is unavailable");
+assert.deepEqual(tableScrolls, [340], "Restores the scroll inside the table");
+browser.onSignReady = false;
+returnedList();
+browser.onSignReady = true;
+returnedList();
+assert.deepEqual(scrolls, [540], "A later OnSign refresh does not jump back to the saved row");
+assert.deepEqual(tableScrolls, [340]);
+assert.ok(restored.some(node => node.type === "a" && node.props.href === "/admin/screens"), "Sidebar opens a fresh list");
+
+browser.window.location = new URL(originalListUrl + "&ssid=v%3AStore+%26+Caf%C3%A9");
+const newClientList = await mount("admin-dashboard", { section: "screens", clientId: "other-client" }, browser);
+newClientList();
+await settle();
+const otherClient = newClientList();
+const otherSearch = otherClient.find(node => node.props["aria-label"] === "Search screens");
+assert.equal(otherSearch.props.value, "", "The new client starts with the default search");
+assert.equal(otherClient.find(node => node.props.label === "Location").props.value, "");
+assert.equal(component(otherClient, "screen-filters").state.filters.ssid, "");
+assert.equal(browser.window.location.href, listUrl);
+assert.deepEqual(scrolls, [540], "The new client never jumps to the previous client's row");
+assert.deepEqual(tableScrolls, [340]);
+otherSearch.props.onChange({ target: { value: "New client" } });
+const newParams = new URLSearchParams(browser.window.location.hash.slice(1));
+assert.deepEqual(Object.fromEntries(newParams), { search: "New client", client: "other-client" });
+console.log("Screen navigation restores both scroll axes and preserves filters for the same client only.");
 
 console.log("Screen Details, CMS Support and Content Requests use native navigation boundaries. Screen Details guards tab changes and inventory drafts survive failed saves.");
