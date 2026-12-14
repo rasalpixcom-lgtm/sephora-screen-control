@@ -1,6 +1,6 @@
 import { activeClientId, activeWorkspace, runWithWorkspace } from "./client-workspace";
 import { alertSettingsChangedCode } from "./email-alert-shared";
-import { withCurrentWorkerWorkspace } from "./client-worker-scope";
+import { withAlertWorkerSlot, withCurrentWorkerWorkspace } from "./client-worker-scope";
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { getPool, ServerDatabase } from "./database";
@@ -298,7 +298,7 @@ export async function processWhatsAppAlerts(options:{now?:Date;send?:Sender}={})
     const jobs=(await client.query<Job>("SELECT id,recipient,kind,incident_ids FROM whatsapp_alert_delivery WHERE status='pending' ORDER BY queued_at,id LIMIT 3")).rows;
     // Three independent recipients per tick; each DB transaction stays sequential.
     for(const job of jobs)await deliverJob(client,job,options.now,options.send||sendWhatsAppMessage);
-  }finally{try{if(locked)await client.query(`SELECT pg_advisory_unlock(724022,hashtext('${activeClientId()}'))`);}finally{client.release();}}
+  }finally{try{if(locked)await client.query(`SELECT pg_advisory_unlock(724022,hashtext('${activeClientId()}'))`);}finally{client.release(true);}}
 }
 const shared=globalThis as typeof globalThis&{pixcomWhatsAppWorkers?:Set<string>};
 function startWhatsAppAlertWorkerInScope(){
@@ -309,9 +309,12 @@ function startWhatsAppAlertWorkerInScope(){
   const tick=async()=>{
     if (process.env.WHATSAPP_ALERT_WORKER_DISABLED === "true") { workers.delete(clientId); return; }
     try {
-      const ran = await withCurrentWorkerWorkspace(async () => {
-        await processWhatsAppAlerts();
-        return true;
+      const ran = await withAlertWorkerSlot(async () => {
+        if (process.env.WHATSAPP_ALERT_WORKER_DISABLED === "true") return;
+        return withCurrentWorkerWorkspace(async () => {
+          await processWhatsAppAlerts();
+          return true;
+        });
       });
       if (!ran) { workers.delete(clientId); return; }
       reported=false;

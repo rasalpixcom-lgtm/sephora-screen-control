@@ -1,6 +1,28 @@
 import { activeClientId, clientDatabaseRole, runWithWorkspace, workspaceRoleUsableSql } from "./client-workspace";
 import { getPool } from "./database";
 
+// Each automatic delivery checks out a workspace connection while it runs.
+// Share the limit across workspaces and both providers.
+const maxConcurrentAlertWorkers = 8;
+type AlertWorkerSlots = { active: number; waiting: Array<() => void> };
+const shared = globalThis as typeof globalThis & { pixcomAlertWorkerSlots?: AlertWorkerSlots };
+
+export async function withAlertWorkerSlot<T>(work: () => Promise<T>): Promise<T> {
+  const slots = shared.pixcomAlertWorkerSlots ??= { active: 0, waiting: [] };
+  if (slots.active < maxConcurrentAlertWorkers) {
+    slots.active++;
+  } else {
+    await new Promise<void>(resolve => slots.waiting.push(resolve));
+  }
+  try {
+    return await work();
+  } finally {
+    const next = slots.waiting.shift();
+    if (next) next();
+    else slots.active--;
+  }
+}
+
 // A worker's timer retains its original request context. Refresh the display
 // name for each run so renaming takes effect without restarting its timer.
 export async function withCurrentWorkerWorkspace<T>(work: () => Promise<T>) {

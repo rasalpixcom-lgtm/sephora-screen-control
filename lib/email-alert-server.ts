@@ -1,5 +1,5 @@
 import { activeClientId, activeWorkspace, runWithWorkspace } from "./client-workspace";
-import { withCurrentWorkerWorkspace } from "./client-worker-scope";
+import { withAlertWorkerSlot, withCurrentWorkerWorkspace } from "./client-worker-scope";
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { getPool, ServerDatabase } from "./database";
@@ -193,14 +193,14 @@ async function delivery(client:PoolClient,kind:AlertMail["kind"],selectedRecipie
   } catch(error) {await client.query("ROLLBACK");throw error;}
   return {status,code,screenCount:rows.length};
 }
-async function withDeliveryLock<T>(work:(client:PoolClient)=>Promise<T>):Promise<T|null> {
+async function withDeliveryLock<T>(work:(client:PoolClient)=>Promise<T>, discardConnection = false):Promise<T|null> {
   const client=await getPool(activeClientId(),"alert-delivery").connect();let locked=false;
   try {
     locked=(await client.query(`SELECT pg_try_advisory_lock(724020,hashtext('${activeClientId()}')) AS locked`)).rows[0].locked;
     if (!locked) return null;
     return await work(client);
   } finally {
-    try {if(locked) await client.query(`SELECT pg_advisory_unlock(724020,hashtext('${activeClientId()}'))`);} finally {client.release();}
+    try {if(locked) await client.query(`SELECT pg_advisory_unlock(724020,hashtext('${activeClientId()}'))`);} finally {client.release(discardConnection);}
   }
 }
 export async function processEmailAlerts(options:{now?:Date;send?:Sender}={}) {
@@ -261,7 +261,7 @@ export async function processEmailAlerts(options:{now?:Date;send?:Sender}={}) {
         throw error;
       }
     }
-  });
+  }, true);
 }
 export async function sendTestAlert(lock?:WriteLock, revision?:string) {
   if (!alertSender().configured) throw new EmailAlertServiceError("Configure the Gmail sender on the server first.");
@@ -319,9 +319,12 @@ function startEmailAlertWorkerInScope() {
   const tick=async()=>{
     if (process.env.EMAIL_ALERT_WORKER_DISABLED === "true") { workers.delete(clientId); return; }
     try {
-      const ran = await withCurrentWorkerWorkspace(async () => {
-        await processEmailAlerts();
-        return true;
+      const ran = await withAlertWorkerSlot(async () => {
+        if (process.env.EMAIL_ALERT_WORKER_DISABLED === "true") return;
+        return withCurrentWorkerWorkspace(async () => {
+          await processEmailAlerts();
+          return true;
+        });
       });
       if (!ran) { workers.delete(clientId); return; }
       service.error=false;

@@ -5,7 +5,7 @@ import { build } from "esbuild";
 
 const bundled = await build({
   stdin: {
-    contents: 'export { startClientWorkers } from "./lib/client-workers"; export { startPreviewHealthChecks } from "./lib/preview-health-server"; export { runWithWorkspace } from "./lib/client-workspace";',
+    contents: 'export { startClientWorkers } from "./lib/client-workers"; export { startPreviewHealthChecks } from "./lib/preview-health-server"; export { runWithWorkspace } from "./lib/client-workspace"; export { withAlertWorkerSlot } from "./lib/client-worker-scope";',
     resolveDir: process.cwd(),
     loader: "ts",
   },
@@ -46,7 +46,12 @@ const bundled = await build({
                     throw new Error("Notification workers require a dedicated pool for their own workspace.");
                   }
                   workerFixture.alertTicks++;
-                  return { query: async () => ({ rows: [{ locked: false }] }), release() {} };
+                  return {
+                    query: async () => ({ rows: [{ locked: false }] }),
+                    release(discard) {
+                      if (discard === true) workerFixture.closedAlertConnections++;
+                    },
+                  };
                 },
               };
             }
@@ -86,6 +91,7 @@ const fixture = {
   probes: 0,
   lookups: 0,
   alertTicks: 0,
+  closedAlertConnections: 0,
   reconciliations: 0,
   blockedHistory: null,
 };
@@ -112,7 +118,7 @@ const context = vm.createContext({
   clearTimeout(timer) { timers.delete(timer); },
 });
 vm.runInContext(bundled.outputFiles[0].text, context);
-const { startClientWorkers, startPreviewHealthChecks, runWithWorkspace } = bundledModule.exports;
+const { startClientWorkers, startPreviewHealthChecks, runWithWorkspace, withAlertWorkerSlot } = bundledModule.exports;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function advance(milliseconds) {
   const end = now + milliseconds;
@@ -134,6 +140,7 @@ await flush();
 const preview = runWithWorkspace(fixture.workspace, startPreviewHealthChecks);
 assert.equal(preview.checker.snapshot()[0].status, "available");
 assert.equal(fixture.alertTicks, 2, "discovery starts both alert workers");
+assert.equal(fixture.closedAlertConnections, 2, "automatic alerts do not keep per-workspace connections open between ticks");
 assert.equal(fixture.reconciliations, 1);
 await advance(185000);
 assert.equal(fixture.reconciliations, 1, "a pending history rebuild cannot overlap itself");
@@ -162,3 +169,29 @@ await advance(60000);
 assert.ok(fixture.alertTicks > archived.alertTicks, "discovery restarts the notification workers after reactivation");
 assert.ok(fixture.probes > archived.probes, "discovery restarts preview probes after reactivation");
 console.log("PASS preview cadence survives slow reconciliation and all three workers stop and resume with workspace lifecycle");
+
+let releaseAlerts;
+const heldAlerts = new Promise(resolve => { releaseAlerts = resolve; });
+let activeAlerts = 0;
+let maxActiveAlerts = 0;
+const jobs = Array.from({ length: 74 }, (_, index) => withAlertWorkerSlot(async () => {
+  activeAlerts++;
+  maxActiveAlerts = Math.max(maxActiveAlerts, activeAlerts);
+  try {
+    await heldAlerts;
+    if (index === 0) throw new Error("fixture delivery failure");
+    return index;
+  } finally {
+    activeAlerts--;
+  }
+}));
+const finished = Promise.allSettled(jobs);
+await flush();
+const initialConcurrency = activeAlerts;
+releaseAlerts();
+const outcomes = await finished;
+assert.equal(initialConcurrency, 8, "two providers across 37 workspaces share eight alert worker slots");
+assert.equal(maxActiveAlerts, 8);
+assert.equal(outcomes[0].status, "rejected");
+assert.equal(outcomes.filter(outcome => outcome.status === "fulfilled").length, 73, "a delivery failure does not strand queued jobs");
+console.log("PASS automatic alert jobs share a connection limit across workspaces");
