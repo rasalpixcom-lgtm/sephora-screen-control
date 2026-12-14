@@ -419,16 +419,19 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     .filter(target => target.assetId && !linkedScreens.has(target.screenId) && !byAsset.has(target.assetId))
     .map(target => target.screenId) : []);
   const outsideFolder = outsideFolderScreens.size;
-  const bulkMatches = new Set(draft?.targets.filter(target => {
-    if (linkedScreens.has(target.screenId) || (target.assetId && !target.autoMatch && !outsideFolderScreens.has(target.screenId))) return false;
-    const screen = byScreen.get(target.screenId);
+  const bulkMatches = bulkAsset ? draft?.targets.filter(({ screenId }) => {
+    if (linkedScreens.has(screenId)) return false;
+    const screen = byScreen.get(screenId);
     return screen && matchContentVideo(screen, bulkAsset) === "ready";
-  }).map(target => target.screenId));
-  function assignMatchingScreens() {
-    if (!editingDraft || locked || !bulkAsset || !bulkMatches.size) return;
-    updateDraft({ targets: editingDraft.targets.map(target => bulkMatches.has(target.screenId) ? { screenId: target.screenId, assetId: bulkAsset.id } : target) });
+  }) ?? [] : [];
+  const unassignedMatches = bulkMatches.filter(target => !target.assetId && target.autoMatch !== false);
+  const outsideFolderMatches = bulkMatches.filter(target => outsideFolderScreens.has(target.screenId));
+  function applyVideoToScreens(targets: ContentRequestDraft["targets"]) {
+    if (!editingDraft || locked || !bulkAsset || !targets.length) return;
+    const screenIds = new Set(targets.map(target => target.screenId));
+    updateDraft({ targets: editingDraft.targets.map(target => screenIds.has(target.screenId) ? { screenId: target.screenId, assetId: bulkAsset.id } : target) });
     setError("");
-    setNotice(`Video assigned to ${bulkMatches.size} ${bulkMatches.size === 1 ? "screen" : "screens"}.`);
+    setNotice(`Video assigned to ${screenIds.size} ${screenIds.size === 1 ? "screen" : "screens"}.`);
   }
   const { warningCount: incompleteCount, fingerprint } = assignmentDataReady && draft ? reviewContentAssignments(draft, byScreen, byAsset, linkedScreens)
     : { warningCount: 0, fingerprint: null };
@@ -499,19 +502,22 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
           {draft.targets.length > 1 && bulkAssets.length > 0 && <>
             <div className="cr-picker-toolbar cr-bulk-assignment">
               <label>Video for matching screens
-                <select value={bulkAssetId} disabled={locked} onChange={event => setBulkAssetId(event.target.value)}>
+                <select value={bulkAsset?.id ?? ""} disabled={locked} onChange={event => setBulkAssetId(event.target.value)}>
                   <option value="">Choose a video</option>
                   {bulkAssets.map(asset => <option key={asset.id} value={asset.id}>{asset.name} · {videoSize(asset.width, asset.height)}</option>)}
                 </select>
               </label>
-              <button type="button" className="adm-secondary-btn" disabled={locked || !bulkMatches.size} onClick={assignMatchingScreens}>Assign to matching screens</button>
+              <button type="button" className="adm-secondary-btn" disabled={locked || !unassignedMatches.length} onClick={() => applyVideoToScreens(unassignedMatches)}>
+                {unassignedMatches.length === 1 ? "Apply to 1 screen" : unassignedMatches.length ? `Apply to ${unassignedMatches.length} screens` : "Apply to matching screens"}
+              </button>
+              {outsideFolder > 0 && <button type="button" className="adm-secondary-btn" disabled={locked || !outsideFolderMatches.length} onClick={() => applyVideoToScreens(outsideFolderMatches)}>
+                {outsideFolderMatches.length ? `Replace ${outsideFolderMatches.length} outside-folder ${outsideFolderMatches.length === 1 ? "assignment" : "assignments"}` : "Replace outside-folder assignments"}
+              </button>}
             </div>
             <p className="cr-hint" role="status">
-              {bulkAsset
-                ? `${bulkMatches.size} matching ${bulkMatches.size === 1 ? "screen can use" : "screens can use"} this video.`
-                : draft.folderId
-                  ? "Applies to automatic matches and matching screens with no video or a video outside this folder."
-                  : "Applies to selected screens with the same resolution and no video assigned."}
+              {bulkAsset && !unassignedMatches.length
+                ? "No unassigned screens can use this video."
+                : "Applies to unassigned screens with the same resolution. Screens you cleared stay blank."}
             </p>
           </>}
           {outsideFolder > 0 && <p className="cr-error-text" role="alert">Replace or clear the {outsideFolder} assignments outside this folder, or choose the previous folder.</p>}

@@ -506,30 +506,41 @@ assert.deepEqual(children(videoSelect("Animation Table 0")).filter(item => item.
 assert.deepEqual(children(videoSelect("Portrait")).filter(item => item.type === "option").map(item => item.props.value), ["", portrait.id]);
 assert.equal(videoSelect("Animation Table 0").props.value, "", "two videos with the same dimensions require a choice");
 assert.equal(videoSelect("Portrait").props.value, portrait.id, "one exact folder match is assigned when the screen is selected");
-videoSelect("Portrait").props.onChange({ target: { value: "" } });
 videoSelect("Shared landscape").props.onChange({ target: { value: shared.id } });
-const bulkPicker = () => children(folderPanel.find("label", item => text(item).startsWith("Video for matching screens")))
+videoSelect("Animation Table 46").props.onChange({ target: { value: shared.id } });
+videoSelect("Animation Table 46").props.onChange({ target: { value: "" } });
+const bulkPicker = (instance = folderPanel) => children(instance.find("label", item => text(item).startsWith("Video for matching screens")))
   .find(item => item.type === "select");
+bulkPicker().props.onChange({ target: { value: portrait.id } });
+assert.equal(folderPanel.button("Apply to matching screens").props.disabled, true, "bulk apply leaves an existing automatic assignment in place");
 bulkPicker().props.onChange({ target: { value: landscape.id } });
-folderPanel.button("Assign to matching screens").props.onClick();
+folderPanel.button("Apply to 46 screens").props.onClick();
+assert.equal(videoSelect("Animation Table 0").props.value, landscape.id);
+assert.equal(videoSelect("Animation Table 45").props.value, landscape.id);
+assert.equal(videoSelect("Animation Table 46").props.value, "", "bulk apply preserves a deliberately cleared screen of the same size");
+assert.equal(videoSelect("Shared landscape").props.value, shared.id, "bulk apply preserves a manual video of the same size");
+assert.equal(videoSelect("Portrait").props.value, portrait.id, "bulk apply does not touch a different resolution");
+assert.equal(folderPanel.button("Apply to matching screens").props.disabled, true);
+assert.equal(folderPanel.writes.length, 0, "bulk apply updates the draft without saving it");
+console.log("PASS one choice fills 46 matching screens and preserves manual choices, cleared screens and other sizes");
 folderPicker().props.onChange({ target: { value: otherFolderId } });
 folderPanel.render();
 await settle();
 assert.equal(folderPanel.mediaQueries.at(-1), otherFolderId);
-assert.ok(folderPanel.find("p", item => text(item).includes("47 assignments outside this folder")));
+assert.ok(folderPanel.find("p", item => text(item).includes("46 assignments outside this folder")));
 folderPanel.button("Save draft").props.onClick();
 assert.equal(folderPanel.writes.length, 0);
 bulkPicker().props.onChange({ target: { value: replacement.id } });
-assert.equal(folderPanel.button("Assign to matching screens").props.disabled, false);
-folderPanel.button("Assign to matching screens").props.onClick();
-assert.equal(folderPanel.button("Assign to matching screens").props.disabled, true);
+assert.equal(folderPanel.button("Apply to matching screens").props.disabled, true, "the fill action cannot replace outside-folder assignments");
+folderPanel.button("Replace 46 outside-folder assignments").props.onClick();
+assert.ok(!folderPanel.render().some(item => text(item).includes("assignments outside this folder")));
 folderPanel.button("Save draft").props.onClick();
 await settle();
 assert.equal(folderPanel.writes[0].folderId, otherFolderId);
-assert.equal(folderPanel.writes[0].targets.filter(target => target.assetId === replacement.id).length, 47);
+assert.equal(folderPanel.writes[0].targets.filter(target => target.assetId === replacement.id && target.autoMatch === undefined).length, 46);
 assert.equal(folderPanel.writes[0].targets.find(target => target.screenId === "shared").assetId, shared.id);
 assert.equal(folderPanel.writes[0].targets.find(target => target.screenId === "portrait").assetId, null);
-console.log("PASS folder change replaces 47 assignments in bulk and preserves an existing matching video shared across folders");
+console.log("PASS explicit folder repair replaces 46 outside-folder assignments and preserves a video shared across folders");
 
 const autoFolder = Promise.withResolvers();
 const exactPortrait = { ...portrait, id: "upright-video", width: 1080, height: 1920 };
@@ -711,7 +722,16 @@ assert.equal(assignedVideo(laterDuplicate, "Animation Table 1"), shared.id);
 assert.ok(laterDuplicate.find("small", item => text(item) === "2 videos match this screen size."));
 submitForm(laterDuplicate);
 assert.equal(laterDuplicate.writes.length, 0, "a newly ambiguous automatic match requires a choice or acknowledgement");
-console.log("PASS a later upload clears ambiguous automatic matches and keeps explicitly confirmed videos");
+bulkPicker(laterDuplicate).props.onChange({ target: { value: replacement.id } });
+laterDuplicate.button("Apply to 1 screen").props.onClick();
+assert.equal(assignedVideo(laterDuplicate, "Animation Table 0"), replacement.id);
+assert.equal(assignedVideo(laterDuplicate, "Animation Table 1"), shared.id);
+submitForm(laterDuplicate);
+assert.deepEqual(laterDuplicate.writes[0].targets.map(({ assetId, autoMatch }) => [assetId, autoMatch]), [
+  [replacement.id, undefined], [shared.id, undefined],
+]);
+await settle();
+console.log("PASS a later upload clears ambiguous automatic matches and submitting a bulk choice preserves confirmed videos");
 
 const draftFolderLoad = Promise.withResolvers();
 const resumableDraft = await panel(false, [], {
@@ -753,19 +773,24 @@ console.log("PASS a saved draft resumes pending matches and preserves an explici
 
 const linkedCorrectionRequest = { ...fixtures[0], folderId, targets: [
   { screen: screens[0], cmsId: "linked-cms", assetId: shared.id, assetName: shared.name, match: "ready", progress: "scheduled" },
+  { screen: screens[1], cmsId: null, assetId: null, assetName: null, match: "missing", progress: "pending", autoMatch: true },
   { screen: screens[47], cmsId: null, assetId: null, assetName: null, match: "missing", progress: "pending", autoMatch: true },
   { screen: { ...screens[47], id: "cleared-portrait", name: "Cleared portrait" }, cmsId: null, assetId: null, assetName: null,
     match: "missing", progress: "pending", autoMatch: false },
 ] };
 const linkedCorrection = await panel(false, [linkedCorrectionRequest], {
   screens: linkedCorrectionRequest.targets.map(target => target.screen),
-  mediaResponse: () => commonAssets,
+  mediaResponse: () => ({ ...commonAssets, assets: [shared, replacement] }),
 });
 linkedCorrection.open(linkedCorrectionRequest.campaignName);
 linkedCorrection.button("Edit request").props.onClick();
 linkedCorrection.render();
 await settle();
 assert.equal(requestFolderSelect(linkedCorrection).props.disabled, true, "a linked screen keeps the folder locked during corrections");
+bulkPicker(linkedCorrection).props.onChange({ target: { value: replacement.id } });
+linkedCorrection.button("Apply to 1 screen").props.onClick();
+assert.equal(assignedVideo(linkedCorrection, "Animation Table 0"), shared.id, "bulk apply preserves a CMS-linked assignment of the same size");
+assert.equal(assignedVideo(linkedCorrection, "Animation Table 1"), replacement.id);
 assert.equal(assignedVideo(linkedCorrection, "Portrait"), "");
 const correctionUpload = linkedCorrection.find("media-library", () => true).props;
 correctionUpload.onBusyChange(true);
