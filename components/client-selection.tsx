@@ -231,27 +231,32 @@ export default function ClientSelection({ clients, email, orderUserId, admin = f
       <span className="client-selection-brand">PIXCOM <small>SCREEN CONTROL</small></span>
       {(admin || canArrange) && <div className="client-selection-order-actions">
           {arranging ? <>
-            <button type="button" className="client-selection-order-reset" disabled={editBusy || (sameClientCardOrder(draft, alphabetical) && (resetRequested || saved.order.length === 0))} onClick={reset}><RotateCcw size={16} aria-hidden="true"/>Reset to A–Z</button>
+            <button type="button" className="client-selection-order-button" disabled={editBusy || (sameClientCardOrder(draft, alphabetical) && (resetRequested || saved.order.length === 0))} onClick={reset}><RotateCcw size={16} aria-hidden="true"/>Reset to A–Z</button>
             <button type="button" className="client-selection-order-button" disabled={editBusy} onClick={cancel}>Cancel</button>
             <button type="button" className="client-selection-order-button client-selection-order-save" disabled={editBusy || !dirty} onClick={() => void save()} aria-busy={saving}><Check size={16} aria-hidden="true"/>{saving ? "Saving…" : "Save order"}</button>
           </> : <>
-            {admin && <label className="client-selection-admin-filter">Filter by admin
-              <select value={selectedAdmin?.id ?? ""} disabled={pending !== null} onChange={event => setAdminFilter(event.target.value)}>
-                <option value="">All clients</option>
-                {adminOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-              </select>
-            </label>}
-            {canArrange && <button ref={arrangeRef} type="button" className="client-selection-order-button"
-              disabled={pending !== null || Boolean(selectedAdmin)} title={selectedAdmin ? "Choose All clients to arrange the cards." : undefined}
-              onClick={arrange}><GripVertical size={18} aria-hidden="true"/>Arrange clients</button>}
+            {admin && <select className="client-selection-admin-filter" aria-label="Filter by admin"
+              value={selectedAdmin?.id ?? ""} disabled={pending !== null} onChange={event => setAdminFilter(event.target.value)}>
+              <option value="">All clients</option>
+              {adminOptions.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+            </select>}
+            {canArrange && <button ref={arrangeRef} type="button" className="client-selection-compact-button"
+              disabled={pending !== null || Boolean(selectedAdmin)} aria-label="Arrange clients"
+              title={selectedAdmin ? "Choose All clients to arrange the cards." : "Arrange clients"}
+              onClick={arrange}><GripVertical size={18} aria-hidden="true"/></button>}
           </>}
       </div>}
-      <div className="client-selection-session-actions"><ThemeToggle/><SignOut/></div>
+      <div className="client-selection-session-actions">
+        <ThemeToggle compact className="client-selection-compact-button"/>
+        <SignOut compact className="client-selection-compact-button"/>
+      </div>
     </header>
     <section>
       <div className="client-selection-heading">
         <div><h1>Choose client</h1><p>{email}</p></div>
-        {selectedAdmin && <p role="status">{selectedAdmin.clientIds === null ? "Access to all clients" : `${filteredIds.length} of ${savedIds.length} clients`}</p>}
+        {selectedAdmin && <p role="status" className={selectedAdmin.clientIds === null ? "sr-only" : undefined}>
+          {selectedAdmin.clientIds === null ? "Access to all clients" : `${filteredIds.length} of ${savedIds.length} clients`}
+        </p>}
       </div>
       {error && <p className="client-selection-error" role="alert">{error}</p>}
       <div className="client-selection-announcement" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>

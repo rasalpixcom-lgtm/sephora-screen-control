@@ -71,7 +71,10 @@ function fixture(pointerType = "mouse", pointerDrag = true) {
     return { tree, grid };
   }
   let current = render();
-  elements(current.tree, node => node.type === "button" && text(node) === "Arrange clients")[0].props.onClick();
+  const arrangeButton = elements(current.tree, node => node.type === "button" && node.props["aria-label"] === "Arrange clients")[0];
+  assert.equal(text(arrangeButton), "");
+  assert.equal(arrangeButton.props.title, "Arrange clients");
+  arrangeButton.props.onClick();
   current = render();
   const handle = elements(current.tree, node => node.props["aria-label"] === "Drag Charlie to rearrange")[0];
   const menu = elements(current.tree, node => node.props["aria-label"] === "Move Charlie")[0];
