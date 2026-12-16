@@ -162,6 +162,31 @@ try {
   check(loadedHardware.version===savedHardwareRecord.version&&loadedHardware.fields.total_sqm==="12.7"&&loadedHardware.fields.height_mm==="2100","saved manual hardware measurements reload independently");
   check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:ledFields,version:null},admin.cookie)).status===409,"stale hardware edits cannot overwrite saved details");
   check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:ledFields,version:savedHardwareRecord.version},controller.cookie)).status===403,"Controller cannot edit hardware details");
+  const typedScreens = [[ids.old,"LCD","lcd",{resolution:"1920 x 1080"}],
+    [ids.older,"Video Wall","video_wall",{resolution:"1920 x 1080",playback_resolution:"3840 x 2160"}],
+    [ids.young,"LCD","lcd",{resolution:"1920 x 1080 or 3840 x 2160"}]];
+  for (const [id,type,section,fields] of typedScreens) {
+    await pool.query("UPDATE entities SET screen_type=$2 WHERE id=$1",[id,type]);
+    await pool.query("INSERT INTO screen_hardware_sections (screen_id,section,fields,version,updated_at) VALUES ($1,$2,$3,$4,now())",[id,section,fields,crypto.randomUUID()]);
+  }
+  await pool.query("UPDATE entities SET name='Persistence check 1920 x 1080' WHERE id=$1",[ids.persist]);
+  const inventoryRoute="/api/state?activity=none&includePlaybackResolution=1";
+  const savedResolutions=async cookie=>{
+    const response=await request(inventoryRoute,undefined,cookie);
+    assert.equal(response.status,200);
+    return Object.fromEntries((await response.json()).entities.map(item=>[item.id,item.hasSavedPlaybackResolution]));
+  };
+  const initialResolutions=await savedResolutions(admin.cookie);
+  check(initialResolutions[ids.old]===true&&initialResolutions[ids.older]===true&&initialResolutions[ids.young]===false&&
+    initialResolutions[ids.persist]===false&&initialResolutions[noteScreenId]===false&&initialResolutions[ids.location]===undefined,
+  "inventory recognizes saved LCD and Video Wall resolutions and flags malformed, inferred, and LED full-display sizes");
+  const savedLedPlayback=await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:{...ledFields,playback_resolution:"1632 x 768"},version:savedHardwareRecord.version},admin.cookie);
+  check(savedLedPlayback.status===200&&(await savedResolutions(admin.cookie))[noteScreenId]===true,"saving an LED playback resolution removes it from the filter");
+  const createdScreenName="New screen resolution fixture";
+  const createdScreen=await request("/api/state?includePlaybackResolution=1",{action:"create",type:"screen",name:createdScreenName,parentId:ids.location,screenType:"LCD"},admin.cookie);
+  check(createdScreen.status===200&&(await createdScreen.json()).entities.find(item=>item.name===createdScreenName)?.hasSavedPlaybackResolution===false,
+    "screen inventory writes retain playback filter status in their response");
+  check(Object.values(await savedResolutions(controller.cookie)).every(status=>status===undefined),"Controller inventory omits playback filter metadata");
   await pool.query("DELETE FROM entities WHERE id=$1",[noteScreenId]);
   check((await pool.query("SELECT COUNT(*)::integer AS count FROM screen_notes WHERE screen_id=$1",[noteScreenId])).rows[0].count===0,"deleting a screen removes its note");
   check((await pool.query("SELECT COUNT(*)::integer AS count FROM screen_ppm_inspections WHERE screen_id=$1",[noteScreenId])).rows[0].count===0,"deleting a screen removes its PPM inspection");
@@ -173,6 +198,8 @@ try {
   const inventoryBytes=Buffer.from(await inventoryPdf.arrayBuffer());
   check(inventoryPdf.status===200&&inventoryPdf.headers.get("content-type")==="application/pdf"&&inventoryPdf.headers.get("cache-control")==="no-store"&&inventoryBytes.subarray(0,5).toString()==="%PDF-","Screens PDF exports filtered inventory as an uncached download");
   check(!inventoryBytes.includes(Buffer.from(tokenFor(ids.old))),"Screens PDF does not contain private preview tokens");
+  const playbackPdf=await request("/api/reports/screens/pdf?storeId=location&needsPlaybackResolution=1",undefined,admin.cookie);
+  check(playbackPdf.status===200&&Buffer.from(await playbackPdf.arrayBuffer()).subarray(0,5).toString()==="%PDF-","Screens PDF accepts the playback-resolution filter with geography");
   check((await request("/api/reports/screens/pdf?search="+"x".repeat(201),undefined,admin.cookie)).status===400,"Screens PDF rejects oversized search text");
   check((await request("/api/reports/preview?threshold=20",undefined,controller.cookie)).status===403,"Controller cannot read Admin reports");
   const response=await request("/api/reports/preview?threshold=20",undefined,admin.cookie), report=await response.json();

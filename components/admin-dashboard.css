@@ -545,6 +545,9 @@ html:has(.adm-shell) body[data-scroll-locked] {
   --removed-body-scroll-bar-size:0px;
 }
 .adm-screen-filters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto; align-items:end; gap:16px; padding:0 24px 24px; }
+.adm-screen-filter-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+.adm-playback-resolution-filter { display:flex; align-items:center; gap:8px; min-height:44px; font-size:13px; font-weight:500; cursor:pointer; }
+.adm-playback-resolution-filter input { width:16px; height:16px; flex:none; accent-color:var(--work-action); }
 .adm-location-field { min-width:0; display:grid; gap:7px; }
 .adm-location-field>span { font-size:13px; font-weight:500; }
 .adm-location-trigger { width:100%; min-height:44px; display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 12px; border:1px solid var(--work-line); border-radius:12px; background:var(--work-soft); color:var(--work-text); text-align:left; font-size:13px; }

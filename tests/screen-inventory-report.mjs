@@ -19,6 +19,11 @@ try {
   assert.deepEqual(screenInventoryRows(entities, { ...all, search: "DUBAI" }).map(row => row.screen.id), ["first"]);
   assert.deepEqual(screenInventoryRows(entities, { ...all, search: "entrance", storeId: "yas" }).map(row => row.screen.id), []);
   assert.deepEqual(screenInventoryRows(entities, { ...all, countryId: "uae", regionId: "abu" }).map(row => row.screen.id), ["second"]);
+  const resolutionInventory = entities.map(item => item.type === "screen" ? { ...item, hasSavedPlaybackResolution: item.id === "first" } : item);
+  const needsResolution = { ...all, needsPlaybackResolution: true };
+  assert.deepEqual(screenInventoryRows(resolutionInventory, needsResolution).map(row => row.screen.id), ["second"]);
+  assert.deepEqual(screenInventoryRows(resolutionInventory, { ...needsResolution, storeId: "mall" }), []);
+  assert.deepEqual(screenInventoryRows(resolutionInventory, { ...needsResolution, search: "cash", regionId: "abu" }).map(row => row.screen.id), ["second"]);
   const one = await renderScreenInventoryPdf(screenInventoryRows(entities, { ...all, storeId: "mall" }), { ...all, storeId: "mall" }, { location: "Dubai Mall" });
   assert.equal(one.subarray(0, 5).toString(), "%PDF-");
   assert.equal((one.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length, 1);

@@ -1,6 +1,7 @@
 import { activeClientId } from "@/lib/client-workspace";
 import { workspaceActivityCondition } from "@/lib/activity-query";
 import { database, type ServerDatabase } from "@/lib/database";
+import { readInventoryEntities } from "@/lib/screen-inventory-server";
 export { database } from "@/lib/database";
 
 import type { LocationDetails } from "@/lib/location-details";
@@ -8,7 +9,7 @@ import type { ScreenType } from "@/lib/screen-type";
 
 export type EntityType = "country" | "region" | "store" | "screen" | "group";
 export type InventoryDeletePreview = { version: string; descendants: number };
-export type Entity = { id: string; type: EntityType; name: string; shortName?: string | null; onsignPlayerId?: string | null; photoKey?: string | null; screenType?: ScreenType | null; parentId: string | null; liveUrl: string | null; previewSourceFingerprint?: string | null; isDemo: number; createdAt: string; editVersion?: string; deletePreview?: InventoryDeletePreview };
+export type Entity = { id: string; type: EntityType; name: string; shortName?: string | null; onsignPlayerId?: string | null; photoKey?: string | null; screenType?: ScreenType | null; hasSavedPlaybackResolution?: boolean; parentId: string | null; liveUrl: string | null; previewSourceFingerprint?: string | null; isDemo: number; createdAt: string; editVersion?: string; deletePreview?: InventoryDeletePreview };
 export type Member = { groupId: string; screenId: string };
 // A null screen list keeps the wall empty. Missing and empty lists retain the all-screens behavior.
 export type Selection = { countryId?: string; regionId?: string; storeId?: string; groupId?: string; screenIds?: string[] | null };
@@ -27,9 +28,9 @@ function parseDisplaySelection(stored: string): Selection {
   return Array.isArray(ids) && ids.length === 1 && ids[0] === null ? { ...selection, screenIds: null } : selection;
 }
 
-export async function readState(db: ServerDatabase = database(), activityScope: false | "workspace" | "all" = "all", includeLocationPhotos = true) {
+export async function readState(db: ServerDatabase = database(), activityScope: false | "workspace" | "all" = "all", includeLocationPhotos = true, includePlaybackResolution = false) {
   // A transaction uses one pg client; concurrent client.query calls are deprecated.
-  const entitiesResult = await db.prepare("SELECT id, type, name, short_name AS \"shortName\", onsign_player_id AS \"onsignPlayerId\", photo_key AS \"photoKey\", screen_type AS \"screenType\", parent_id AS \"parentId\", live_url AS \"liveUrl\", is_demo AS \"isDemo\", created_at AS \"createdAt\" FROM entities ORDER BY created_at, name").all<Entity>();
+  const entities = await readInventoryEntities(db, includePlaybackResolution);
   const locationDetailsResult = includeLocationPhotos ? await db.prepare("SELECT location_id AS \"locationId\", fields, version FROM location_details").all<LocationDetails & { locationId: string }>() : { results: [] };
   const locationDetails = Object.fromEntries(locationDetailsResult.results.map(({ locationId, fields, version }) => [locationId, { fields, version }]));
   const membersResult = await db.prepare("SELECT group_id AS \"groupId\", screen_id AS \"screenId\" FROM group_members").all<Member>();
@@ -41,5 +42,5 @@ export async function readState(db: ServerDatabase = database(), activityScope: 
     selection: parseDisplaySelection(displayResult.selection), autoAdvance: !!displayResult.autoAdvance,
     intervalSeconds: displayResult.intervalSeconds, updatedAt: displayResult.updatedAt,
   } : { selection: {}, autoAdvance: true, intervalSeconds: 10, updatedAt: "" };
-  return { entities: entitiesResult.results, members: membersResult.results, locationPhotos: locationPhotosResult.results, locationDetails, display, activity: activityResult.results };
+  return { entities, members: membersResult.results, locationPhotos: locationPhotosResult.results, locationDetails, display, activity: activityResult.results };
 }

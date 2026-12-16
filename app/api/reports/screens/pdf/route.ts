@@ -2,9 +2,9 @@ import { withWorkspace } from "@/lib/client-workspace";
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import type { Entity } from "@/lib/store";
 import { screenInventoryRows, screenReportDay, type ScreenInventoryFilters } from "@/lib/screen-inventory-report";
 import { renderScreenInventoryPdf } from "@/lib/screen-inventory-pdf";
+import { readInventoryEntities } from "@/lib/screen-inventory-server";
 import { onSignApi } from "@/lib/onsign-runtime";
 import { matchesOnSignScreen, validOnSignScreenFilters, type OnSignScreenFilters } from "@/lib/onsign-screen-filters";
 import { requestFailure } from "@/lib/request";
@@ -17,12 +17,15 @@ async function GETHandler(request: NextRequest) {
     if (!user) return NextResponse.json({ error: "Sign in again." }, { status: 401, headers });
     if (user.role !== "admin") return NextResponse.json({ error: "Admin access required." }, { status: 403, headers });
     const params = request.nextUrl.searchParams;
-    const filters: ScreenInventoryFilters = { search: params.get("search") || "", countryId: params.get("countryId") || "", regionId: params.get("regionId") || "", storeId: params.get("storeId") || "" };
+    const filters: ScreenInventoryFilters = {
+      search: params.get("search") || "", countryId: params.get("countryId") || "", regionId: params.get("regionId") || "",
+      storeId: params.get("storeId") || "", needsPlaybackResolution: params.get("needsPlaybackResolution") === "1",
+    };
     const onSignFilters: OnSignScreenFilters = { connectivity: params.get("connectivity") || "", ssid: params.get("ssid") || "", os: params.get("os") || "" };
     Object.assign(filters, onSignFilters);
     if (!validOnSignScreenFilters(onSignFilters)) return NextResponse.json({ error: "Invalid OnSign filters." }, { status: 400, headers });
     if (filters.search.length > 200 || [filters.countryId, filters.regionId, filters.storeId].some(value => value.length > 200)) return NextResponse.json({ error: "Invalid report filters." }, { status: 400, headers });
-    const { results: entities } = await database().prepare("SELECT id, type, name, short_name AS \"shortName\", onsign_player_id AS \"onsignPlayerId\", photo_key AS \"photoKey\", parent_id AS \"parentId\", live_url AS \"liveUrl\", is_demo AS \"isDemo\", created_at AS \"createdAt\" FROM entities ORDER BY created_at, name").all<Entity>();
+    const entities = await readInventoryEntities(database(), filters.needsPlaybackResolution);
     let rows = screenInventoryRows(entities, filters);
     if (Object.values(onSignFilters).some(Boolean)) {
       const snapshot = await onSignApi.filterValues();

@@ -124,6 +124,8 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   const search = section === "screens" ? screenNavigation.search : inventorySearch;
   const setSearch = section === "screens" ? (search: string) => setScreenFilters({ search }) : setInventorySearch;
   const screenFilters = screenNavigation.geography;
+  const needsPlaybackResolution = screenNavigation.needsPlaybackResolution;
+  const isScreenList = section === "screens" && !screenDetails;
   const [screenPath, setScreenPath] = useState({countryId: "", regionId: ""});
 
   const [editor, setEditor] = useState<{ type: EntityType; item?: Entity } | null>(null);
@@ -170,7 +172,8 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
 
     try {
 
-      const response = await clientFetch("/api/state?activity=none", { cache: "no-store" });
+      const endpoint = isScreenList ? "/api/state?activity=none&includePlaybackResolution=1" : "/api/state?activity=none";
+      const response = await clientFetch(endpoint, { cache: "no-store" });
 
       if (response.status === 401) { window.location.replace("/login?next=/admin"); return; }
       const next = await response.json() as State & { error?: string };
@@ -183,7 +186,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
 
     finally { reading.current = false; setLoading(false); }
 
-  }, []);
+  }, [isScreenList]);
 
   useEffect(() => { if (!screenDetails) void Promise.resolve().then(load); }, [load, screenDetails]);
   useEffect(() => { if (!busy && error) duplicateNameInput.current?.focus(); }, [busy, error]);
@@ -224,7 +227,8 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
         form.set("metadata", JSON.stringify(body));
         locationPhotos.forEach((item, index) => { if (item.file) form.set(`locationPhoto${index}`, item.file); });
       }
-      const endpoint = body.action === "group-members" ? "/api/state?action=group-members" : "/api/state";
+      const endpoint = body.action === "group-members" ? "/api/state?action=group-members"
+        : isScreenList ? "/api/state?includePlaybackResolution=1" : "/api/state";
       const response = await clientFetch(endpoint, { method: "POST", ...(form ? { headers: locationPhotos ? { "X-Location-Photos": "1" } : undefined, body: form } : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
 
       if (response.status === 401) { window.location.replace("/login?next=/admin"); return; }
@@ -293,13 +297,15 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   const onSignScreens = useMemo(() => entities.filter(item => item.type === "screen"), [entities]);
   const onSignFilters = useOnSignScreenFilters(onSignScreens, usersRefreshKey, currentType === "screen", screenNavigation.onSign, setScreenFilters);
   const hasOnSignFilters = Object.values(onSignFilters.filters).some(Boolean);
-  const hasScreenFilters = Object.values(screenFilters).some(Boolean) || hasOnSignFilters;
-  const visibleScreens = useMemo(() => currentType === "screen" ? screenInventoryRows(entities, { ...screenFilters, search }).map(row => row.screen).filter(screen => !hasOnSignFilters || (onSignFilters.ready && matchesOnSignScreen(screen, onSignFilters.filters, onSignFilters.players))) : [], [currentType, entities, screenFilters, search, hasOnSignFilters, onSignFilters.ready, onSignFilters.filters, onSignFilters.players]);
+  const hasLocalScreenFilters = Object.values(screenFilters).some(Boolean) || needsPlaybackResolution;
+  const hasScreenFilters = hasLocalScreenFilters || hasOnSignFilters;
+  const visibleScreens = useMemo(() => currentType === "screen" ? screenInventoryRows(entities, { ...screenFilters, search, needsPlaybackResolution }).map(row => row.screen).filter(screen => !hasOnSignFilters || (onSignFilters.ready && matchesOnSignScreen(screen, onSignFilters.filters, onSignFilters.players))) : [], [currentType, entities, screenFilters, search, needsPlaybackResolution, hasOnSignFilters, onSignFilters.ready, onSignFilters.filters, onSignFilters.players]);
   useRestoreScreenListPosition(screenNavigation.position, screenTable, currentType === "screen" && !loading && !error && (!hasOnSignFilters || onSignFilters.ready));
   async function downloadScreenReport() {
     setDownloadingScreens(true); setScreenReportError("");
     try {
       const params = new URLSearchParams({ ...screenFilters, search, ...onSignFilters.filters });
+      if (needsPlaybackResolution) params.set("needsPlaybackResolution", "1");
       const response = await fetch(`/api/reports/screens/pdf?${params}`, { cache: "no-store", headers: workspaceRequestHeaders(`/api/reports/screens/pdf?${params}`), signal: AbortSignal.timeout(60000) });
       if (response.status === 401) { window.location.replace("/login?next=/admin/screens"); return; }
       if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error || "Could not create the screens PDF."); }
@@ -452,7 +458,13 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
           <LocationPicker label="Country" value={screenFilters.countryId} placeholder="All countries" options={[{id:"",name:"All countries"},...sortedOptions("country")]} onChange={countryId=>setScreenFilters({countryId,regionId:"",storeId:""})}/>
           <LocationPicker label="Region" value={screenFilters.regionId} placeholder="All regions" disabled={!screenFilters.countryId} options={[{id:"",name:"All regions"},...sortedOptions("region",screenFilters.countryId)]} onChange={regionId=>setScreenFilters({regionId,storeId:""})}/>
           <LocationPicker label="Location" value={screenFilters.storeId} placeholder="All locations" disabled={!screenFilters.regionId} options={[{id:"",name:"All locations"},...sortedOptions("store",screenFilters.regionId)]} onChange={storeId=>setScreenFilters({storeId})}/>
-          <button className="adm-secondary-btn" disabled={!Object.values(screenFilters).some(Boolean) && !search} onClick={() => setScreenFilters({ countryId: "", regionId: "", storeId: "", search: "" })}>Clear filters</button>
+          <div className="adm-screen-filter-actions">
+            <label className="adm-playback-resolution-filter">
+              <input type="checkbox" checked={needsPlaybackResolution} onChange={event => setScreenFilters({ needsPlaybackResolution: event.target.checked ? "1" : "" })}/>
+              Needs playback resolution
+            </label>
+            <button className="adm-secondary-btn" disabled={!hasLocalScreenFilters && !search} onClick={() => setScreenFilters({ countryId: "", regionId: "", storeId: "", search: "", needsPlaybackResolution: "" })}>Clear filters</button>
+          </div>
         </div>}{entityTable(currentType)}</section>}
 
         {section === "groups" && <div className="adm-group-grid">

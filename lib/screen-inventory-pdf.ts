@@ -27,6 +27,7 @@ export async function renderScreenInventoryPdf(rows: Row[], filters: ScreenInven
   const width = columns.reduce((sum, value) => sum + value, 0);
   const active = [`Search: ${filters.search.trim()}`, `Country: ${filterNames.country || filters.countryId}`, `Region: ${filterNames.region || filters.regionId}`, `Location: ${filterNames.location || filters.storeId}`];
   const labels = [filters.search.trim() ? active[0] : "", filters.countryId ? active[1] : "", filters.regionId ? active[2] : "", filters.storeId ? active[3] : ""].filter(Boolean);
+  if (filters.needsPlaybackResolution) labels.push("Needs playback resolution");
   for (const key of Object.keys(onSignFilterLabels) as OnSignScreenFilterKey[]) {
     if (filters[key]) labels.push(`${onSignFilterLabels[key]}: ${onSignFilterValueLabel(filters[key]!)}`);
   }

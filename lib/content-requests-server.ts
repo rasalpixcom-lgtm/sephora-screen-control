@@ -9,6 +9,7 @@ import { requireAvailableContentVideo } from "@/lib/content-media";
 import { readContentFolderId, requireContentFolder } from "@/lib/content-media-folders";
 import type { ServerDatabase } from "@/lib/database";
 import { RequestError } from "@/lib/request";
+import { screenHardwareResolutionColumns, screenHardwareResolutionJoin, type ScreenHardwareResolutionFields } from "@/lib/screen-inventory-server";
 
 type ScreenSnapshot = Omit<ContentScreen, "resolutionWarning" | "hasSavedPlaybackResolution">;
 type SavedTarget = { screen: ScreenSnapshot; assetId: string | null; autoMatch?: boolean };
@@ -45,9 +46,7 @@ export async function loadContentInventory(db: ServerDatabase) {
   const [{ results: rows }, { results: groups }] = await Promise.all([
     db.prepare(`SELECT s.id,s.name,c.id AS "countryId",c.name AS country,r.id AS "regionId",r.name AS region,
       l.id AS "locationId",l.name AS location,s.screen_type AS "screenType",
-      CASE s.screen_type WHEN 'Video Wall' THEN hardware.fields->>'playback_resolution'
-        ELSE hardware.fields->>'resolution' END AS "hardwareResolution",
-      CASE WHEN s.screen_type='LED' THEN hardware.fields->>'playback_resolution' END AS "ledPlaybackResolution",
+      ${screenHardwareResolutionColumns},
       ARRAY(SELECT m.group_id FROM public.group_members m JOIN public.entities g
         ON g.id=m.group_id AND g.client_id=m.client_id AND g.type='group'
         WHERE m.client_id=s.client_id AND m.screen_id=s.id ORDER BY g.name,g.id) AS "groupIds"
@@ -55,12 +54,9 @@ export async function loadContentInventory(db: ServerDatabase) {
       JOIN public.entities l ON (l.client_id,l.id,l.type)=(s.client_id,s.parent_id,'store')
       JOIN public.entities r ON (r.client_id,r.id,r.type)=(s.client_id,l.parent_id,'region')
       JOIN public.entities c ON (c.client_id,c.id,c.type)=(s.client_id,r.parent_id,'country')
-      LEFT JOIN public.screen_hardware_sections hardware ON hardware.client_id=s.client_id AND hardware.screen_id=s.id
-        AND hardware.section=CASE s.screen_type WHEN 'LED' THEN 'ledDisplay' WHEN 'LCD' THEN 'lcd' WHEN 'Video Wall' THEN 'video_wall' END
+      ${screenHardwareResolutionJoin}
       WHERE s.type='screen' ORDER BY c.name,r.name,l.name,s.name,s.id`)
-      .all<Omit<ScreenSnapshot, "width" | "height"> & {
-        screenType: string | null; hardwareResolution: string | null; ledPlaybackResolution: string | null;
-      }>(),
+      .all<Omit<ScreenSnapshot, "width" | "height"> & ScreenHardwareResolutionFields & { screenType: string | null }>(),
     db.prepare("SELECT id,name FROM public.entities WHERE type='group' ORDER BY name,id").all<ContentGroup>(),
   ]);
   return {

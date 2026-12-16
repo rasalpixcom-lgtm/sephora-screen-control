@@ -63,6 +63,7 @@ export function useScreenListNavigation(clientId: string | null) {
     return {
       search: (params.get("search") ?? "").slice(0, 200),
       geography,
+      needsPlaybackResolution: params.get("needsPlaybackResolution") === "1",
       onSign: validOnSignScreenFilters(onSign) ? onSign : emptyOnSignScreenFilters(),
       position,
       backHref,
@@ -71,7 +72,7 @@ export function useScreenListNavigation(clientId: string | null) {
   }, [clientId, fragment]);
 }
 
-export type ScreenListFilterChanges = Partial<Record<"search" | "countryId" | "regionId" | "storeId" | "connectivity" | "ssid" | "os", string>>;
+export type ScreenListFilterChanges = Partial<Record<"search" | "countryId" | "regionId" | "storeId" | "connectivity" | "ssid" | "os" | "needsPlaybackResolution", string>>;
 
 export function updateScreenListFilters(clientId: string, changes: ScreenListFilterChanges) {
   const params = workspaceParams(readFragment(), clientId);

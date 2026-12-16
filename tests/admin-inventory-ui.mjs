@@ -7,15 +7,16 @@ const entities = [
   { id: "country", type: "country", name: "Country" },
   { id: "region", type: "region", name: "Region", parentId: "country" },
   { id: "store", type: "store", name: "Store", parentId: "region" },
-  { id: "screen", type: "screen", name: "Screen", parentId: "store", liveUrl: "https://example.test/screen" },
+  { id: "screen", type: "screen", name: "Screen", parentId: "store", liveUrl: "https://example.test/screen", hasSavedPlaybackResolution: false },
+  { id: "ready-screen", type: "screen", name: "Ready Screen", parentId: "store", hasSavedPlaybackResolution: true },
 ];
 const inventory = { entities, display: { selection: {} }, locationDetails: {}, locationPhotos: [], members: [] };
 
 const posts = [];
 let respond;
 function clientFetch(path, options) {
-  if (path === "/api/state?activity=none") return Promise.resolve(Response.json(inventory));
-  assert.equal(path, "/api/state");
+  if (path === "/api/state?activity=none" || path === "/api/state?activity=none&includePlaybackResolution=1") return Promise.resolve(Response.json(inventory));
+  assert.ok(path === "/api/state" || path === "/api/state?includePlaybackResolution=1");
   assert.equal(options.method, "POST");
   posts.push(JSON.parse(options.body));
   return new Promise(resolve => { respond = resolve; });
@@ -28,6 +29,7 @@ const settle = () => new Promise(setImmediate);
 
 const loadModule = async file => (await transform(await fs.readFile(new URL(`../${file}`, import.meta.url), "utf8"), { format: "cjs", loader: file.endsWith(".tsx") ? "tsx" : "ts", jsx: "automatic" })).code;
 const filterCode = await loadModule("lib/onsign-screen-filters.ts");
+const inventoryCode = await loadModule("lib/screen-inventory-report.ts");
 const navigationCode = await loadModule("components/screen-list-navigation.ts");
 
 async function mount(file, props, browser = {}) {
@@ -59,7 +61,6 @@ async function mount(file, props, browser = {}) {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
     "@/lib/client-fetch": { clientFetch },
     "@/lib/screen-type": { screenTypes: ["LED", "LCD", "Video Wall"] },
-    "@/lib/screen-inventory-report": { screenInventoryRows: rows => rows.filter(row => row.type === "screen").map(screen => ({ screen })) },
     "@/lib/location-filters": { locationCountsByCountry: () => new Map(), locationCountsByRegion: () => new Map() },
     "@/components/onsign-screen-filters": {
       __esModule: true, default: "screen-filters",
@@ -75,6 +76,7 @@ async function mount(file, props, browser = {}) {
     return fixtureModule.exports;
   }
   mocks["@/lib/onsign-screen-filters"] = evaluate(filterCode);
+  mocks["@/lib/screen-inventory-report"] = evaluate(inventoryCode);
   mocks["@/components/screen-list-navigation"] = evaluate(navigationCode);
   const { default: view } = evaluate(await loadModule(`components/${file}.tsx`));
   return () => {
@@ -180,6 +182,18 @@ const browser = {
 const screenList = await mount("admin-dashboard", { section: "screens" }, browser);
 screenList();
 await settle();
+const playbackFilter = tree => tree.find(node => node.props.className === "adm-playback-resolution-filter").props.children[0];
+assert.equal(playbackFilter(screenList()).props.checked, false);
+const detailsFor = (tree, name) => tree.find(node => node.props["aria-label"] === `Details for ${name}`);
+assert.ok(detailsFor(screenList(), "Ready Screen"));
+playbackFilter(screenList()).props.onChange({ target: { checked: true } });
+assert.equal(playbackFilter(screenList()).props.checked, true);
+assert.ok(detailsFor(screenList(), "Screen"));
+assert.equal(detailsFor(screenList(), "Ready Screen"), undefined);
+screenList().find(node => node.type === "button" && node.props.children === "Clear filters").props.onClick();
+assert.equal(playbackFilter(screenList()).props.checked, false);
+assert.ok(detailsFor(screenList(), "Ready Screen"));
+playbackFilter(screenList()).props.onChange({ target: { checked: true } });
 screenList().find(node => node.props["aria-label"] === "Search screens").props.onChange({ target: { value: "Screen & Café" } });
 const picker = label => screenList().find(node => node.type === "@/components/location-picker" && node.props.label === label).props;
 picker("Country").onChange("country");
@@ -198,6 +212,7 @@ const savedParams = new URLSearchParams(browser.window.location.hash.slice(1));
 assert.equal(savedParams.get("client"), "sephora");
 assert.equal(savedParams.get("scroll"), "540");
 assert.equal(savedParams.get("left"), "340");
+assert.equal(savedParams.get("needsPlaybackResolution"), "1");
 assert.equal(browser.window.location.hash, link.hash);
 
 browser.window.location = link;
@@ -215,6 +230,7 @@ assert.deepEqual(scrolls, [], "Waits for the OnSign snapshot before scrolling th
 assert.deepEqual(tableScrolls, []);
 assert.equal(restored.find(node => node.props["aria-label"] === "Search screens").props.value, "Screen");
 assert.equal(restored.find(node => node.props.label === "Location").props.value, "store");
+assert.equal(playbackFilter(restored).props.checked, true);
 assert.equal(component(restored, "screen-filters").state.filters.ssid, "v:Store & Café");
 browser.onSignReady = true;
 returnedList();
@@ -236,6 +252,7 @@ const otherClient = newClientList();
 const otherSearch = otherClient.find(node => node.props["aria-label"] === "Search screens");
 assert.equal(otherSearch.props.value, "", "The new client starts with the default search");
 assert.equal(otherClient.find(node => node.props.label === "Location").props.value, "");
+assert.equal(playbackFilter(otherClient).props.checked, false);
 assert.equal(component(otherClient, "screen-filters").state.filters.ssid, "");
 assert.equal(browser.window.location.href, listUrl);
 assert.deepEqual(scrolls, [540], "The new client never jumps to the previous client's row");
@@ -244,5 +261,6 @@ otherSearch.props.onChange({ target: { value: "New client" } });
 const newParams = new URLSearchParams(browser.window.location.hash.slice(1));
 assert.deepEqual(Object.fromEntries(newParams), { search: "New client", client: "other-client" });
 console.log("Screen navigation restores both scroll axes and preserves filters for the same client only.");
+console.log("Playback resolution filtering defaults off, hides configured screens, and resets with Clear filters.");
 
 console.log("Screen Details, CMS Support and Content Requests use native navigation boundaries. Screen Details guards tab changes and inventory drafts survive failed saves.");

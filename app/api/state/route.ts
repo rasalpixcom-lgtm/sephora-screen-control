@@ -109,11 +109,12 @@ async function GETHandler(request: NextRequest) {
   const user = await currentUser(request.headers);
   if (!user) return bad("Sign in again.", 401);
   const includeActivity = user.role === "admin" && request.nextUrl.searchParams.get("activity") !== "none";
+  const includePlaybackResolution = request.nextUrl.searchParams.get("includePlaybackResolution") === "1";
   const activityScope = includeActivity && (isFullAdmin(user.role, user.clientIds) ? "all" : "workspace");
   const db = database();
   const inventory = user.role === "admin" ? await db.transaction(async snapshot => {
     await snapshot.prepare("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").run();
-    return inventoryResponse(await readState(snapshot, activityScope), user.role, await readScreenDeletionRecords(snapshot));
+    return inventoryResponse(await readState(snapshot, activityScope, true, includePlaybackResolution), user.role, await readScreenDeletionRecords(snapshot));
   }) : inventoryResponse(await readState(db, activityScope, false), user.role, []);
   return NextResponse.json(inventory, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return requestFailure(error); }
@@ -388,7 +389,9 @@ async function POSTHandler(request: NextRequest) {
           .bind(crypto.randomUUID(), audit.action, audit.type, audit.id, audit.name, writer.email, now).run();
     }
     const activityScope = writer.role === "admin" && (isFullAdmin(writer.role, writer.clientIds) ? "all" : "workspace");
-    const updated = await readState(db, activityScope, writer.role === "admin");
+    const isAdmin = writer.role === "admin";
+    const includePlaybackResolution = isAdmin && request.nextUrl.searchParams.get("includePlaybackResolution") === "1";
+    const updated = await readState(db, activityScope, isAdmin, includePlaybackResolution);
     const updatedDeletionRecords = writer.role === "admin" ? screenDeletionRecords ?? await readScreenDeletionRecords(db) : [];
     return NextResponse.json({
       ...inventoryResponse(updated, writer.role, updatedDeletionRecords),
