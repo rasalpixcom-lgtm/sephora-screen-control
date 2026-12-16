@@ -33,6 +33,7 @@ async function snapshot(excluded = [], previousSchema = false) {
     if (previousSchema && tablename === "auth_user") row += " - 'controller_client_ids'";
     if (previousSchema && tablename === "common_monitor_display") row += " - 'complaint_voice_enabled'";
     if (previousSchema && ["email_alert_settings", "whatsapp_alert_settings"].includes(tablename)) row += " - 'recovery_enabled_at'";
+    if (previousSchema && tablename === "screen_ppm_inspections") row += " - 'repair_owner'";
     result[tablename] = JSON.stringify((await pool.query(`SELECT ${row} AS row FROM "${tablename.replaceAll('"', '""')}" t ORDER BY (${row})::text`)).rows);
   }
   return result;
@@ -74,6 +75,8 @@ try {
   await migrate(pool); await migrate(pool);
   const afterMigration = await snapshot(["server_migrations"], true);
   check(Object.entries(beforeMigration).every(([table, rows]) => afterMigration[table] === rows), "migration 0036 and later additive migrations preserve every existing data/settings/account row");
+  check((await pool.query("SELECT repair_owner FROM screen_ppm_inspections WHERE screen_id='screen'")).rows[0].repair_owner === null,
+    "legacy inspections without a repair owner stay unassigned");
   const { rows: [sharedWall] } = await pool.query("SELECT complaint_voice_enabled FROM common_monitor_display WHERE id='main'");
   check(sharedWall?.complaint_voice_enabled === false, "upgrading an existing shared wall defaults complaint voice to off");
   check((await pool.query("SELECT count(*)::int AS n FROM user_client_order")).rows[0].n === 0, "migration starts with empty personal preferences");

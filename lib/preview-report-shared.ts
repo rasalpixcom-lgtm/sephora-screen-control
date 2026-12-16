@@ -13,6 +13,7 @@ export type PreviewReportRow = {
   incidentId:string; screenId:string; screenName:string; locationId:string; locationName:string;
   regionId:string; regionName:string; countryId:string; countryName:string;
   unavailableSince:string; lastSuccessAt:string | null; lastCheckedAt:string;
+  resolvedAt?: string | null; incidentCount?: number;
 };
 export function thresholdLabel(minutes:number) {
   if (minutes < 60) return `${minutes} minutes`;

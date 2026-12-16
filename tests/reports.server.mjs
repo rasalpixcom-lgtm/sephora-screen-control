@@ -36,7 +36,22 @@ async function cleanup(message, action) {
 }
 try {
   await adminPool.query('CREATE DATABASE "'+databaseName+'"'); created=true;
+  const repairOwnerMigration = "0063_ppm_repair_owner.sql";
+  const listFiles = fs.readdirSync;
+  const beforeRepairOwner = mock.method(fs, "readdirSync", (directory, ...args) => {
+    const entries = listFiles(directory, ...args);
+    return directory === "db/postgres-migrations" ? entries.filter(name => name !== repairOwnerMigration) : entries;
+  });
+  try { await migrate(pool); } finally { beforeRepairOwner.mock.restore(); }
+  const legacyPpmScreen = "ppm-upgrade-fixture", legacyPpmVersion = crypto.randomUUID();
+  await addEntity(legacyPpmScreen,"screen","PPM upgrade fixture");
+  await pool.query("INSERT INTO screen_ppm_inspections(screen_id,fields,version) VALUES($1,$2,$3)",
+    [legacyPpmScreen,{overallStatus:"Follow-up",repairOwner:"Original owner"},legacyPpmVersion]);
   await migrate(pool); await migrate(pool);
+  const migratedPpm = (await pool.query("SELECT fields,repair_owner,version FROM screen_ppm_inspections WHERE screen_id=$1",[legacyPpmScreen])).rows[0];
+  assert.deepEqual(migratedPpm,{fields:{overallStatus:"Follow-up"},repair_owner:"Original owner",version:legacyPpmVersion});
+  check(true,"the repair-owner migration moves existing values and preserves the inspection version");
+  await pool.query("DELETE FROM entities WHERE id=$1",[legacyPpmScreen]);
   process.env.DATABASE_URL=testUrl.toString(); process.env.DATABASE_SSL="false";
   await fsPromises.mkdir(new URL("../.server-runtime/",import.meta.url),{recursive:true});
   await build({stdin:{contents:'export * from "./lib/preview-incidents"; export * from "./lib/preview-report"; export { getPool } from "./lib/database";',resolveDir:root,loader:"ts"},outfile:fileURLToPath(bundlePath),platform:"node",format:"cjs",bundle:true,external:["pg"]});
@@ -97,6 +112,16 @@ try {
   const admin=await login("admin@example.test"); check(admin.response.status===200,"Admin signs in");
   check((await request("/api/users",{action:"create",name:"Controller",email:"controller@example.test",role:"controller",password},admin.cookie)).status===200,"Controller fixture is created");
   const controller=await login("controller@example.test");
+  await pool.query(`INSERT INTO preview_incident (id,screen_id,source_fingerprint,started_at,last_checked_at,resolved_at,resolution_reason)
+    VALUES ('historical-window',$1,$2,$3,$4,$4,'recovered')`,[ids.old,reportLib.previewSourceFingerprint(tokenFor(ids.old)),new Date(now-7200000),new Date(now-3600000)]);
+  const historyResponse=await request("/api/reports/preview?period=7d&duration=all",undefined,admin.cookie);
+  const history=await historyResponse.json();
+  check(historyResponse.status===200&&history.entries.some(item=>item.incidentId==="historical-window"&&item.resolvedAt&&item.incidentCount===2),"history includes ended outages and counts repeat incidents for the screen");
+  const historyPdf=await request("/api/reports/preview/pdf?period=7d",undefined,admin.cookie);
+  check(historyPdf.status===200&&Buffer.from(await historyPdf.arrayBuffer()).subarray(0,5).toString()==="%PDF-","preview history can be exported");
+  check((await request("/api/clients/overview",undefined,controller.cookie)).status===403,"client overview requires an All clients Admin");
+  const overview=await request("/api/clients/overview",undefined,admin.cookie);
+  check(overview.status===200&&(await overview.json()).clients.find(client=>client.id==="sephora")?.attention?.recurring===1,"all-client overview counts screens with repeated preview issues");
   const noteScreenId="note-screen";
   await addEntity(noteScreenId,"screen","Note test screen",ids.location);
   const noteRoute="/api/screen-notes?screenId="+noteScreenId;
@@ -116,7 +141,7 @@ try {
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"Stale edit",version:savedNote.version},admin.cookie)).status===409,"stale edits cannot overwrite newer notes");
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"Not allowed",version:updatedNoteData.version},controller.cookie)).status===403,"Controller cannot edit notes");
   const ppmRoute="/api/screen-ppm-inspection?screenId="+noteScreenId;
-  const ppmBody={screenId:noteScreenId,fields:{ppmDate:"2026-11-01",nextPpmDate:"2026-12-01",clientProject:"Sephora",overallStatus:"Follow-up",led_modules:"Pass",cabinet_alignment:"Fail",findings:"Loose cable",correctiveAction:"Secure cable"},version:null};
+  const ppmBody={screenId:noteScreenId,fields:{ppmDate:"2026-11-01",nextPpmDate:"2026-12-01",clientProject:"Sephora",overallStatus:"Follow-up",led_modules:"Pass",cabinet_alignment:"Fail",findings:"Loose cable",correctiveAction:"Secure cable",repairOwner:"Test technician"},version:null};
   check((await request(ppmRoute)).status===401&&(await request(ppmRoute,undefined,controller.cookie)).status===403,"PPM inspections require Admin access");
   const initialPpm=(await (await request(ppmRoute,undefined,admin.cookie)).json()).record;
   check(initialPpm.version===null&&Object.keys(initialPpm.fields).length===0,"a new screen has an empty PPM inspection");
@@ -125,12 +150,27 @@ try {
   check(ppmSaved.status===200&&ppmRecord.fields.cabinet_alignment==="Fail"&&ppmRecord.version,"Admin can save PPM checks and findings");
   const ppmLoaded=(await (await request(ppmRoute,undefined,admin.cookie)).json()).record;
   check(ppmLoaded.version===ppmRecord.version&&ppmLoaded.fields.clientProject==="Sephora","PPM inspection persists independently");
+  check((await request("/api/reports/maintenance",undefined,controller.cookie)).status===403,"maintenance reports require Admin access");
+  const maintenance=await request("/api/reports/maintenance",undefined,admin.cookie);
+  check(maintenance.status===200&&(await maintenance.json()).screens.some(screen=>screen.id===noteScreenId&&screen.repairOwner==="Test technician"&&screen.lastService===ppmBody.fields.ppmDate&&screen.nextService===ppmBody.fields.nextPpmDate),"maintenance shows inspection dates and the saved repair owner");
   check((await put("/api/screen-ppm-inspection",ppmBody,admin.cookie)).status===409,"a stale PPM create cannot overwrite an inspection");
   const ppmUpdated=await put("/api/screen-ppm-inspection",{...ppmBody,fields:{...ppmBody.fields,overallStatus:"Pass"},version:ppmRecord.version},admin.cookie);
   const ppmUpdatedRecord=(await ppmUpdated.json()).record;
   check(ppmUpdated.status===200&&ppmUpdatedRecord.fields.overallStatus==="Pass"&&ppmUpdatedRecord.version!==ppmRecord.version,"Admin can update PPM inspections");
   check((await put("/api/screen-ppm-inspection",{...ppmBody,version:ppmRecord.version},admin.cookie)).status===409,"stale PPM edits cannot overwrite a newer inspection");
   check((await put("/api/screen-ppm-inspection",{...ppmBody,version:ppmUpdatedRecord.version},controller.cookie)).status===403,"Controller cannot edit PPM inspections");
+  const savedFields = (await pool.query("SELECT fields,repair_owner FROM screen_ppm_inspections WHERE screen_id=$1", [noteScreenId])).rows[0];
+  check(savedFields.repair_owner==="Test technician"&&!Object.hasOwn(savedFields.fields,"repairOwner"),"earlier builds receive only fields their PPM editor accepts");
+  // Use the earlier build's update statement to verify that an app-only rollback preserves the owner.
+  const rollbackVersion = crypto.randomUUID();
+  const rollbackEdit = await pool.query("UPDATE screen_ppm_inspections SET fields=$1::jsonb,version=$2,updated_at=now() WHERE screen_id=$3 AND version=$4 RETURNING version",
+    [{...savedFields.fields,overallStatus:"Follow-up"},rollbackVersion,noteScreenId,ppmUpdatedRecord.version]);
+  assert.equal(rollbackEdit.rowCount,1);
+  const restoredInspection = (await (await request(ppmRoute,undefined,admin.cookie)).json()).record;
+  check(restoredInspection.version===rollbackVersion&&restoredInspection.fields.overallStatus==="Follow-up"&&restoredInspection.fields.repairOwner==="Test technician",
+    "an earlier build's inspection edit preserves the repair owner for the restored app");
+  const clearedOwner = await put("/api/screen-ppm-inspection",{...ppmBody,fields:{...ppmBody.fields,repairOwner:""},version:rollbackVersion},admin.cookie);
+  check(clearedOwner.status===200&&!Object.hasOwn((await clearedOwner.json()).record.fields,"repairOwner"),"an administrator can clear the repair owner");
   const remoteRoute="/api/screen-remote-access?screenId="+noteScreenId;
   const remoteBody={screenId:noteScreenId,fields:{teamViewerId:"123 456 789",anyDeskId:"store-screen@ad"},version:null};
   check((await request(remoteRoute)).status===401&&(await request(remoteRoute,undefined,controller.cookie)).status===403,"remote IDs require Admin access");
@@ -210,10 +250,26 @@ try {
       const current = await (await request("/api/reports/preview?threshold=20&page=2",undefined,admin.cookie)).json();
       check(current.total===1&&current.page===1&&current.entries[0]?.screenId===ids.older,
         "report counts and pages exclude an obsolete incident before the checker reconciles it");
+      const history = await (await request("/api/reports/preview?period=7d&q=Window",undefined,admin.cookie)).json();
+      check(history.total===1&&history.entries[0]?.incidentId==="historical-window"&&history.entries[0]?.incidentCount===1,
+        "history keeps completed outages and excludes the stale open outage from the count");
     }
     const pdfFilters = reportLib.parsePreviewReportQuery(new URLSearchParams({ q:"Window S-3" }));
     const exportData = await reportLib.fetchPreviewReport(pdfFilters, { all:true });
     check(exportData.total===0&&exportData.entries.length===0,"PDF data excludes obsolete incidents before reconciliation");
+    const historyExport = await reportLib.fetchPreviewReport({ ...pdfFilters, history: true }, { all:true });
+    check(historyExport.total===1&&historyExport.entries[0]?.incidentId==="historical-window","history PDF data also excludes obsolete open incidents");
+    const overview = await (await request("/api/clients/overview",undefined,admin.cookie)).json();
+    check(overview.clients.find(client=>client.id==="sephora")?.attention.recurring===0,"the overview excludes stale open incidents from repeat issues");
+    try {
+      await pool.query("UPDATE preview_incident SET resolved_at=$1,resolution_reason='configuration_changed' WHERE id='incident-old'", [new Date(now)]);
+      const history = await (await request("/api/reports/preview?period=7d&q=Window",undefined,admin.cookie)).json();
+      check(history.total===2&&history.entries.every(row=>row.resolvedAt&&row.incidentCount===2),"history includes both completed outages after the obsolete link is reconciled");
+      const overview = await (await request("/api/clients/overview",undefined,admin.cookie)).json();
+      check(overview.clients.find(client=>client.id==="sephora")?.attention.recurring===1,"the overview counts two completed incidents on a replaced link");
+    } finally {
+      await pool.query("UPDATE preview_incident SET resolved_at=NULL,resolution_reason=NULL WHERE id='incident-old'");
+    }
     await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [ids.old, `HTTPS://APP.ONSIGN.TV:443/embed/./${tokenFor(ids.old)}/?view=wall`]);
     const current = await (await request("/api/reports/preview?threshold=20",undefined,admin.cookie)).json();
     check(current.total===2&&current.entries.some(entry=>entry.screenId===ids.old),"report retains a current incident when an equivalent URL uses the same OnSign token");

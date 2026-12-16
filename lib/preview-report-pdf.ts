@@ -32,6 +32,7 @@ export async function renderPreviewReportPdf(report:Report, filters:PreviewRepor
   const headers = ["S.No.", "Screen", "Location", "Unavailable duration", "Unavailable since", "Last check"];
   const logo = path.join(process.cwd(), "public", "images", "pixcom-report-logo.png");
   const filterParts = [
+    filters.history ? "Last 7 days" : "",
     filters.upperThreshold !== undefined
       ? `Unavailable for ${thresholdLabel(filters.threshold)} to under ${thresholdLabel(filters.upperThreshold)}`
       : `Unavailable for at least ${thresholdLabel(filters.threshold)}`,
@@ -50,7 +51,8 @@ export async function renderPreviewReportPdf(report:Report, filters:PreviewRepor
     const filterHeight = reportText.draw(filterParts.join("  |  "), left + 14, 58, width - 184, 9, colors.muted, regular);
     const metaY = Math.max(82, 58 + filterHeight + 8);
     doc.font(regular).fontSize(9).fillColor(colors.muted).text(`Generated ${dateText(report.generatedAt)} GST`, left + 14, metaY);
-    doc.font(bold).fillColor(colors.ink).text(`${report.total} ${report.total === 1 ? "screen" : "screens"}`, left + 14, metaY+15);
+    const countLabel = filters.history ? report.total === 1 ? "incident" : "incidents" : report.total === 1 ? "screen" : "screens";
+    doc.font(bold).fillColor(colors.ink).text(`${report.total} ${countLabel}`, left + 14, metaY+15);
     const tableY = metaY + 36;
     let x = left;
     doc.fillColor(colors.soft).rect(left, tableY, width, 34).fill();
@@ -64,8 +66,9 @@ export async function renderPreviewReportPdf(report:Report, filters:PreviewRepor
   let y = pageTop;
   for (const [rowIndex, row] of report.entries.entries()) {
     const location = `${row.locationName} / ${row.regionName} / ${row.countryName}`;
-    const delayed = Date.parse(report.generatedAt) - Date.parse(row.lastCheckedAt) > 300000;
-    const values = [String(rowIndex+1), row.screenName, location, durationText(row.unavailableSince, report.generatedAt), dateText(row.unavailableSince), dateText(row.lastCheckedAt)+(delayed?"\nVerification delayed":"")];
+    const delayed = !row.resolvedAt && Date.parse(report.generatedAt) - Date.parse(row.lastCheckedAt) > 300000;
+    const screen = (row.incidentCount ?? 0) > 1 ? `${row.screenName}\n${row.incidentCount} matching incidents` : row.screenName;
+    const values = [String(rowIndex+1), screen, location, durationText(row.unavailableSince, row.resolvedAt || report.generatedAt), dateText(row.unavailableSince), dateText(row.lastCheckedAt)+(delayed?"\nVerification delayed":"")];
     const cells = values.map((value, index) => {
       const face = index === 1 ? bold : regular;
       return { face, lines: reportText.wrap(value, cols[index] - 14, 8.2, face) };

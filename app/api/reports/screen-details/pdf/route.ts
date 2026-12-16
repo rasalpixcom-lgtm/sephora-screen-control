@@ -30,11 +30,13 @@ async function GETHandler(request: Request) {
         WHERE s.id = ? AND s.type = 'screen'`).bind(screenId).first<{ id: string; name: string; screenType: string | null; photoKey: string | null; locationId: string | null; location: string; region: string; country: string }>();
       if (!screen) throw new RequestError("Screen not found.", 404);
       const hardware = await db.prepare("SELECT section, fields FROM screen_hardware_sections WHERE screen_id = ?").bind(screenId).all<{ section: HardwareSection; fields: HardwareFields }>();
-      const ppm = await db.prepare("SELECT fields FROM screen_ppm_inspections WHERE screen_id = ?").bind(screenId).first<{ fields: PpmFields }>();
+      const inspection = await db.prepare('SELECT fields, repair_owner AS "repairOwner" FROM screen_ppm_inspections WHERE screen_id = ?')
+        .bind(screenId).first<{ fields: PpmFields; repairOwner: string | null }>();
+      const ppm = inspection ? { ...inspection.fields, ...(inspection.repairOwner && { repairOwner: inspection.repairOwner }) } : {};
       const location = screen.locationId ? await db.prepare("SELECT fields FROM location_details WHERE location_id = ?").bind(screen.locationId).first<{ fields: LocationDetailFields }>() : null;
       const photos = await db.prepare('SELECT category, photo_key AS key FROM screen_reference_photos WHERE screen_id = ?').bind(screenId).all<{ category: string; key: string }>();
       const sharedPhotos = includeLocationPhotos && screen.locationId ? (await db.prepare("SELECT id, label, position FROM location_photos WHERE location_id = ? ORDER BY position, id").bind(screen.locationId).all<{ id: string; label: string; position: number }>()).results : [];
-      return { screen, hardware: Object.fromEntries(hardware.results.filter(row => hardwareSectionsForType(screen.screenType).includes(row.section)).map(row => [row.section, row.fields])), ppm: ppm?.fields || {}, locationDetails: location?.fields || {}, photos: photos.results, sharedPhotos };
+      return { screen, hardware: Object.fromEntries(hardware.results.filter(row => hardwareSectionsForType(screen.screenType).includes(row.section)).map(row => [row.section, row.fields])), ppm, locationDetails: location?.fields || {}, photos: photos.results, sharedPhotos };
     });
     async function photo(label: string, key: string, location = false): Promise<ScreenReportPhoto> {
       try { return { label, bytes: await (location ? readLocationPhoto(key, false) : readScreenPhoto(key, false)) }; }

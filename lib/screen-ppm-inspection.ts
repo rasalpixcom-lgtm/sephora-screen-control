@@ -18,12 +18,12 @@ export type PpmCheckKey = typeof ppmChecks[number][0];
 export type PpmCheckStatus = typeof ppmCheckStatuses[number];
 export type PpmOverallStatus = typeof ppmOverallStatuses[number];
 export type PpmFields = Partial<Record<PpmCheckKey, PpmCheckStatus>> & {
-  ppmDate?: string; clientProject?: string; overallStatus?: PpmOverallStatus; nextPpmDate?: string; findings?: string; correctiveAction?: string;
+  ppmDate?: string; clientProject?: string; overallStatus?: PpmOverallStatus; nextPpmDate?: string; findings?: string; correctiveAction?: string; repairOwner?: string;
 };
 export type PpmRecord = { fields: PpmFields; version: string | null; updatedAt: string | null };
 
 const checkKeys = new Set<string>(ppmChecks.map(([key]) => key));
-const permittedKeys = new Set(["ppmDate", "clientProject", "overallStatus", "nextPpmDate", "findings", "correctiveAction", ...checkKeys]);
+const permittedKeys = new Set(["ppmDate", "clientProject", "overallStatus", "nextPpmDate", "findings", "correctiveAction", "repairOwner", ...checkKeys]);
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
 function parseDate(value: string, label: string) {
@@ -61,5 +61,6 @@ export function parsePpmFields(value: unknown): PpmFields {
   }
   if (input.findings !== undefined) { const text = parseText(input.findings, "Defects / findings", PPM_TEXT_MAX_LENGTH, true); if (text) fields.findings = text; }
   if (input.correctiveAction !== undefined) { const text = parseText(input.correctiveAction, "Corrective action", PPM_TEXT_MAX_LENGTH, true); if (text) fields.correctiveAction = text; }
+  if (input.repairOwner !== undefined) { const text = parseText(input.repairOwner, "Repair owner", 120); if (text) fields.repairOwner = text; }
   return fields;
 }

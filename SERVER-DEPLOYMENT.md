@@ -100,8 +100,9 @@ new app release. Keep the previous build and a database backup for rollback.
 
 Before starting this release, run `npm run db:migrate` with the migration login
 to apply all pending migrations in order. This build requires migrations through
-`0061_archive_workspace_health.sql`, including `0060_content_media_folders.sql`
-for Media Library folders. Migration `0058_copied_content_storage_health.sql`
+`0063_ppm_repair_owner.sql`. Migration `0062_content_request_workflow.sql` adds
+finalized PDF sharing and Media Library folder renaming. Migration `0060_content_media_folders.sql` adds Media Library
+folders. Migration `0058_copied_content_storage_health.sql`
 checks videos with interrupted archive copies. Migration
 `0059_complaint_alert_receipt_time.sql` lets a connected complaint wall resume
 when restoring an older database invalidates its cursor.
@@ -119,6 +120,8 @@ Stop old app and email worker processes before applying `0043_email_alert_recipi
 Keep `0055_cms_request_rollback_guard.sql` applied during an application-only rollback. The preceding build can view CMS updates and download existing finalized reports. The database rejects its edits that would remove request attachments or notes, change linked playback dates, or edit withdrawn records. Use the current build to finalize new reports for linked requests. For a database rollback, restore the database and private video folders from the same backup.
 
 If an application-only rollback restores a build that predates an LED, LCD or Video Wall playback resolution field, that build rejects edits to hardware records containing the corresponding field. It follows its earlier video-matching rules. Use the current build to edit those records or to match videos against the saved resolution.
+
+Keep `0063_ppm_repair_owner.sql` applied during an application-only rollback. Earlier builds can still edit PPM inspection fields. The saved repair owner stays in its own column and appears again when the newer build is restored.
 
 ### Initial Shared Locations import
 
@@ -200,7 +203,7 @@ configured photo folders and verify migration on a restored copy first. Stop all
 application and background worker processes before migration/build; restart every
 process after the build so no old worker or cached account remains in memory.
 Run `npm run db:migrate` with the privileged migration connection before starting
-the new application. The current build requires all migrations through 0034. Do not run the old build after applying
+the new application. Do not run the old build after applying
 the composite settings keys; rollback requires a coordinated code/database plan.
 
 The migration changes keys, not stored values: display selection, alert recipients,

@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { database, getPool, ServerDatabase } from "./database";
 import { inventoryLockSql } from "./client-workspace";
 import { RequestError } from "./request";
-import type { ContentAsset, ContentMediaFolder } from "./content-requests";
+import type { ContentAsset, ContentMediaFolder, ContentVideoReference } from "./content-requests";
 import { readContentFolderId, requireContentFolder } from "./content-media-folders";
 import { InvalidMp4Error, readMp4Dimensions } from "./content-media-mp4";
 import {
@@ -38,6 +38,17 @@ function byteLimit(setting: "CONTENT_VIDEO_MAX_BYTES" | "CONTENT_VIDEO_CLIENT_MA
 
 const maxVideoBytes = () => byteLimit("CONTENT_VIDEO_MAX_BYTES", 1);
 const maxClientVideoBytes = () => byteLimit("CONTENT_VIDEO_CLIENT_MAX_BYTES", 10);
+
+async function reservedVideoBytes(db: ServerDatabase) {
+  const usage = await db.prepare(`SELECT COALESCE(SUM(size),0)::text AS reserved FROM content_media
+    WHERE NOT storage_released AND archive_state IS DISTINCT FROM 'archived'`).first<{ reserved: string }>();
+  if (!usage) throw new Error("Could not check video storage limits.");
+  return BigInt(usage.reserved);
+}
+
+export async function contentStorageUsage(db: ServerDatabase) {
+  return { usedBytes: Number(await reservedVideoBytes(db)), limitBytes: maxClientVideoBytes() };
+}
 
 export function readContentUpload(body: Record<string, unknown>): Upload {
   const { size, uploadKey } = body;
@@ -115,7 +126,18 @@ export async function listContentMedia(userId: string, manage: boolean, folder: 
   const result = await db.prepare(`SELECT ${assetFields}${fields} FROM content_media media
     WHERE ${manage ? "true" : "(status='ready' OR uploaded_by=?)"} ${scope} ORDER BY created_at DESC, id DESC`)
     .bind(...(manage ? [] : [userId]), ...(folderId ? [folderId] : [])).all<AssetRow & { inUse?: boolean; canArchive?: boolean }>();
-  return { ...settings, assets: result.results.map(toAsset) };
+  return { ...settings, assets: result.results.map(toAsset), storage: await contentStorageUsage(db) };
+}
+
+export async function contentVideoReferences(id: string) {
+  const db = database();
+  if (!await db.prepare("SELECT id FROM content_media WHERE id=?").bind(id).first()) throw new RequestError("Video not found.", 404);
+  return (await db.prepare(`SELECT id, COALESCE(payload->>'campaignName','') AS name, 'request' AS kind FROM content_requests
+    WHERE status<>'draft' AND ${requestUsesVideo("?::text")}
+    UNION ALL
+    SELECT id, COALESCE(payload->>'contentName','') AS name, 'update' AS kind FROM cms_updates
+    WHERE payload->>'contentAssetId'=? AND payload->>'withdrawn' IS DISTINCT FROM 'true'
+    ORDER BY kind, name, id`).bind(id, id, id).all<ContentVideoReference>()).results;
 }
 
 export async function requireAvailableContentVideo(clientId: string, asset: Pick<ContentAsset, "id" | "name" | "size" | "archiveState">) {
@@ -151,11 +173,7 @@ export async function startContentUpload(clientId: string, userId: string, uploa
     if (folderId) await requireContentFolder(db, folderId);
     if (!row) {
       if (upload.size > maxVideoBytes()) throw new RequestError("This video exceeds the server upload limit.", 413);
-      const usage = await db.prepare(`SELECT COALESCE(SUM(size),0)::text AS reserved FROM content_media
-        WHERE NOT storage_released AND archive_state IS DISTINCT FROM 'archived'`)
-        .first<{ reserved: string }>();
-      if (!usage) throw new Error("Could not check video storage limits.");
-      if (BigInt(usage.reserved) + BigInt(upload.size) > BigInt(maxClientVideoBytes())) {
+      if (await reservedVideoBytes(db) + BigInt(upload.size) > BigInt(maxClientVideoBytes())) {
         throw new RequestError("This client's video storage limit has been reached.", 413);
       }
       await requireActiveVideoStorage();

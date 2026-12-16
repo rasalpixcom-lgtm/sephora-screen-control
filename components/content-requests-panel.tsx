@@ -9,7 +9,7 @@ import type { ContentRequestAssignee } from "@/lib/content-request-assignee";
 import { pendingReviewNotes } from "@/lib/content-request-review-drafts";
 import {
   automaticContentVideo, contentAssignmentMatch, contentAssignmentsChanged, contentVideoCandidates, groupContentVideosBySize,
-  matchContentVideo, reviewContentAssignments, type ContentAsset, type ContentMediaFolder, type ContentRequest, type ContentRequestDraft, type ContentScreen,
+  matchContentVideo, reviewContentAssignments, type ContentAsset, type ContentMediaFolder, type ContentRequest, type ContentRequestDraft, type ContentRequestReport, type ContentScreen,
 } from "@/lib/content-requests";
 import ContentRequestsMedia, { type ContentMediaData, videoSize } from "./content-requests-media";
 import "./content-requests.css";
@@ -89,7 +89,9 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const [selectedId, setSelectedId] = useState<string | null>(null), [editingDraft, setDraft] = useState<Draft | null>(null);
   const [saved, setSaved] = useState<ContentRequest | null>(null), [page, setPage] = useState(1);
   const [picker, setPicker] = useState<Picker>(emptyPicker), [listSearch, setListSearch] = useState(""), [statusFilter, setStatusFilter] = useState("");
-  const listQuery = new URLSearchParams({ page: String(page), search: listSearch, status: statusFilter }).toString();
+  const [startingSoon, setStartingSoon] = useState(false);
+  const [reportList, setReportList] = useState<{ id: string; reports?: ContentRequestReport[]; error?: string } | null>(null);
+  const listQuery = new URLSearchParams({ page: String(page), search: listSearch, status: statusFilter, ...(startingSoon && { starts: "soon" }) }).toString();
   const showingCurrentResults = loadedQuery === listQuery;
   const [bulkAssetId, setBulkAssetId] = useState("");
   const [reviewNoteDraft, setReviewNoteDraft] = useState<string | null>(null), [showIncomplete, setShowIncomplete] = useState(false), [acknowledgedIncomplete, setAcknowledgedIncomplete] = useState<string | null>(null);
@@ -98,6 +100,8 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const [assigneeId, setAssigneeId] = useState("");
   const pending = useRef(false), draftForm = useRef<HTMLFormElement>(null);
   const refresh = useRef<AbortController | null>(null);
+  const finalReportsSection = useRef<HTMLDetailsElement>(null);
+  const finalReportsRequest = useRef<AbortController | null>(null);
   const loadRequest = useRef<{ controller: AbortController; purpose: "list" | "edit" } | null>(null);
   const canEditReviewNote = Boolean(admin && saved && !saved.orphanedDraft && saved.status !== "complete");
   const savedReviewNote = saved?.reviewNote ?? "";
@@ -175,7 +179,10 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     });
     return () => controller.abort();
   }, [mediaScope, mediaRevision]);
-  useEffect(() => () => refresh.current?.abort(), []);
+  useEffect(() => () => {
+    refresh.current?.abort();
+    finalReportsRequest.current?.abort();
+  }, []);
   useUnsavedWork(dirty, locked);
   function updateDraft(change: Partial<Draft>) {
     setDraft(current => current ? { ...current, ...change } : current);
@@ -187,6 +194,10 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     refresh.current = null;
     setRefreshing(false);
   }
+  function resetFinalReports() {
+    finalReportsRequest.current?.abort();
+    setReportList(null);
+  }
   function open(request: ContentRequest) {
     if (!confirmLeave()) return;
     cancelRefresh();
@@ -194,12 +205,45 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     const retainedNote = key ? pendingReviewNotes.get(key) ?? null : null;
     if (key && retainedNote === request.reviewNote) pendingReviewNotes.delete(key);
     setReassignment(null);
+    resetFinalReports();
     setSelectedId(request.id); setSaved(request); setDraft(null); setReviewNoteDraft(retainedNote === request.reviewNote ? null : retainedNote);
     setError(""); setNotice(""); setShowIncomplete(false); setAcknowledgedIncomplete(null);
+  }
+
+  async function loadFinalReports(id: string) {
+    finalReportsRequest.current?.abort();
+    const controller = new AbortController();
+    finalReportsRequest.current = controller;
+    setReportList({ id });
+    try {
+      const { reports } = await json(`/api/content-requests?reports=${encodeURIComponent(id)}`, { signal: controller.signal, cache: "no-store" });
+      if (!controller.signal.aborted) setReportList({ id, reports });
+    } catch (error) {
+      if (!controller.signal.aborted) setReportList({ id, error: error instanceof Error ? error.message : "Could not load final reports." });
+    } finally {
+      if (finalReportsRequest.current === controller) finalReportsRequest.current = null;
+    }
+  }
+
+  async function changeReportSharing(report: ContentRequestReport) {
+    if (!saved || locked || pending.current) return;
+    if (!report.shared && !window.confirm("Share this finalized PDF with the client uploader assigned to this request?")) return;
+    const action = report.shared ? "unshareReport" : "shareReport";
+    cancelRefresh();
+    pending.current = true; setBusy(true); setError("");
+    try {
+      const { request } = await json("/api/content-requests", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, id: saved.id, version: saved.version, reportId: report.id }) });
+      setSaved(request);
+      setData(current => ({ ...current, requests: current.requests.map(item => item.id === request.id ? request : item) }));
+      await loadFinalReports(saved.id);
+    } catch (error) { setError(error instanceof Error ? error.message : "Could not update this request."); }
+    finally { pending.current = false; setBusy(false); }
   }
   function leave() {
     if (!confirmLeave()) return;
     cancelRefresh();
+    resetFinalReports();
     setSelectedId(null); setSaved(null); setDraft(null); setReviewNoteDraft(null); setError(""); setNotice(""); setShowIncomplete(false); setAcknowledgedIncomplete(null);
     void load();
   }
@@ -232,6 +276,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   function editRequest() {
     if (!saved?.editable || draft || locked) return;
     cancelRefresh();
+    resetFinalReports();
     setDraft(draftFrom(saved));
     setPicker(emptyPicker());
     setBulkAssetId("");
@@ -268,6 +313,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
       setSaved(request);
       if (request.version !== saved.version) setReassignment(null);
       reconcileReviewNote(request, true);
+      if (request.status !== "draft" && finalReportsSection.current?.open) await loadFinalReports(request.id);
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not refresh this request.");
     } finally {
@@ -449,7 +495,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     setMedia(current => ({ ...current, assets: [asset, ...current.assets.filter(item => item.id !== asset.id)] }));
   };
   const onDiscard = (assetId: string) => setMedia(current => ({ ...current, assets: current.assets.filter(item => item.id !== assetId) }));
-  const mediaData = mediaLoaded ? media : { ...media, assets: [], maxBytes: 0 };
+  const mediaData = mediaLoaded ? media : { ...media, assets: [], maxBytes: 0, storage: undefined };
   const uploadPanel = <ContentRequestsMedia data={mediaData} onAsset={onAsset} folder={draft?.folderId} compact disabled={busy || Boolean(mediaError)} loading={!mediaLoaded && !mediaError} onBusyChange={setUploading}/>;
   const messages = <>{error && <div className="cr-message cr-error" role="alert">{error}</div>}{notice && <div className="cr-message cr-success" role="status">{notice}</div>}</>;
   const mediaFailure = mediaError && <div className="cr-message cr-error" role="alert">{mediaError} <button type="button" className="adm-secondary-btn" disabled={locked} onClick={reloadMedia}>Retry loading videos</button></div>;
@@ -461,13 +507,20 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     </div>}
     {messages}
     {mediaFailure}
-    <section className="adm-panel cr-panel"><ContentRequestsMedia data={mediaData} onAsset={onAsset} onDiscard={onDiscard}
+    <section className="adm-panel cr-panel"><ContentRequestsMedia data={mediaData} onAsset={onAsset} onDiscard={onDiscard} disabled={busy}
       folder={libraryFolder} onFolderChange={setLibraryFolder} onFolderCreated={(folder: ContentMediaFolder) => {
         setMedia(current => ({ ...current, folders: [...current.folders.filter(item => item.id !== folder.id), folder].sort((a, b) => a.name.localeCompare(b.name)) }));
         setLibraryFolder(folder.id);
-      }} onBusyChange={value => {
+      }} onOpenRequest={admin ? async id => {
+        if (locked || pending.current) return;
+        pending.current = true;
+        setBusy(true); setError("");
+        try { const { request } = await json(`/api/content-requests?id=${encodeURIComponent(id)}`, { cache: "no-store" }); open(request); setShowMediaLibrary(false); }
+        catch (cause) { setError(cause instanceof Error ? cause.message : "Could not open request."); }
+        finally { pending.current = false; setBusy(false); }
+      } : undefined} onBusyChange={value => {
         setUploading(value);
-        if (!value && libraryFolder === "unfiled") reloadMedia();
+        if (!value) reloadMedia();
       }} loading={!mediaLoaded && !mediaError} manage={admin}/></section>
   </div>;
   return <div className="content-requests" aria-busy={busy}>
@@ -475,6 +528,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
     {!selectedId && !draft ? <section className="adm-panel cr-panel">
       <div className="cr-toolbar"><div><h2>{admin ? "Client requests" : "Your content requests"}</h2><p>{admin ? "Review client submissions and prepare CMS updates." : "Submit videos and track scheduling for your selected screens."}</p></div><div className="cr-actions"><button className="adm-secondary-btn" type="button" disabled={loading || locked} onClick={() => void load()}><RefreshCw size={16}/>Refresh</button>{admin ? <button type="button" className="adm-secondary-btn" disabled={loading || locked} onClick={() => { setShowMediaLibrary(true); void load(); }}><Film size={16}/>Media library</button> : <button className="adm-primary-btn" type="button" disabled={loading || locked} onClick={create}><Plus size={16}/>New request</button>}</div></div>
       <div className="cr-list-filters"><label>Search requests<div className="cr-search-input"><Search size={16}/><input type="search" maxLength={200} value={listSearch} onChange={event => { setLoading(true); setPage(1); setListSearch(event.target.value); }} placeholder="Campaign or request notes"/></div></label><label>Status<select value={statusFilter} onChange={event => { setLoading(true); setPage(1); setStatusFilter(event.target.value); }}><option value="">All statuses</option>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{admin && id === "draft" ? "Drafts needing reassignment" : name}</option>)}</select></label></div>
+      <label className="cr-check-label"><input type="checkbox" checked={startingSoon} onChange={event => { setLoading(true); setPage(1); setStartingSoon(event.target.checked); }}/> Starting in the next 7 days</label>
       <div className="cr-request-list">{requests.map(request => <button className="cr-request-card" type="button" key={request.id} disabled={loading || locked} onClick={() => open(request)}><div><strong>{request.campaignName || "Untitled draft"}</strong><span>{playbackPeriod(request)}</span><small>{request.targets.length} screens · {verifiedPlaybackCount(request)} playback verified</small></div><span className="cr-status" data-status={request.status}>{statuses[request.status]}</span></button>)}{!requests.length && (loading || showingCurrentResults) && <p className="cr-empty">{loading ? "Loading requests…" : "No requests match these filters."}</p>}</div>
       {(page > 1 || (showingCurrentResults && data.hasMore)) && <div className="cr-toolbar cr-pagination">
         <span className="cr-hint">Page {page}</span>
@@ -563,6 +617,16 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
         <div className="cr-save"><button type="button" className="adm-secondary-btn" disabled={locked} onClick={cancelEdit}>Cancel</button><button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void save("save")}>{busy ? "Saving…" : "Save draft"}</button><button type="submit" className="adm-primary-btn" disabled={locked || !assignmentDataReady || !draft.targets.length}>{busy ? "Saving…" : "Submit request"}</button></div>
       </form> : saved && <>
         <section className="adm-panel cr-panel"><div className="cr-toolbar"><h2>{saved.campaignName || "Untitled draft"}</h2><span className="cr-hint">Updated {dateTime(saved.updatedAt)} GST</span></div>{saved.correctionDraft && <p className="cr-hint">You have a private correction draft. Select Edit request to continue before submitting it to your team.</p>}<dl className="cr-details"><div><dt>Playback period</dt><dd>{playbackPeriod(saved)}</dd></div><div><dt>Playback mode</dt><dd>{saved.mode === "replace" ? "Replace current content" : "Add to rotation"}</dd></div><div><dt>Screens</dt><dd>{saved.targets.length}{skipped > 0 && ` · ${skipped} skipped`}</dd></div><div><dt>Verified playback</dt><dd>{verifiedPlaybackCount(saved)} of {saved.targets.length}</dd></div></dl>{saved.notes && <div className="cr-note"><strong>Request notes</strong><p>{saved.notes}</p></div>}{saved.reviewNote && <div className="cr-note"><strong>Team feedback</strong><p>{saved.reviewNote}</p></div>}</section>
+        {saved.status !== "draft" && <section className="adm-panel cr-panel">
+          <details ref={finalReportsSection} key={saved.id} onToggle={event => { if (event.currentTarget.open) void loadFinalReports(saved.id); }}>
+            <summary>Final PDFs</summary>
+            {reportList?.id === saved.id && (reportList.error ? <p role="alert" className="cr-error-text">{reportList.error}</p> : !reportList.reports ? <p>Loading reports…</p> : reportList.reports.length ?
+              <ul>{reportList.reports.map(report => <li key={report.id} className="cr-actions">
+                <a className="adm-secondary-btn" href={`/api/content-requests?id=${encodeURIComponent(saved.id)}&reportId=${encodeURIComponent(report.id)}`} download><Download size={15}/>{report.name || "Final report"} · Revision {report.revision}</a>
+                {admin && <button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void changeReportSharing(report)}>{report.shared ? "Stop sharing" : "Share with client"}</button>}
+              </li>)}</ul> : <p>{admin ? "No finalized PDFs are available for this request." : "No reports have been shared yet."}</p>)}
+          </details>
+        </section>}
         <section className="adm-panel cr-panel">
           <h2>Screen progress</h2>
           <div className="cr-target-list">{saved.targets.map(target => <article className="cr-target-row cr-target-view" key={target.screen.id}>

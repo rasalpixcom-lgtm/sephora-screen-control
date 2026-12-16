@@ -18,8 +18,10 @@ async function GETHandler(request: NextRequest) {
     if (!validId(screenId)) return reply({ error: "Choose a screen." }, 400);
     const db = database();
     if (!await db.prepare("SELECT id FROM entities WHERE id = ? AND type = 'screen'").bind(screenId).first()) return reply({ error: "Screen not found." }, 404);
-    const row = await db.prepare('SELECT fields, version, updated_at AS "updatedAt" FROM screen_ppm_inspections WHERE screen_id = ?').bind(screenId).first<{ fields: PpmFields; version: string; updatedAt: Date }>();
-    return reply({ record: row ? { fields: row.fields, version: row.version, updatedAt: row.updatedAt.toISOString() } : { fields: {}, version: null, updatedAt: null } });
+    const row = await db.prepare('SELECT fields, repair_owner AS "repairOwner", version, updated_at AS "updatedAt" FROM screen_ppm_inspections WHERE screen_id = ?')
+      .bind(screenId).first<{ fields: PpmFields; repairOwner: string | null; version: string; updatedAt: Date }>();
+    const fields = row ? { ...row.fields, ...(row.repairOwner && { repairOwner: row.repairOwner }) } : {};
+    return reply({ record: { fields, version: row?.version ?? null, updatedAt: row?.updatedAt.toISOString() ?? null } });
   } catch (error) { return requestFailure(error); }
 }
 
@@ -42,9 +44,14 @@ async function PUTHandler(request: NextRequest) {
       const screen = await db.prepare("SELECT name FROM entities WHERE id = ? AND type = 'screen'").bind(body.screenId).first<{ name: string }>();
       if (!screen) return reply({ error: "Screen not found." }, 404);
       const version = crypto.randomUUID(), now = new Date().toISOString();
+      const { repairOwner, ...inspectionFields } = fields;
       const row = body.version === null
-        ? await db.prepare("INSERT INTO screen_ppm_inspections (screen_id, fields, version, updated_at) VALUES (?, ?::jsonb, ?, ?) ON CONFLICT DO NOTHING RETURNING version").bind(body.screenId, JSON.stringify(fields), version, now).first()
-        : await db.prepare("UPDATE screen_ppm_inspections SET fields = ?::jsonb, version = ?, updated_at = ? WHERE screen_id = ? AND version = ? RETURNING version").bind(JSON.stringify(fields), version, now, body.screenId, body.version).first();
+        ? await db.prepare(`INSERT INTO screen_ppm_inspections (screen_id, fields, repair_owner, version, updated_at)
+            VALUES (?, ?::jsonb, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING version`)
+            .bind(body.screenId, JSON.stringify(inspectionFields), repairOwner ?? null, version, now).first()
+        : await db.prepare(`UPDATE screen_ppm_inspections SET fields = ?::jsonb, repair_owner = ?, version = ?, updated_at = ?
+            WHERE screen_id = ? AND version = ? RETURNING version`)
+            .bind(JSON.stringify(inspectionFields), repairOwner ?? null, version, now, body.screenId, body.version).first();
       if (!row) return reply({ error: "This inspection changed elsewhere. Refresh this page before editing again." }, 409);
       await db.prepare("INSERT INTO activity_log (id, action, entity_type, entity_id, entity_name, actor, created_at) VALUES (?, ?, 'screen', ?, ?, ?, ?)")
         .bind(crypto.randomUUID(), body.version === null ? "created PPM inspection" : "updated PPM inspection", body.screenId, screen.name, user.email, now).run();

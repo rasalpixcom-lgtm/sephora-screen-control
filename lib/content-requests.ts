@@ -32,6 +32,14 @@ export type ContentScreen = {
 
 export type ContentGroup = { id: string; name: string };
 export type ContentMediaFolder = { id: string; name: string };
+export type ContentStorageUsage = { usedBytes: number; limitBytes: number };
+export function formatContentStorage(bytes: number) {
+  if (bytes === 0) return "0 GiB";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  return bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB` : `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+export type ContentVideoReference = { id: string; name: string; kind: "request" | "update" };
+export type ContentRequestReport = { id: string; name: string; revision: number; shared: boolean };
 export type ContentMatch = "ready" | "missing" | "mismatch" | "unknown" | "unavailable";
 export type ContentProgress = "pending" | "scheduled" | "verified" | "skipped" | "failed";
 export type ContentStatus = "draft" | "submitted" | "in_review" | "changes_requested" | "scheduled" | "complete";

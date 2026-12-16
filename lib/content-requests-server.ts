@@ -5,6 +5,7 @@ import {
   type ContentAsset, type ContentGroup, type ContentProgress, type ContentRequest, type ContentRequestDraft, type ContentScreen, type ContentStatus,
 } from "@/lib/content-requests";
 import { recoverableContentDraft } from "@/lib/content-request-assignee";
+import { startsWithinWeek } from "@/lib/content-request-workflow";
 import { requireAvailableContentVideo } from "@/lib/content-media";
 import { readContentFolderId, requireContentFolder } from "@/lib/content-media-folders";
 import type { ServerDatabase } from "@/lib/database";
@@ -169,17 +170,21 @@ export async function listContentRequests(db: ServerDatabase, uploaderId: string
   const limit = 50;
   const search = (params.get("search") ?? "").trim();
   const status = params.get("status") ?? "";
+  const starts = params.get("starts") ?? "";
+  if (starts && starts !== "soon") throw new RequestError("Choose a valid playback window.");
   if (search.length > 200 || /[\u0000-\u001f\u007f]/.test(search)) throw new RequestError("Enter a search up to 200 characters without line breaks.");
   if (status && !["draft", "submitted", "in_review", "changes_requested", "scheduled", "complete"].includes(status)) {
     throw new RequestError("Choose a valid request status.");
   }
   const searchFilter = search ? `AND strpos(lower(concat(payload->>'campaignName',' ',COALESCE(payload->>'submittedNotes',payload->>'notes'))),lower(?))>0` : "";
   const statusFilter = status ? `AND (${effectiveStatus})=?` : "";
+  const startFilter = starts ? `AND content_requests.status<>'draft' AND ${startsWithinWeek}` : "";
   return db.transaction(async snapshot => {
     // Keep the filter, pagination, and displayed CMS progress on the same snapshot.
     await snapshot.prepare("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").run();
     const { results: rows } = await snapshot.prepare(`SELECT ${visibleRequestColumns(uploaderId)} FROM public.content_requests
-      WHERE ${visibleRequests(uploaderId)} ${searchFilter} ${statusFilter} ORDER BY updated_at DESC,id LIMIT ? OFFSET ?`)
+      WHERE ${visibleRequests(uploaderId)} ${searchFilter} ${statusFilter} ${startFilter}
+      ORDER BY ${starts ? "payload->>'playbackStart', updated_at DESC,id" : "updated_at DESC,id"} LIMIT ? OFFSET ?`)
       .bind(uploaderId, ...(search ? [search] : []), ...(status ? [status] : []), limit + 1, (page - 1) * limit).all<RequestRow>();
     const inventory = await loadContentInventory(snapshot);
     const requests = await showRequests(snapshot, rows.slice(0, limit), inventory.screens, uploaderId);

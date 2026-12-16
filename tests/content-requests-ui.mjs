@@ -124,6 +124,9 @@ async function panel(admin = false, requestFixtures = fixtures, options = {}) {
       const data = { requests: requestFixtures, screens: options.screens ?? [], groups: [], hasMore };
       return options.listResponse?.(data, fetchOptions.signal) ?? Response.json(data);
     }
+    if (options.reportsResponse && url.searchParams.has("reports")) {
+      return options.reportsResponse(url.searchParams.get("reports"), fetchOptions.signal);
+    }
     if (url.searchParams.has("id")) {
       if (detailResponse) return detailResponse(url.searchParams.get("id"));
       return new Promise(resolve => { refreshes.push({ resolve, signal: fetchOptions.signal }); });
@@ -218,6 +221,40 @@ user.refreshes[2].resolve(Response.json({ request: { ...fixtures[1], campaignNam
 await settle();
 assert.ok(user.find("h2", item => text(item) === "Updated second request"));
 assert.equal(user.button("Refresh status").props.disabled, false);
+
+const reportReads = [];
+const reportViewer = await panel(false, fixtures, { reportsResponse: (id, signal) => new Promise(resolve => {
+  reportReads.push({ id, signal, resolve });
+}) });
+reportViewer.open("First request");
+const finalPdfs = reportViewer.find("details", item => text(item).includes("Final PDFs"));
+const finalPdfSection = { open: true };
+finalPdfs.props.ref.current = finalPdfSection;
+finalPdfs.props.onToggle({ currentTarget: finalPdfSection });
+assert.equal(reportReads[0].id, fixtures[0].id);
+reportViewer.button("Refresh status").props.onClick();
+reportViewer.refreshes[0].resolve(Response.json({ request: { ...fixtures[0], version: "after-share" } }));
+await settle();
+assert.equal(reportReads.length, 2, "Refreshing an open request also reloads the visible Final PDFs");
+assert.equal(reportReads[0].signal.aborted, true);
+const sharedReport = { id: "final-report", name: "Campaign PDF", revision: 1, shared: true };
+reportReads[1].resolve(Response.json({ reports: [sharedReport] }));
+await settle();
+reportReads[0].resolve(Response.json({ reports: [] }));
+await settle();
+assert.ok(reportViewer.find("a", item => text(item).includes("Campaign PDF")), "An older response cannot overwrite the refreshed PDF list");
+reportViewer.button("Refresh status").props.onClick();
+reportViewer.refreshes[1].resolve(Response.json({ request: { ...fixtures[0], version: "after-revoke" } }));
+await settle();
+reportReads[2].resolve(Response.json({ reports: [] }));
+await settle();
+assert.ok(reportViewer.find("p", item => text(item) === "No reports have been shared yet."), "Refreshing shows a revoked PDF has been removed");
+finalPdfSection.open = false;
+finalPdfs.props.onToggle({ currentTarget: finalPdfSection });
+reportViewer.button("Refresh status").props.onClick();
+reportViewer.refreshes[2].resolve(Response.json({ request: fixtures[0] }));
+await settle();
+assert.equal(reportReads.length, 3, "A collapsed PDF list still loads only when opened");
 
 const admin = await panel(true);
 admin.button("Media library").props.onClick();

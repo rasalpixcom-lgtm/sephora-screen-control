@@ -48,6 +48,7 @@ async function GETHandler() {
       "0054_archive_health_restore.sql", "0055_cms_request_rollback_guard.sql",
       "0056_content_request_correction_draft.sql", "0057_active_content_storage_health.sql",
       "0058_copied_content_storage_health.sql", "0060_content_media_folders.sql", "0061_archive_workspace_health.sql",
+      "0062_content_request_workflow.sql",
     ];
     const contentMigrations = await db.prepare(`SELECT count(*)::int AS applied FROM server_migrations WHERE name = ANY(?::text[])`)
       .bind(contentMigrationNames).first<{ applied: number }>();
@@ -55,7 +56,7 @@ async function GETHandler() {
     await db.prepare("SELECT id, status, received_bytes, archive_state, archive_sha256 FROM content_media LIMIT 0").all();
     await db.prepare("SELECT client_id, id, name FROM content_media_folders LIMIT 0").all();
     await db.prepare("SELECT client_id, folder_id, media_id FROM content_media_folder_entries LIMIT 0").all();
-    await db.prepare("SELECT id, version, status, assigned_to, correction_draft FROM content_requests LIMIT 0").all();
+    await db.prepare("SELECT id, version, status, assigned_to, correction_draft, shared_report_ids FROM content_requests LIMIT 0").all();
     await db.prepare("SELECT request_id, screen_id, cms_id FROM content_request_cms_targets LIMIT 0").all();
     check = "workspace database permissions";
     const workspaceAccess = await db.prepare(`SELECT (${workspaceGrantsSql("current_user")})
@@ -144,8 +145,9 @@ async function GETHandler() {
     await db.prepare("SELECT client_id, screen_id, section, fields, version, updated_at FROM screen_hardware_sections LIMIT 1").first();
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0017_lcd_hardware.sql'").first()) throw new HealthCheckFailure("LCD hardware migration is missing");
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0018_video_wall_hardware.sql'").first()) throw new HealthCheckFailure("Video Wall hardware migration is missing");
-    await db.prepare("SELECT client_id, screen_id, fields, version, updated_at FROM screen_ppm_inspections LIMIT 1").first();
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0020_screen_ppm_inspection.sql'").first()) throw new HealthCheckFailure("PPM inspection migration is missing");
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0063_ppm_repair_owner.sql'").first()) throw new HealthCheckFailure("PPM repair owner migration is missing");
+    await db.prepare("SELECT client_id, screen_id, fields, repair_owner, version, updated_at FROM screen_ppm_inspections LIMIT 1").first();
     await db.prepare("SELECT client_id, screen_id, note, version, updated_at FROM screen_notes LIMIT 1").first();
     await db.prepare("SELECT client_id, screen_id, teamviewer_id, anydesk_id, version, updated_at FROM screen_remote_access LIMIT 1").first();
     await db.prepare("SELECT client_id, id, version, payload FROM cms_updates LIMIT 1").first();

@@ -25,6 +25,7 @@ async function rows(pool, table, legacy = false) {
     email_alert_queue: ["client_id", "pending_recipients", "accepted_recipients"],
     email_alert_settings: ["client_id", "recovery_enabled_at"],
     whatsapp_alert_settings: ["client_id", "recovery_enabled_at"],
+    screen_ppm_inspections: ["client_id", "repair_owner"],
   };
   const ignored = legacy ? addedColumns[table] ?? ["client_id"] : [];
   return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${table}" t`, [ignored])).rows.map(result => JSON.stringify(result.row)).sort();
@@ -53,6 +54,7 @@ async function legacyStructure(pool) {
       AND NOT (c.relname='auth_user' AND a.attname='controller_client_ids')
       AND NOT (c.relname='email_alert_queue' AND a.attname IN ('pending_recipients','accepted_recipients'))
       AND NOT (c.relname IN ('email_alert_settings','whatsapp_alert_settings') AND a.attname='recovery_enabled_at')
+      AND NOT (c.relname='screen_ppm_inspections' AND a.attname='repair_owner')
     ORDER BY c.relname,a.attnum`)).rows;
 }
 async function checkReadiness(pool) {

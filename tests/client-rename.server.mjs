@@ -28,6 +28,7 @@ const rows = async (table, previousSchema = false) => {
   if (previousSchema && table === "auth_user") row += " - 'controller_client_ids'";
   if (previousSchema && table === "common_monitor_display") row += " - 'complaint_voice_enabled'";
   if (previousSchema && ["email_alert_settings", "whatsapp_alert_settings"].includes(table)) row += " - 'recovery_enabled_at'";
+  if (previousSchema && table === "screen_ppm_inspections") row += " - 'repair_owner'";
   return JSON.stringify((await pool.query(`SELECT ${row} AS row FROM "${table}" t ORDER BY (${row})::text`)).rows);
 };
 const snapshot = async (excluded, previousSchema = false) => {

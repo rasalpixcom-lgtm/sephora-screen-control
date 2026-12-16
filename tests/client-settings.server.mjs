@@ -27,6 +27,7 @@ const rows=async(t,where="",previousSchema=false)=>{
   email_alert_queue:["pending_recipients","accepted_recipients"],
   email_alert_settings:["recovery_enabled_at"],
   whatsapp_alert_settings:["recovery_enabled_at"],
+  screen_ppm_inspections:["repair_owner"],
  };
  const ignored=previousSchema?addedColumns[t]??[]:[];
  return (await pool.query(`SELECT to_jsonb(t) - $1::text[] AS row FROM "${t}" t ${where}`,[ignored])).rows.map(r=>JSON.stringify(r.row)).sort();

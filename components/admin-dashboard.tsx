@@ -29,6 +29,7 @@ import MonitorLinkPanel from "@/components/monitor-link-panel";
 import ActivityPanel from "@/components/activity-panel";
 import LocationPicker from "@/components/location-picker";
 import PreviewReportsPanel from "@/components/preview-reports-panel";
+import MaintenanceReportPanel from "@/components/maintenance-report-panel";
 import CmsSupportPanel from "@/components/cms-support-panel";
 import ContentRequestsPanel from "@/components/content-requests-panel";
 import EmailAlertPanel from "@/components/email-alert-panel";
@@ -503,7 +504,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
         </div>}
 
         {section === "activity" && <ActivityPanel refreshKey={usersRefreshKey}/>}
-        {section === "reports" && <PreviewReportsPanel entities={entities} refreshKey={usersRefreshKey}/>}
+        {section === "reports" && <><PreviewReportsPanel entities={entities} refreshKey={usersRefreshKey}/><MaintenanceReportPanel refreshKey={usersRefreshKey}/></>}
         {section === "cms-support" && <CmsSupportPanel entities={entities} members={state.members} refreshKey={usersRefreshKey}/>}
         {section === "content-requests" && <ContentRequestsPanel admin adminAccountId={accountId} clientId={clientId}/>}
 

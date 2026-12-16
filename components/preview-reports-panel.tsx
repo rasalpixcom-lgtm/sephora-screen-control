@@ -7,7 +7,7 @@ import LocationPicker from "@/components/location-picker";
 import { validLocationFilters } from "@/lib/location-filters";
 import { REPORT_DURATION_OPTIONS, type PreviewReportRow } from "@/lib/preview-report-shared";
 
-type Filters = { duration:string; countryId:string; regionId:string; locationId:string; q:string };
+type Filters = { duration:string; countryId:string; regionId:string; locationId:string; q:string; period?: "7d" };
 type Page = { entries:PreviewReportRow[]; total:number; page:number; pages:number; pageSize:number; generatedAt:string; truncated:boolean };
 const initial:Filters = {duration:"all",countryId:"",regionId:"",locationId:"",q:""};
 const GST = {timeZone:"Asia/Dubai",dateStyle:"medium",timeStyle:"short"} as const;
@@ -18,7 +18,10 @@ function duration(start:string,end:string) {
   return [days?`${days}d`:"",hours?`${hours}h`:"",`${mins}m`].filter(Boolean).join(" ");
 }
 function time(value:string | null) { return value ? new Date(value).toLocaleString("en-GB",GST) : "No successful preview recorded"; }
-function queryParams(value:Filters,page:number) { return new URLSearchParams({...value,page:String(page)}); }
+function queryParams(value:Filters,page:number) {
+  const { period, ...other } = value;
+  return new URLSearchParams({ ...other, ...(period && { period }), page:String(page) });
+}
 
 export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:Entity[];refreshKey?:number}) {
   const [draft,setDraft] = useState(initial), [filters,setFilters] = useState(initial);
@@ -91,9 +94,10 @@ export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:En
   const report = matchesQuery && !error ? data : null;
   const busy = loading || (!error && !matchesQuery);
   return <section ref={panel} className="adm-panel adm-report-panel" aria-label="Preview availability report">
-    <div className="adm-report-intro"><div><h2>Unavailable previews</h2></div><button className="adm-primary-btn" disabled={busy||downloading||!report} onClick={()=>void download()}><Download size={16}/>{downloading?"Creating PDF...":"Download PDF"}</button></div>
+    <div className="adm-report-intro"><div><h2>{draft.period ? "Preview history" : "Unavailable previews"}</h2></div><button className="adm-primary-btn" disabled={busy||downloading||!report} onClick={()=>void download()}><Download size={16}/>{downloading?"Creating PDF...":"Download PDF"}</button></div>
     <form className="adm-report-filters" onSubmit={event=>event.preventDefault()}>
-      <label className="adm-report-duration">Unavailable for<select value={draft.duration} onChange={event=>changeDropdown({duration:event.target.value})}>{REPORT_DURATION_OPTIONS.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+      <label className="adm-report-duration">Period<select aria-label="Period" value={draft.period || ""} onChange={event => changeDropdown({ period: event.target.value === "7d" ? "7d" : undefined })}><option value="">Currently unavailable</option><option value="7d">Last 7 days</option></select></label>
+      <label className="adm-report-duration">Unavailable for<select aria-label="Unavailable for" value={draft.duration} onChange={event=>changeDropdown({duration:event.target.value})}>{REPORT_DURATION_OPTIONS.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
       <LocationPicker label="Country" value={draft.countryId} placeholder="All countries" options={[{id:"",name:"All countries"},...countries]} onChange={countryId=>changeDropdown({countryId,regionId:"",locationId:""})}/>
       <LocationPicker label="Region" value={draft.regionId} placeholder="All regions" disabled={!draft.countryId} options={[{id:"",name:"All regions"},...regions]} onChange={regionId=>changeDropdown({regionId,locationId:""})}/>
       <LocationPicker label="Location" value={draft.locationId} placeholder="All locations" disabled={!draft.regionId} options={[{id:"",name:"All locations"},...locations]} onChange={locationId=>changeDropdown({locationId})}/>
@@ -102,10 +106,10 @@ export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:En
     </form>
     {error&&<div className="adm-error" role="alert"><span>{error}</span><button onClick={()=>setRetry(value=>value+1)}>Retry</button></div>}
     {downloadError&&<div className="adm-error" role="alert">{downloadError}</div>}
-    <div className="adm-report-meta"><strong>{error?"Report unavailable":busy?"Checking...":`${report?.total||0} ${report?.total===1?"screen":"screens"}`}</strong><span>Longest unavailable first · Times shown in GST (UTC+4)</span></div>
+    <div className="adm-report-meta"><strong>{error?"Report unavailable":busy?"Checking...":`${report?.total||0} ${filters.period ? report?.total===1?"incident":"incidents" : report?.total===1?"screen":"screens"}`}</strong><span>{filters.period ? "Most recent first" : "Longest unavailable first"} · Times shown in GST (UTC+4)</span></div>
     <div className="adm-table-wrap" aria-busy={busy}><table className="adm-table adm-report-table"><thead><tr><th>Screen</th><th>Location</th><th>Unavailable duration</th><th>Last check</th></tr></thead><tbody>{report?.entries.map(row=>{
-      const delayed=Date.parse(report.generatedAt)-Date.parse(row.lastCheckedAt)>5*60000;
-      return <tr key={row.incidentId}><td><strong>{row.screenName}</strong>{delayed&&<small className="adm-report-delayed">Verification delayed</small>}</td><td>{row.locationName}<small>{row.regionName} · {row.countryName}</small></td><td><strong className="adm-report-duration-value">{duration(row.unavailableSince,report.generatedAt)}</strong><small>Since {time(row.unavailableSince)}</small></td><td>{time(row.lastCheckedAt)}</td></tr>;
+      const delayed=!row.resolvedAt && Date.parse(report.generatedAt)-Date.parse(row.lastCheckedAt)>5*60000;
+      return <tr key={row.incidentId}><td><strong>{row.screenName}</strong>{(row.incidentCount ?? 0)>1 && <small>{row.incidentCount} matching incidents</small>}{delayed&&<small className="adm-report-delayed">Verification delayed</small>}</td><td>{row.locationName}<small>{row.regionName} · {row.countryName}</small></td><td><strong className="adm-report-duration-value">{duration(row.unavailableSince,row.resolvedAt || report.generatedAt)}</strong><small>Since {time(row.unavailableSince)}</small>{filters.period && <small>{row.resolvedAt ? `Ended ${time(row.resolvedAt)}` : "Ongoing"}</small>}</td><td>{time(row.lastCheckedAt)}</td></tr>;
     })}</tbody></table>{!error&&busy&&!report&&<div className="adm-empty" role="status">Loading report...</div>}{report&&!report.entries.length&&<div className="adm-empty">{busy?"Updating report...":filtered?"No screens match these filters.":"No previews have been unavailable for 20 minutes."}</div>}</div>
     <footer className="adm-activity-pagination"><span aria-live="polite">{!busy&&report?.total?`Showing ${(report.page-1)*report.pageSize+1}-${Math.min(report.page*report.pageSize,report.total)} of ${report.total}`:""}</span><nav aria-label="Report pages"><button className="adm-secondary-btn" disabled={busy||!report||report.page<=1} onClick={()=>report&&navigate(report.page-1)}><ChevronLeft size={16}/> Previous</button><span>{report?`${report.page} / ${report.pages}`:""}</span><button className="adm-secondary-btn" disabled={busy||!report||report.page>=report.pages} onClick={()=>report&&navigate(report.page+1)}>Next <ChevronRight size={16}/></button></nav></footer>
   </section>;

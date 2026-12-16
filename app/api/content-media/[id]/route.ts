@@ -1,6 +1,6 @@
 import { lockWorkspaceWriter, requireContentRequestSession, sameOrigin } from "@/lib/auth";
 import { withWorkspace } from "@/lib/client-workspace";
-import { appendContentChunk, archiveContentUpload, contentMediaHeaders, discardContentUpload, readContentVideoChunk, serveContentVideo } from "@/lib/content-media";
+import { appendContentChunk, archiveContentUpload, contentMediaHeaders, contentVideoReferences, discardContentUpload, readContentVideoChunk, serveContentVideo } from "@/lib/content-media";
 import { validContentMediaId } from "@/lib/content-media-storage";
 import { RequestError, requestFailure } from "@/lib/request";
 
@@ -13,6 +13,10 @@ async function readVideo(request: Request, { params }: Context, head = false) {
     const { user } = await requireContentRequestSession(request.headers);
     const { id } = await params;
     if (!validContentMediaId(id)) throw new RequestError("Video not found.", 404);
+    if (!head && new URL(request.url).searchParams.get("usage") === "1") {
+      if (user.role !== "admin") throw new RequestError("Admin access required.", 403);
+      return Response.json({ references: await contentVideoReferences(id) }, { headers: contentMediaHeaders });
+    }
     return await serveContentVideo(request, user.clientId, id, head);
   } catch (error) { return requestFailure(error); }
 }

@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { Plus, RefreshCw, Search } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import AdministrationShell from "@/components/administration-shell";
 import { clientFetch } from "@/lib/client-fetch";
 import type { ClientManagementData, ManagedClient } from "@/lib/client-management";
@@ -10,9 +11,11 @@ import ClientLogo from "@/components/client-logo";
 import ClientLogoInput, {type ClientLogoDraft} from "@/components/client-logo-input";
 import MonitorLinkPanel from "@/components/monitor-link-panel";
 import ClientOnSignSettings from "@/components/client-onsign-settings";
+import ClientAttentionOverview from "@/components/client-attention-overview";
 
 export default function ClientsManagement({ initialData, email }: { initialData: ClientManagementData; email: string }) {
   const [data, setData] = useState(initialData);
+  const [view, setView] = useState("clients");
   const [search, setSearch] = useState("");
   const [onsignClient, setOnsignClient] = useState<ManagedClient | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -50,13 +53,24 @@ export default function ClientsManagement({ initialData, email }: { initialData:
     } catch (e) { setFormError(e instanceof Error ? e.message : "Please try again."); }
     finally { setPending(false); }
   }
-  return <AdministrationShell section="clients" email={email} actions={<>
+  return <AdministrationShell section="clients" email={email} actions={view === "clients" && <>
     <button className="adm-icon-btn" aria-label="Refresh clients" disabled={pending || dialogOpen || !!onsignClient} onClick={() => void refresh()}><RefreshCw size={18}/></button>
     <button className="adm-primary-btn" disabled={pending} onClick={() => { setEditing(null); setLogo({file:null,remove:false});setBackground({file:null,remove:false}); setDialogOpen(true); setName(""); setFormError(""); setNotice(""); }}><Plus size={18}/>Add client</button>
   </>}>
-      {error && <p className="clients-error" role="alert">{error}</p>}{notice && <p className="clients-notice" role="status">{notice}</p>}
-      <section className="clients-card" aria-label="Clients list"><div className="clients-list-tools"><label className="clients-search"><Search size={18}/><input aria-label="Search clients" placeholder="Search clients" value={search} onChange={e => setSearch(e.target.value)}/></label><span>{clients.length} of {data.clients.length} {data.clients.length === 1 ? "client" : "clients"}</span></div><div className="clients-table-wrap"><table className="clients-table"><thead><tr><th>Client</th><th>Access</th><th>Actions</th></tr></thead><tbody>{clients.map(client => <tr key={client.id}><td><div className="clients-name"><ClientLogo clientId={client.id} version={client.logoKey}/><strong>{client.name}</strong></div></td><td>Based on user access</td><td><div className="clients-row-actions"><button className="adm-secondary-btn" disabled={pending} onClick={()=>{setEditing(client);setName(client.name);setLogo({file:null,remove:false});setBackground({file:null,remove:false});setFormError("");setNotice("");setDialogOpen(true);}}>Edit client</button><button className="adm-secondary-btn" disabled={pending} onClick={() => setOnsignClient(client)}>OnSign API</button></div></td></tr>)}{!clients.length && <tr><td colSpan={3} className="clients-empty">No clients match your search.</td></tr>}</tbody></table></div></section>
-      <MonitorLinkPanel common/>
+      <Tabs value={view} onValueChange={setView} activationMode="manual" className="gap-4">
+        <TabsList aria-label="Client views" className="min-h-11">
+          <TabsTrigger value="clients" className="px-4">Clients</TabsTrigger>
+          <TabsTrigger value="overview" className="px-4">Overview</TabsTrigger>
+        </TabsList>
+        <TabsContent value="clients" forceMount hidden={view !== "clients"} className="clients-list-panel">
+          {error && <p className="clients-error" role="alert">{error}</p>}{notice && <p className="clients-notice" role="status">{notice}</p>}
+          <section className="clients-card" aria-label="Clients list"><div className="clients-list-tools"><label className="clients-search"><Search size={18}/><input aria-label="Search clients" placeholder="Search clients" value={search} onChange={e => setSearch(e.target.value)}/></label><span>{clients.length} of {data.clients.length} {data.clients.length === 1 ? "client" : "clients"}</span></div><div className="clients-table-wrap"><table className="clients-table"><thead><tr><th>Client</th><th>Access</th><th>Actions</th></tr></thead><tbody>{clients.map(client => <tr key={client.id}><td><div className="clients-name"><ClientLogo clientId={client.id} version={client.logoKey}/><strong>{client.name}</strong></div></td><td>Based on user access</td><td><div className="clients-row-actions"><button className="adm-secondary-btn" disabled={pending} onClick={()=>{setEditing(client);setName(client.name);setLogo({file:null,remove:false});setBackground({file:null,remove:false});setFormError("");setNotice("");setDialogOpen(true);}}>Edit client</button><button className="adm-secondary-btn" disabled={pending} onClick={() => setOnsignClient(client)}>OnSign API</button></div></td></tr>)}{!clients.length && <tr><td colSpan={3} className="clients-empty">No clients match your search.</td></tr>}</tbody></table></div></section>
+          <MonitorLinkPanel common/>
+        </TabsContent>
+        <TabsContent value="overview">
+          <ClientAttentionOverview/>
+        </TabsContent>
+      </Tabs>
       {onsignClient && <ClientOnSignSettings key={onsignClient.id} client={onsignClient} onClose={() => setOnsignClient(null)}/>}
       <Dialog open={dialogOpen} onOpenChange={open => { if (!pending) setDialogOpen(open); }}><DialogContent className="clients-dialog" onEscapeKeyDown={e => { if (pending) e.preventDefault(); }} onPointerDownOutside={e => { if (pending) e.preventDefault(); }}><DialogHeader><DialogTitle>{editing?`Edit client · ${editing.name}`:"Add client"}</DialogTitle><DialogDescription>{editing?"The logo appears on client cards and workspace navigation. The background appears only on the client selection card.":"Admins and Controllers with All clients can open this client. Manage selected access from Users."}</DialogDescription></DialogHeader><form className="clients-form" onSubmit={event => { event.preventDefault(); void save(); }}>
         {formError && <p role="alert" className="clients-error">{formError}</p>}

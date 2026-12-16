@@ -34,6 +34,7 @@ try{
   email_alert_queue:['pending_recipients','accepted_recipients'],
   email_alert_settings:['recovery_enabled_at'],
   whatsapp_alert_settings:['recovery_enabled_at'],
+  screen_ppm_inspections:['repair_owner'],
  };
  for(const t of owned){
   check(JSON.stringify(before.get(t))===JSON.stringify(await jsonRows(pool,t,addedColumns[t]??[])),t+': migration preserves every original value');

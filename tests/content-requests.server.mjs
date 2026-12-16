@@ -312,6 +312,17 @@ try {
   const { folders: secondaryFolders, assets: secondaryMetadataAssets } = await bodyAt(request(`${media}?folder=metadata`, { session: secondaryUploader }), 200, "library metadata lists only the active client's folders");
   assert.deepEqual(secondaryFolders.map(folder => folder.id), [secondaryFolder.id]);
   assert.deepEqual(secondaryMetadataAssets, []);
+  const renameFolder = (session, id, name, expectedName) => request(folders, { session, method: "PATCH", body: { id, name, expectedName } });
+  await bodyAt(renameFolder(uploader, benefitFolder.id, "Changed folder", benefitFolder.name), 403, "uploaders cannot rename a shared folder");
+  const foreignFolder = await bodyAt(renameFolder(secondaryAdmin, benefitFolder.id, "Changed folder", benefitFolder.name), 409, "folder rename remains scoped to its client");
+  assert.equal(foreignFolder.folder, undefined);
+  await bodyAt(renameFolder(primaryAdmin, otherFolder.id, "BENEFIT", otherFolder.name), 409, "folder rename rejects duplicates");
+  const { folder: renamedFolder } = await bodyAt(renameFolder(primaryAdmin, otherFolder.id, "Renamed campaign", otherFolder.name), 200, "rename an existing folder");
+  assert.equal(renamedFolder.id, otherFolder.id);
+  const renameConflict = await bodyAt(renameFolder(primaryAdmin, otherFolder.id, otherFolder.name, otherFolder.name), 409, "folder rename rejects stale changes");
+  assert.deepEqual(renameConflict.folder, renamedFolder);
+  await bodyAt(renameFolder(primaryAdmin, otherFolder.id, renamedFolder.name, otherFolder.name), 200, "retry a rename whose response was lost");
+  await bodyAt(renameFolder(primaryAdmin, otherFolder.id, otherFolder.name, renameConflict.folder.name), 200, "retry using the name supplied with the conflict");
   function uploadReservation(name, bytes) {
     const fileDigest = createHash("sha256").update(bytes).digest("hex");
     const nameDigest = createHash("sha256").update(name).digest("hex").slice(0, 32);
@@ -609,6 +620,7 @@ try {
   await assert.rejects(access(abandonedCopy), { code: "ENOENT" });
   await bodyAt(request(disposable.video, { session: uploader }), 404, "removed ready video bytes are unavailable");
 
+  const { storage: beforeReservations } = await bodyAt(request(media, { session: primaryAdmin }), 200, "get active video quota");
   const quotaBytes = Buffer.alloc(1048576);
   const reserve = (index) => uploadReservation(`quota-${index}.mp4`, quotaBytes);
   const reservations = [];
@@ -616,7 +628,9 @@ try {
     const { asset } = await bodyAt(request(media, { session: uploader, body: reserve(index) }), 200, "reserve an incomplete upload");
     reservations.push(asset.id);
   }
-  const { assets: managedAssets } = await bodyAt(request(media, { session: primaryAdmin }), 200, "staff can see workspace upload reservations");
+  const { assets: managedAssets, storage: reservedStorage } = await bodyAt(request(media, { session: primaryAdmin }), 200, "staff can see workspace upload reservations");
+  assert.equal(reservedStorage.usedBytes, beforeReservations.usedBytes + 3 * quotaBytes.length);
+  assert.equal(reservedStorage.limitBytes, beforeReservations.limitBytes);
   assert.ok(reservations.every(assetId => managedAssets.some(asset => asset.id === assetId && asset.inUse === false)));
   const overflow = reserve(3);
   await bodyAt(request(media, { session: uploader, body: overflow }), 413, "reject a reservation exceeding the quota");
@@ -625,6 +639,8 @@ try {
   for (const assetId of [...reservations, retriedReservation.id]) {
     assert.equal((await request(`${media}/${assetId}`, { session: primaryAdmin, method: "DELETE" })).status, 204);
   }
+  const { storage: afterReservations } = await bodyAt(request(`${media}?folder=${benefitFolder.id}`, { session: uploader }), 200, "video quota counts the whole client even in a folder");
+  assert.deepEqual(afterReservations, beforeReservations);
   console.log("PASS client-scoped administrator cleanup removes unused files and releases incomplete upload reservations");
 
   const id = randomUUID();
@@ -708,6 +724,13 @@ try {
   assert.deepEqual(secondaryQueue.requests.map(request => request.id), [secondaryRequestId]);
   const primaryQueue = await bodyAt(request(route, { session: primaryAdmin }), 200, "read primary queue");
   assert.deepEqual(primaryQueue.requests.map(request => request.id), [id]);
+  await pool.query(`UPDATE content_requests SET payload=jsonb_set(payload,'{playbackStart}',to_jsonb(to_char(now() AT TIME ZONE 'Asia/Dubai','YYYY-MM-DD'))) WHERE id=$1`, [id]);
+  try {
+    const { requests: upcoming } = await bodyAt(request(`${route}?starts=soon`, { session: primaryAdmin }), 200, "filter to campaigns starting in the next seven days");
+    assert.deepEqual(upcoming.map(item => item.id), [id]);
+  } finally {
+    await pool.query("UPDATE content_requests SET payload=jsonb_set(payload,'{playbackStart}',to_jsonb($2::text)) WHERE id=$1", [id, content.playbackStart]);
+  }
   console.log("PASS incomplete submission requires confirmation and request queues stay client-scoped");
 
   const conversion = { action: "cms", id, version: submitted.version };
@@ -855,7 +878,29 @@ try {
   const reportBytes = Buffer.from(await report.arrayBuffer());
   assert.equal(reportBytes.subarray(0, 4).toString(), "%PDF");
 
-  const { request: batchCorrection } = await write(primaryAdmin, { id: batch.id, action: "review", version: batchFirst.request.version,
+  const { references } = await bodyAt(request(`${media}/${landscapeVideo}?usage=1`, { session: primaryAdmin }), 200, "list video usage for staff");
+  assert.ok(references.some(ref => ref.kind === "request" && ref.id === batch.id));
+  await bodyAt(request(`${media}/${landscapeVideo}?usage=1`, { session: uploader }), 403, "usage lookup is staff-only");
+  await bodyAt(request(`${media}/${landscapeVideo}?usage=1`, { session: secondaryAdmin }), 404, "usage does not cross client boundaries");
+  const requestPdf = `${route}?id=${batch.id}&reportId=${reportId}`;
+  await bodyAt(request(requestPdf, { session: uploader }), 404, "unshared final report stays private");
+  const requestVersion = { id: batch.id, version: batchFirst.request.version };
+  for (const action of ["claim", "unclaim"]) {
+    await write(primaryAdmin, { ...requestVersion, action }, 400, "per-request staff assignment is unavailable");
+  }
+  const shareReport = { ...requestVersion, action: "shareReport", reportId };
+  await write(uploader, shareReport, 403, "only staff can share a finalized request report");
+  const { request: sharedReport } = await write(primaryAdmin, shareReport, 200, "share a finalized request report");
+  const { reports: clientReports } = await bodyAt(request(`${route}?reports=${batch.id}`, { session: uploader }), 200, "owner can list shared reports");
+  assert.deepEqual(clientReports.map(item => item.id), [reportId]);
+  assert.deepEqual(Buffer.from(await (await request(requestPdf, { session: uploader })).arrayBuffer()), reportBytes);
+  await bodyAt(request(requestPdf, { session: multiUploader }), 404, "another uploader cannot download the shared report");
+  const { request: unsharedReport } = await write(primaryAdmin, { id: batch.id, version: sharedReport.version, action: "unshareReport", reportId }, 200, "stop sharing the report");
+  await bodyAt(request(requestPdf, { session: uploader }), 404, "revoking access stops the download");
+  const { reports: revokedReports } = await bodyAt(request(`${route}?reports=${batch.id}`, { session: uploader }), 200, "owner can reload the final reports");
+  assert.deepEqual(revokedReports, []);
+
+  const { request: batchCorrection } = await write(primaryAdmin, { id: batch.id, action: "review", version: unsharedReport.version,
     status: "changes_requested", reviewNote: "Assign the same video to the final Animation Table." }, 200, "request the final screen assignment");
   const { request: batchCorrected } = await submitReviewed(uploader, { ...batch, version: batchCorrection.version,
     targets: batch.targets.map(target => ({ ...target, assetId: landscapeVideo })) }, 200, "assign the same upload to the final screen");

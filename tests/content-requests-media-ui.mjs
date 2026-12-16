@@ -28,6 +28,7 @@ const confirmations = [];
 const assets = new Map();
 let cursor = 0, folder = "unfiled";
 let confirmRemoval = false;
+let currentFolderName = namedFolder.name;
 const hooks = {
   state(initial) {
     const index = cursor++;
@@ -41,6 +42,13 @@ const hooks = {
   },
 };
 function testFetch(path, options) {
+  if (options.method === "PATCH" && path === "/api/content-media/folders") {
+    const { id, name, expectedName } = JSON.parse(options.body);
+    const response = { folder: { id, name: currentFolderName } };
+    if (expectedName !== currentFolderName) return Response.json({ ...response, error: "The folder changed." }, { status: 409 });
+    currentFolderName = name;
+    return Response.json({ folder: { id, name } });
+  }
   if (options.method === "POST" && path === "/api/content-media") {
     const body = JSON.parse(options.body);
     requests.push([path, options.method, body.folderId, body.name]);
@@ -110,7 +118,7 @@ function cardButtons(name, manage) {
   return children(card).filter(node => node.type === "button");
 }
 assert.deepEqual(cardButtons(existing.name, false), [], "Uploader cannot delete a completed video");
-assert.deepEqual(cardButtons(fresh.name, true), [], "Admin cannot delete a video in use");
+assert.deepEqual(cardButtons(fresh.name, true).map(text), ["Used in"], "An in-use video offers usage instead of deletion");
 assert.deepEqual(cardButtons(incomplete.name, true).map(text), ["Remove upload"]);
 assert.deepEqual(cardButtons(incomplete.name, false).map(text), ["Discard upload"]);
 const [deleteVideo] = cardButtons(existing.name, true);
@@ -129,3 +137,28 @@ assert.equal(confirmations.length, 2);
 assert.deepEqual(requests.slice(previousRequests), [["/api/content-media/existing", "DELETE"]]);
 assert.deepEqual(removed, [existing.id]);
 console.log("PASS Delete video is available for completed unused videos and requires confirmation");
+
+const folderUpdates = [];
+const managedFolder = () => render({
+  manage: true,
+  folder: namedFolder.id,
+  data: { assets: [], folders: [{ ...namedFolder, name: currentFolderName }], maxBytes: 100, chunkBytes: 20 },
+  onFolderCreated: updated => folderUpdates.push(updated),
+});
+const renameButton = () => managedFolder().find(node => node.type === "button" && text(node) === "Rename folder").props;
+const nameInput = () => managedFolder().find(node => node.type === "input" && node.props.maxLength === 80).props;
+const submitRename = () => managedFolder().find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+renameButton().onClick();
+assert.equal(renameButton().disabled, true);
+nameInput().onChange({ target: { value: "Campaign videos" } });
+currentFolderName = "Another admin's name";
+submitRename();
+await new Promise(setImmediate);
+assert.ok(managedFolder().some(node => node.props.role === "alert" && text(node).includes("The folder changed.")));
+assert.equal(nameInput().value, "Campaign videos", "A rename conflict preserves the typed name");
+assert.equal(folderUpdates.at(-1).name, "Another admin's name");
+submitRename();
+await new Promise(setImmediate);
+assert.equal(currentFolderName, "Campaign videos", "The next save uses the latest folder name");
+assert.equal(managedFolder().some(node => node.type === "form"), false);
+console.log("PASS Folder rename conflicts keep the draft and allow an explicit retry");

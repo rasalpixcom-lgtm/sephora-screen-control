@@ -49,6 +49,7 @@ export function workspaceGrantsSql(role: "current_user" | "r.oid" | "runtime_rol
     AND has_table_privilege(${role}, 'public.content_request_cms_targets', 'DELETE')
     AND has_table_privilege(${role}, 'public.content_media_folders', 'SELECT')
     AND has_table_privilege(${role}, 'public.content_media_folders', 'INSERT')
+    AND has_column_privilege(${role}, 'public.content_media_folders', 'name', 'UPDATE')
     AND has_table_privilege(${role}, 'public.content_media_folder_entries', 'SELECT')
     AND has_table_privilege(${role}, 'public.content_media_folder_entries', 'INSERT')`;
 }

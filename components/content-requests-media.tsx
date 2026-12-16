@@ -3,20 +3,21 @@
 import { useEffect, useRef, useState } from "react";
 import { Archive, Download, Film, FolderPlus, Trash2, Upload, X } from "lucide-react";
 import { clientFetch } from "@/lib/client-fetch";
-import type { ContentAsset, ContentMediaFolder } from "@/lib/content-requests";
+import { formatContentStorage, type ContentAsset, type ContentMediaFolder, type ContentStorageUsage, type ContentVideoReference } from "@/lib/content-requests";
 import { contentUploadKey } from "@/lib/content-upload-key";
 
 type LibraryAsset = ContentAsset & { inUse?: boolean; resumable?: boolean; canArchive?: boolean };
 type MediaNotice = { message: string; destination?: { folder: ContentMediaFolder; filename: string } };
-export type ContentMediaData = { assets: LibraryAsset[]; folders: ContentMediaFolder[]; maxBytes: number; chunkBytes: number; archiveConfigured?: boolean };
+export type ContentMediaData = { assets: LibraryAsset[]; folders: ContentMediaFolder[]; maxBytes: number; chunkBytes: number; archiveConfigured?: boolean; storage?: ContentStorageUsage };
 export const videoSize = (width: number | null, height: number | null) => width && height ? `${width} × ${height}` : "Size unknown";
 export const fileSize = (bytes: number) => bytes >= 1024 * 1024 * 1024 ? `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact = false, disabled = false, loading = false, manage = false, onBusyChange, folder = "", onFolderChange, onFolderCreated }: {
+export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact = false, disabled = false, loading = false, manage = false, onBusyChange, folder = "", onFolderChange, onFolderCreated, onOpenRequest }: {
   data: ContentMediaData; onAsset: (asset: LibraryAsset) => void;
   onDiscard?: (assetId: string) => void;
   compact?: boolean; disabled?: boolean; loading?: boolean; manage?: boolean; onBusyChange?: (value: boolean) => void;
   folder?: string; onFolderChange?: (folderId: string) => void; onFolderCreated?: (folder: ContentMediaFolder) => void;
+  onOpenRequest?: (id: string) => Promise<void>;
 }) {
   const [active, setActive] = useState<{ name: string; received: number | null; size: number } | null>(null);
   const [error, setError] = useState("");
@@ -24,11 +25,15 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
   const [search, setSearch] = useState("");
   const [folderName, setFolderName] = useState("");
   const [addingFolder, setAddingFolder] = useState(false);
+  const [renamingFolder, setRenamingFolder] = useState<ContentMediaFolder | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [operation, setOperation] = useState<{ id: string; kind: "archive" | "discard" } | null>(null);
   const controller = useRef<AbortController | null>(null);
+  const usageRequest = useRef<AbortController | null>(null);
+  const [usage, setUsage] = useState<{ id: string; references?: ContentVideoReference[]; error?: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => () => usageRequest.current?.abort(), []);
 
   const blocked = disabled || Boolean(active || operation) || creatingFolder;
   const selectedFolder = data.folders.find(item => item.id === folder);
@@ -37,14 +42,37 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
     if (!onFolderCreated || blocked || !folderName.trim()) return;
     setCreatingFolder(true); onBusyChange?.(true); setError(""); setNotices([]);
     try {
-      const response = await clientFetch("/api/content-media/folders", { method: "POST",
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: folderName }) });
+      const response = await clientFetch("/api/content-media/folders", { method: renamingFolder ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: folderName,
+          ...(renamingFolder && { id: renamingFolder.id, expectedName: renamingFolder.name }) }) });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Could not create this folder.");
+      if (!response.ok) {
+        if (response.status === 409 && renamingFolder && result.folder?.id === renamingFolder.id) {
+          setRenamingFolder(result.folder);
+          onFolderCreated(result.folder);
+        }
+        throw new Error(result.error || "Could not save this folder.");
+      }
       onFolderCreated(result.folder);
-      setFolderName(""); setAddingFolder(false);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not create this folder."); }
+      setFolderName(""); setAddingFolder(false); setRenamingFolder(null);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not save this folder."); }
     finally { setCreatingFolder(false); onBusyChange?.(false); }
+  }
+
+  async function showUsage(id: string) {
+    usageRequest.current?.abort();
+    if (usage?.id === id) { setUsage(null); return; }
+    const request = new AbortController();
+    usageRequest.current = request;
+    setUsage({ id });
+    try {
+      const response = await clientFetch(`/api/content-media/${encodeURIComponent(id)}?usage=1`, { signal: request.signal });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not load video usage.");
+      if (!request.signal.aborted) setUsage({ id, references: data.references });
+    } catch (cause) {
+      if (!request.signal.aborted) setUsage({ id, error: cause instanceof Error ? cause.message : "Could not load video usage." });
+    }
   }
 
   async function upload(files: File[]) {
@@ -129,7 +157,7 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
     <input ref={input} type="file" accept="video/mp4,.mp4" multiple disabled={blocked || !data.maxBytes} onChange={event => void upload(Array.from(event.target.files || []))}/>
   </label>;
   const newFolderControl = onFolderChange && onFolderCreated && <button type="button" className="adm-secondary-btn" disabled={blocked}
-    aria-expanded={addingFolder} onClick={() => setAddingFolder(value => !value)}><FolderPlus size={16}/>New folder</button>;
+    aria-expanded={addingFolder && !renamingFolder} onClick={() => { setAddingFolder(!addingFolder || Boolean(renamingFolder)); setRenamingFolder(null); setFolderName(""); }}><FolderPlus size={16}/>New folder</button>;
 
   return <section className={`cr-media${compact ? " cr-media-compact" : ""}`} aria-label="Media library">
     <div className="cr-toolbar"><div><h2>{compact ? "Upload videos" : "Media library"}</h2>{manage
@@ -137,20 +165,28 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
       : <p>{selectedFolder ? `Upload to ${selectedFolder.name} · ` : ""}MP4 videos · up to {fileSize(data.maxBytes)} each</p>}</div>
       {compact && uploadControl}
     </div>
+    {!compact && data.storage && <div className="cr-upload-progress" aria-label="Active video storage">
+      <div><strong>Active video storage</strong><span>{formatContentStorage(data.storage.usedBytes)} of {formatContentStorage(data.storage.limitBytes)} used · {formatContentStorage(Math.max(0, data.storage.limitBytes - data.storage.usedBytes))} left</span></div>
+      <progress aria-label="Video storage used" max={data.storage.limitBytes} value={Math.min(data.storage.usedBytes, data.storage.limitBytes)}/>
+    </div>}
     {!compact && <div className="cr-media-toolbar">
-      {onFolderChange && <label className="cr-media-folder">Video folder<select value={folder} disabled={blocked} onChange={event => onFolderChange(event.target.value)}>
+      {onFolderChange && <label className="cr-media-folder">Video folder<select value={folder} disabled={blocked || Boolean(renamingFolder)} onChange={event => onFolderChange(event.target.value)}>
         <option value="">All folders</option><option value="unfiled">Unfiled</option>
         {data.folders.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></label>}
       <label className="cr-media-search">Search videos<input type="search" value={search} maxLength={200} placeholder="Search by file name" onChange={event => setSearch(event.target.value)}/></label>
       {(newFolderControl || uploadControl) && <div className="cr-actions cr-media-toolbar-actions">
         {newFolderControl}
+        {manage && selectedFolder && <button type="button" className="adm-secondary-btn" disabled={blocked || Boolean(renamingFolder)} onClick={() => {
+          setRenamingFolder(selectedFolder); setFolderName(selectedFolder.name); setAddingFolder(true); setError("");
+        }}>Rename folder</button>}
         {uploadControl}
       </div>}
     </div>}
     {!compact && addingFolder && <form className="cr-folder-form" onSubmit={event => { event.preventDefault(); void addFolder(); }}>
       <label>Folder name<input value={folderName} disabled={blocked} maxLength={80} required onChange={event => setFolderName(event.target.value)}/></label>
-      <button type="submit" className="adm-primary-btn" disabled={blocked || !folderName.trim()}>{creatingFolder ? "Creating…" : "Create folder"}</button>
+      <button type="submit" className="adm-primary-btn" disabled={blocked || !folderName.trim()}>{creatingFolder ? "Saving…" : renamingFolder ? "Save name" : "Create folder"}</button>
+      {renamingFolder && <button type="button" className="adm-secondary-btn" disabled={blocked} onClick={() => { setAddingFolder(false); setRenamingFolder(null); setFolderName(""); setError(""); }}>Cancel</button>}
     </form>}
     {active && <div className="cr-upload-progress" role="status" aria-live="polite"><div><strong>{active.name}</strong><span>{active.received === null ? "Checking file…" : `${fileSize(active.received)} / ${fileSize(active.size)}`}</span><button type="button" className="adm-icon-btn" aria-label="Pause upload" onClick={() => controller.current?.abort()}><X size={16}/></button></div><progress max={active.size} value={active.received ?? undefined}/></div>}
     {error && <div className="cr-message cr-error" role="alert">{error}</div>}
@@ -165,10 +201,19 @@ export default function ContentRequestsMedia({ data, onAsset, onDiscard, compact
       <div><h3>{asset.name}</h3><p>{videoSize(asset.width, asset.height)} · {fileSize(asset.size)}</p>
         <span className="cr-status" data-status={asset.status}>{asset.archiveState === "archived" ? "Archived" : asset.archiveState === "copied" ? "Archive cleanup pending" : asset.status === "ready" ? "Ready" : asset.status === "uploading" ? "Upload incomplete" : "Rejected"}</span>
         {manage && asset.inUse && <p className="cr-hint">Attached to a request or CMS update.</p>}
+        {manage && usage?.id === asset.id && <div aria-live="polite">
+          {usage.error ? <p className="cr-error-text">{usage.error}</p> : !usage.references ? <p>Loading usage…</p> : usage.references.length ? <ul>
+            {usage.references.map(ref => <li key={`${ref.kind}-${ref.id}`}>
+              {ref.kind === "update" ? <a href={`/admin/cms-support?id=${encodeURIComponent(ref.id)}`}>CMS update · {ref.name || "Untitled update"}</a>
+                : onOpenRequest ? <button type="button" className="adm-secondary-btn" disabled={blocked} onClick={() => void onOpenRequest(ref.id)}>{ref.name || "Untitled request"}</button> : ref.name || "Untitled request"}
+            </li>)}
+          </ul> : <p>No submitted requests or CMS updates use this video.</p>}
+        </div>}
         {asset.error && <p className="cr-error-text">{asset.error}</p>}
         {!manage && asset.status === "uploading" && <p className="cr-hint">{asset.resumable ? "Choose the same file to resume its upload." : "Discard this older upload and choose the original file to restart."}</p>}
       </div>
       <div className="cr-actions">
+        {manage && asset.inUse && <button className="adm-secondary-btn" type="button" aria-expanded={usage?.id === asset.id} onClick={() => void showUsage(asset.id)}>Used in</button>}
         {asset.status === "ready" && <><a className="adm-secondary-btn" target="_blank" rel="noopener noreferrer" href={`/api/content-media/${encodeURIComponent(asset.id)}`}>Preview</a><a className="adm-secondary-btn" download href={`/api/content-media/${encodeURIComponent(asset.id)}?download=1`}><Download size={15}/>Download</a></>}
         {manage && asset.canArchive && <button type="button" className="adm-secondary-btn" disabled={Boolean(disabled || active || operation)} onClick={() => void archive(asset)}>
           <Archive size={15}/>{operation?.id === asset.id && operation.kind === "archive" ? "Archiving…" : asset.archiveState === "copied" ? "Finish archiving" : "Archive video"}

@@ -139,7 +139,7 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     table("PPM inspection", [
       ["Overall status", ppm.overallStatus || ""], ["PPM date", day(ppm.ppmDate || "")], ["Next PPM date", day(ppm.nextPpmDate || "")], ["Client / project", ppm.clientProject || ""],
       ...ppmChecks.map(([key, label]): [string, string] => [label, ppm[key] || "Not checked"]),
-      ["Defects / findings", ppm.findings || ""], ["Corrective action", ppm.correctiveAction || ""],
+      ["Repair owner", ppm.repairOwner || ""], ["Defects / findings", ppm.findings || ""], ["Corrective action", ppm.correctiveAction || ""],
     ]);
     table("Location details", [["Location", report.location], ["Region", report.region], ["Country", report.country], ...locationDetailFields.map(([key, label]): [string, string] => [label, report.locationDetails[key] || ""])]);
     if (!report.screenPhotos.length) table("Screen photos", [["Photos", "No screen photos added."]]);
