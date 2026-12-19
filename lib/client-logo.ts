@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { readObject, RequestError } from "./request";
+import { parseUtf8FormData, readObject, RequestError } from "./request";
 
 export const clientLogoLimit = 2 * 1024 * 1024;
 export const validLogoVersion = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
@@ -31,7 +31,7 @@ export async function readClientLogoMutation(request: Request, branding = false)
     }
   } finally {reader.releaseLock();}
   let form:FormData;
-  try {form=await new Response(Buffer.concat(chunks),{headers:{"Content-Type":request.headers.get("content-type")!}}).formData();}
+  try {form=await parseUtf8FormData(Buffer.concat(chunks),request.headers.get("content-type")!);}
   catch {throw new RequestError("Invalid logo upload.");}
   const allowedFields = branding ? ["metadata", "logo", "background"] : ["metadata", "logo"];
   if (Array.from(form.keys()).some(key => !allowedFields.includes(key))) throw new RequestError("Unexpected upload field. Reload the page and choose the images again.");

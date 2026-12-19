@@ -317,6 +317,10 @@ try {
   const foreignFolder = await bodyAt(renameFolder(secondaryAdmin, benefitFolder.id, "Changed folder", benefitFolder.name), 409, "folder rename remains scoped to its client");
   assert.equal(foreignFolder.folder, undefined);
   await bodyAt(renameFolder(primaryAdmin, otherFolder.id, "BENEFIT", otherFolder.name), 409, "folder rename rejects duplicates");
+  for (const expectedName of ["Invalid\0name", "Invalid\uD800name", "Invalid\uDC00name"]) {
+    await bodyAt(renameFolder(primaryAdmin, otherFolder.id, "Changed folder", expectedName), 400, "folder rename rejects malformed original names");
+  }
+  assert.equal((await pool.query("SELECT name FROM content_media_folders WHERE client_id=$1 AND id=$2",[primaryId,otherFolder.id])).rows[0].name,otherFolder.name);
   const { folder: renamedFolder } = await bodyAt(renameFolder(primaryAdmin, otherFolder.id, "Renamed campaign", otherFolder.name), 200, "rename an existing folder");
   assert.equal(renamedFolder.id, otherFolder.id);
   const renameConflict = await bodyAt(renameFolder(primaryAdmin, otherFolder.id, otherFolder.name, otherFolder.name), 409, "folder rename rejects stale changes");
@@ -645,8 +649,8 @@ try {
 
   const id = randomUUID();
   const content = {
-    id, campaignName: "Holiday fixture", playbackStart: "2026-12-09", playbackEnd: "2026-12-12",
-    mode: "replace", notes: "Schedule the supplied videos.",
+    id, campaignName: "Holiday fixture 📺", playbackStart: "2026-12-09", playbackEnd: "2026-12-12",
+    mode: "replace", notes: "Schedule the supplied videos 📺.",
     targets: [{ screenId: landscape, assetId: landscapeVideo }, { screenId: portrait, assetId: portraitVideo }, { screenId: wide, assetId: null }],
   };
   const write = (session, body, status, label) => bodyAt(request(route, { session, body }), status, label);
@@ -675,11 +679,24 @@ try {
     targets: [{ screenId: secondaryScreen, assetId: otherVideo }] }, 200, "submit an independent secondary request");
 
   const firstSave = { ...content, action: "save" };
+  for (const malformedText of ["Invalid\0text", "Invalid\uD800text", "Invalid\uDC00text"]) {
+    await write(uploader, { ...firstSave, campaignName: malformedText }, 400, "reject malformed text in a campaign name");
+    await write(uploader, { ...firstSave, notes: malformedText }, 400, "reject malformed text in client instructions");
+  }
+  await bodyAt(request(`${route}?id=${id}`, { session: uploader }), 404, "malformed requests are not saved");
   const [{ request: draft }, { request: draftRetry }] = await Promise.all([
     write(uploader, firstSave, 200, "save an incomplete draft"),
     write(uploader, firstSave, 200, "retry the initial draft save without a response version"),
   ]);
   assert.deepEqual(draftRetry, draft, "the retry keeps the original version and timestamps");
+  assert.equal(draft.campaignName, content.campaignName, "valid supplementary Unicode is preserved in campaign names");
+  assert.equal(draft.notes, content.notes, "valid supplementary Unicode is preserved in instructions");
+  for (const malformedText of ["Invalid\uD800text", "Invalid\uDC00text"]) {
+    await write(uploader, { ...firstSave, version: draft.version, campaignName: malformedText }, 400, "reject malformed text in an edited campaign name");
+    await write(uploader, { ...firstSave, version: draft.version, notes: malformedText }, 400, "reject malformed text in edited instructions");
+  }
+  const { request: preservedDraftText } = await bodyAt(request(`${route}?id=${id}`, { session: uploader }), 200, "reload the valid draft after rejected edits");
+  assert.deepEqual(preservedDraftText, draft, "rejected text edits preserve the stored draft");
   await write(uploader, { ...firstSave, notes: "A changed form without a version." }, 409, "an unversioned retry cannot edit the saved draft");
   await write(uploader, { ...firstSave, version: randomUUID() }, 409, "an explicit stale version still fails");
   await write(multiUploader, firstSave, 404, "an identical retry by another uploader remains private");
@@ -694,6 +711,7 @@ try {
   const adminDrafts = await bodyAt(request(route, { session: primaryAdmin }), 200, "Admin sees submitted work only");
   assert.ok(!adminDrafts.requests.some(request => request.id === id));
   const submit = { ...content, action: "submit", version: draft.version };
+  await write(uploader, { ...submit, playbackEnd: "" }, 400, "client Content Requests still require a playback end date on submission");
   const skipped = await write(uploader, submit, 409, "unconfirmed incomplete submission fails");
   assert.match(skipped.error, /matching video|confirmed size/);
   const ownDrafts = await bodyAt(request(route, { session: uploader }), 200, "read the still-unsubmitted draft");
@@ -758,10 +776,14 @@ try {
   assert.deepEqual(first.request.targets.map(target => [target.screen.id, Boolean(target.cmsId)]), [
     [landscape, true], [portrait, true], [wide, false],
   ]);
+  const linkedHistoryPath = cmsId => `${cms}?id=${encodeURIComponent(cmsId)}&history=1`;
+  const linkedHistory = (cmsId, label) => bodyAt(request(linkedHistoryPath(cmsId), { session: primaryAdmin }), 200, label);
   const now = new Date().toISOString();
   for (const [screenId, asset, playback] of [[landscape, landscapeVideo, "Verified"], [portrait, portraitVideo, "Not verified"]]) {
     const target = first.request.targets.find(row => row.screen.id === screenId);
     const { record } = await bodyAt(request(`${cms}?id=${target.cmsId}`, { session: primaryAdmin }), 200, "open linked CMS draft");
+    assert.deepEqual(await linkedHistory(target.cmsId, "read history of a new linked CMS draft"), { entries: [], nextCursor: null });
+    assert.equal(record.payload.resizedBy, "Administrator", "the new CMS draft records the preparing administrator's display name");
     assert.equal(record.payload.contentAssetId, asset);
     assert.equal(record.payload.requestNotes, content.notes);
     assert.equal(record.payload.remarks, "");
@@ -774,6 +796,15 @@ try {
     }), 200, "record scheduling/playback through CMS Support");
     assert.equal(updated.record.payload.contentAssetId, asset, "editing keeps the original uploaded video linked");
     assert.equal(updated.record.payload.requestNotes, content.notes, "editing cannot replace the owner's instructions");
+    const history = await linkedHistory(record.id, "read linked campaign details changed through CMS Support");
+    assert.equal(history.entries.length, 1);
+    assert.equal(history.nextCursor, null);
+    assert.equal(history.entries[0].changedBy, adminEmail);
+    assert.equal(history.entries[0].changedAt, updated.record.updatedAt);
+    assert.deepEqual(history.entries[0].changes, [
+      { field: "scheduledAt", previous: "", revised: now },
+      ...(screenId === landscape ? [{ field: "remarks", previous: "", revised: "Staff confirmed the rotation slot." }] : []),
+    ], "linked CMS history only records saved campaign details, not playback results or an ignored request-notes edit");
   }
   const { requests: [progress] } = await bodyAt(request(route, { session: uploader }), 200, "uploader sees CMS progress");
   assert.equal(progress.id, id);
@@ -783,16 +814,21 @@ try {
   ]);
   console.log("PASS ready targets create two CMS drafts once and client progress follows CMS updates");
 
+  await write(primaryAdmin, { action: "review", id, version: progress.version,
+    status: "changes_requested", reviewNote: "Invalid\uD800review" }, 400, "reject malformed text in a review note");
   const { request: correction } = await write(primaryAdmin, { action: "review", id, version: progress.version,
     status: "changes_requested", reviewNote: "Please add a 1200 × 600 version for the wide screen." }, 200, "request the third size");
   const { id: wideVideo } = await uploadVideo(uploader, "wide.mp4", { width: 1200, height: 600 });
+  const landscapeCmsId = first.request.targets.find(target => target.screen.id === landscape).cmsId;
   const portraitCmsId = first.request.targets.find(target => target.screen.id === portrait).cmsId;
   await pool.query(`UPDATE cms_updates SET payload=(payload - 'requestNotes') || jsonb_build_object('remarks', $1::text)
     WHERE client_id=$2 AND id=$3`, [content.notes, primaryId, portraitCmsId]);
-  const revised = { ...content, notes: "Use the evening rotation.\nContact the store before playback.",
+  const landscapeHistoryBefore = await linkedHistory(landscapeCmsId, "read landscape CMS history before a private correction");
+  const portraitHistoryBefore = await linkedHistory(portraitCmsId, "read legacy portrait CMS history before a private correction");
+  const revised = { ...content, notes: "Use the evening rotation.\nContact the store before playback 📺.",
     targets: [...content.targets.slice(0, 2), { screenId: wide, assetId: wideVideo }] };
   const { request: revisedDraft } = await write(uploader, { ...revised, action: "save", version: correction.version }, 200, "save revised notes without resubmitting");
-  assert.equal(revisedDraft.correctionDraft.notes, revised.notes);
+  assert.equal(revisedDraft.correctionDraft.notes, revised.notes, "valid supplementary Unicode and line breaks are preserved in corrections");
   assert.deepEqual(revisedDraft.correctionDraft.targets, revised.targets);
   assert.equal(revisedDraft.updatedAt, correction.updatedAt, "private work does not change the published timestamp");
   assert.deepEqual(revisedDraft.targets, correction.targets, "private work preserves published screen progress");
@@ -816,10 +852,27 @@ try {
   const { record: waitingForNotes } = await bodyAt(request(`${cms}?id=${portraitCmsId}`, { session: primaryAdmin }), 200, "keep existing notes while the client is editing");
   assert.equal(waitingForNotes.payload.remarks, content.notes);
   assert.equal(waitingForNotes.payload.requestNotes, undefined);
+  assert.deepEqual(await linkedHistory(landscapeCmsId, "keep the private correction out of landscape CMS history"), landscapeHistoryBefore);
+  assert.deepEqual(await linkedHistory(portraitCmsId, "keep the private correction out of portrait CMS history"), portraitHistoryBefore);
   const { request: corrected } = await submitReviewed(uploader, { ...revised, version: revisedDraft.version }, 200, "resubmit with all three sizes");
   assert.equal(corrected.correctionDraft, undefined);
   assert.equal(corrected.notes, revised.notes);
   assert.deepEqual(corrected.targets.map(target => target.match), ["ready", "ready", "ready"]);
+  const landscapeResubmissionHistory = await linkedHistory(landscapeCmsId, "read newly published landscape request-note change");
+  assert.equal(landscapeResubmissionHistory.entries[0].changedBy, uploaderInput.email);
+  assert.deepEqual(landscapeResubmissionHistory.entries[0].changes, [
+    { field: "requestNotes", previous: content.notes, revised: revised.notes },
+  ]);
+  assert.deepEqual(landscapeResubmissionHistory.entries.slice(1), landscapeHistoryBefore.entries);
+  const portraitResubmissionHistory = await linkedHistory(portraitCmsId, "read newly published legacy portrait request-note change");
+  assert.equal(portraitResubmissionHistory.entries[0].changedBy, uploaderInput.email);
+  assert.deepEqual(portraitResubmissionHistory.entries[0].changes, [
+    { field: "remarks", previous: content.notes, revised: "" },
+    { field: "requestNotes", previous: "", revised: revised.notes },
+  ]);
+  assert.deepEqual(portraitResubmissionHistory.entries.slice(1), portraitHistoryBefore.entries);
+  await bodyAt(request(linkedHistoryPath(landscapeCmsId), { session: uploader }), 403, "client uploader cannot read internal linked CMS history");
+  await bodyAt(request(linkedHistoryPath(landscapeCmsId), { session: secondaryAdmin }), 404, "a different client workspace cannot read linked CMS history");
   const third = await write(primaryAdmin, { action: "cms", id, version: corrected.version }, 200, "create the final linked CMS draft");
   assert.equal(third.cmsIds.length, 3);
   assert.ok(first.cmsIds.every(existingId => third.cmsIds.includes(existingId)));
@@ -827,8 +880,14 @@ try {
     const { record } = await bodyAt(request(`${cms}?id=${target.cmsId}`, { session: primaryAdmin }), 200, "read submitted instructions in every CMS draft");
     assert.equal(record.payload.requestNotes, revised.notes);
     assert.equal(record.payload.remarks, target.screen.id === landscape ? "Staff confirmed the rotation slot." : "");
+    if (target.screen.id === wide) {
+      assert.deepEqual(await linkedHistory(record.id, "new wide-screen linked CMS draft has its own empty change history"), { entries: [], nextCursor: null });
+    }
   }
+  assert.deepEqual(await linkedHistory(landscapeCmsId, "conversion preserves the landscape CMS change history"), landscapeResubmissionHistory);
+  assert.deepEqual(await linkedHistory(portraitCmsId, "conversion preserves the portrait CMS change history"), portraitResubmissionHistory);
   console.log("PASS resubmission syncs instructions across existing and new drafts while preserving staff remarks");
+  console.log("PASS linked CMS history records only published detail changes with the correct actor and remains private to its workspace administrators");
 
   const animationTables = await createInventory(primaryAdmin, "Animation Tables", Array.from({ length: 47 }, (_, index) =>
     `Animation Table ${String(index + 1).padStart(2, "0")} 1920×1080`));
@@ -858,17 +917,26 @@ try {
     action: "update", id: sharedDraft.id, version: sharedDraft.version,
     payload: { ...sharedDraft.payload, playbackStart: "2026-12-10" },
   } }), 409, "keep linked playback dates consistent with the request");
+  await bodyAt(request(cms, { session: primaryAdmin, body: {
+    action: "update", id: sharedDraft.id, version: sharedDraft.version,
+    payload: { ...sharedDraft.payload, playbackEnd: "" },
+  } }), 409, "the optional CMS end date cannot remove the end date specified by a linked client request");
 
   const verifiedScreen = animationTables.screens[0];
   const playbackResult = { scheduling: "Scheduled", playback: "Verified", checkedAt: now, remarks: "Playback confirmed" };
   const { record: recorded } = await bodyAt(request(cms, { session: primaryAdmin, body: {
     action: "update", id: sharedDraft.id, version: sharedDraft.version,
     payload: {
-      ...sharedDraft.payload, scheduledAt: now, internalNotes: `${sharedDraft.payload.internalNotes} Staff confirmed the first screen.`,
+      ...sharedDraft.payload, scheduledAt: now, resizedBy: "CMS Support Engineer", internalNotes: `${sharedDraft.payload.internalNotes} Staff confirmed the first screen.`,
       screens: sharedDraft.payload.screens.map(screen =>
-        screen.screenId === verifiedScreen ? { ...screen, ...playbackResult } : screen),
+        screen.screenId === verifiedScreen ? { ...screen, ...playbackResult, playbackEndOverride: "2090-01-03" } : screen),
     },
   } }), 200, "record playback for one screen in the shared draft");
+  const { request: adjustedBatch } = await bodyAt(request(`${route}?id=${batch.id}`, { session: uploader }), 200,
+    "show the extended CMS screen date on the client's original request");
+  assert.equal(adjustedBatch.playbackEnd, batch.playbackEnd);
+  assert.deepEqual(adjustedBatch.targets.slice(0, 2).map(target => [target.cmsPlaybackEnd, target.cmsPlaybackEndOverridden, target.progress]),
+    [["2090-01-03", true, "verified"], [batch.playbackEnd, false, "pending"]]);
   const { reportId } = await bodyAt(request(cms, { session: primaryAdmin, body: {
     action: "finalize", id: recorded.id, version: recorded.version,
   } }), 200, "finalize a snapshot of the shared draft");
@@ -928,10 +996,15 @@ try {
   assert.deepEqual(appended.cmsIds, [sharedCmsId]);
   assert.deepEqual(repeatedAppend.cmsIds, [sharedCmsId]);
   assert.ok(appended.request.targets.every(target => target.cmsId === sharedCmsId));
+  assert.equal(appended.request.targets[0].cmsPlaybackEnd, "2090-01-03", "appending preserves the existing extended screen date");
+  assert.equal(appended.request.targets.find(target => target.screen.id === lateScreen).cmsPlaybackEnd, batch.playbackEnd,
+    "newly appended rows inherit the original campaign date");
+  assert.equal(appended.request.targets.find(target => target.screen.id === lateScreen).cmsPlaybackEndOverridden, false);
   const { record: expanded } = await bodyAt(request(sharedCmsPath, { session: primaryAdmin }), 200, "open the expanded shared draft");
   assert.deepEqual(expanded.payload.screens.map(screen => screen.screenId), animationTables.screens);
   assert.deepEqual([...expanded.linkedScreenIds].sort(), [...animationTables.screens].sort());
   assert.deepEqual(expanded.payload.screens[0], recorded.payload.screens[0], "adding a screen preserves previously recorded results");
+  assert.equal(expanded.payload.resizedBy, "CMS Support Engineer", "automatic screen expansion preserves the saved preparer");
   assert.equal(expanded.payload.internalNotes, recorded.payload.internalNotes, "adding a screen preserves staff notes");
   assert.deepEqual(expanded.reports.map(item => item.id), [reportId]);
 
@@ -981,6 +1054,28 @@ try {
   assert.equal(allDraft.payload.contentAssetId, landscapeVideo);
   assert.deepEqual(allDraft.payload.screens.map(row => row.screenId), animationTables.screens);
   console.log("PASS all 47 screens can share one folder video and one CMS draft in a single submission");
+
+  const oldPreparation = {
+    ...batch, id: randomUUID(), campaignName: "Legacy preparation fixture",
+    targets: [{ screenId: verifiedScreen, assetId: landscapeVideo }, { screenId: lateScreen, assetId: null }],
+  };
+  const { request: oldPreparationSubmitted } = await write(uploader, { ...oldPreparation, action: "submit",
+    incompleteAcknowledgement: await incompleteAcknowledgement(oldPreparation) }, 200, "submit a request with one pending screen");
+  const oldPreparationConverted = await write(primaryAdmin, { id: oldPreparation.id, version: oldPreparationSubmitted.version, action: "cms" }, 200,
+    "create the original draft before simulating an older record");
+  const [oldPreparationCmsId] = oldPreparationConverted.cmsIds;
+  await pool.query("UPDATE cms_updates SET payload=jsonb_set(payload,'{resizedBy}',to_jsonb(''::text)) WHERE client_id=$1 AND id=$2", [primaryId, oldPreparationCmsId]);
+  const { request: oldPreparationCorrection } = await write(primaryAdmin, { id: oldPreparation.id, action: "review", status: "changes_requested",
+    version: oldPreparationConverted.request.version, reviewNote: "Assign the second screen." }, 200, "request the missing screen assignment");
+  const { request: oldPreparationCorrected } = await submitReviewed(uploader, { ...oldPreparation, version: oldPreparationCorrection.version,
+    targets: oldPreparation.targets.map(target => ({ ...target, assetId: landscapeVideo })) }, 200, "assign the second screen");
+  const oldPreparationExpanded = await write(primaryAdmin, { id: oldPreparation.id, version: oldPreparationCorrected.version, action: "cms" }, 200,
+    "extend a legacy CMS draft without a recorded preparer");
+  assert.deepEqual(oldPreparationExpanded.cmsIds, [oldPreparationCmsId]);
+  const { record: oldPreparationRecord } = await bodyAt(request(`${cms}?id=${oldPreparationCmsId}`, { session: primaryAdmin }), 200, "read the extended legacy CMS draft");
+  assert.equal(oldPreparationRecord.payload.resizedBy, "Administrator", "adding screens fills the missing legacy preparer with the authenticated administrator");
+  assert.equal(oldPreparationRecord.payload.screens.length, 2);
+  console.log("PASS generated CMS drafts record the preparer and subsequent expansions preserve or populate it");
 
   // Simulate a legacy update saved when linked dates could still be changed.
   const legacyVersion = randomUUID();
@@ -1052,6 +1147,15 @@ try {
   await write(uploader, handover, 403, "uploader cannot transfer a request");
   await write(primaryAdmin, { ...handover, assigneeId: secondaryAccount.users.find(user => user.email === secondaryEmail).id }, 409,
     "cannot transfer a request to an uploader for a different client");
+  const reassignmentSnapshot = async () => ({
+    request: (await pool.query("SELECT to_jsonb(t) AS row FROM content_requests t WHERE client_id=$1 AND id=$2", [primaryId, batch.id])).rows[0].row,
+    audit: (await pool.query("SELECT count(*)::int AS total FROM activity_log WHERE client_id=$1 AND entity_id=$2", [primaryId, batch.id])).rows[0].total,
+  });
+  const beforeInvalidAssignees = await reassignmentSnapshot();
+  for (const assigneeId of ["Invalid\0id", "Invalid\uD800id", "Invalid\uDC00id"]) {
+    await write(primaryAdmin, { ...handover, assigneeId }, 400, "malformed assignee reference receives a validation error");
+  }
+  assert.deepEqual(await reassignmentSnapshot(), beforeInvalidAssignees, "malformed assignee references preserve the request and its audit history");
   const { request: transferred } = await write(primaryAdmin, handover, 200, "transfer a request awaiting correction");
   await write(primaryAdmin, handover, 409, "cannot repeat a stale transfer");
   assert.equal(transferred.status, "changes_requested");
@@ -1296,6 +1400,79 @@ try {
     try { await rollbackWriter.query("ROLLBACK"); }
     finally { rollbackWriter.release(); }
   }
+  const readHistoricalCms = async () => (await bodyAt(request(`${cms}?id=${historicalCmsId}`, { session: primaryAdmin }), 200,
+    "read the historical draft's effective screen date")).record;
+  let historicalScreenDates = await readHistoricalCms();
+  const postHistoricalOverride = async (playbackEndOverride, status = 200) => bodyAt(request(cms, { session: primaryAdmin, body: {
+    action: "update", id: historicalCmsId, version: historicalScreenDates.version,
+    payload: { ...historicalScreenDates.payload, screens: historicalScreenDates.payload.screens.map(screen => ({ ...screen, playbackEndOverride })) },
+  } }), status, "set the effective date on an expired linked campaign screen");
+  for (const end of ["2090-01-03", ""]) {
+    ({ record: historicalScreenDates } = await postHistoricalOverride(end));
+    const { request: activeScreenRequest } = await bodyAt(request(`${route}?id=${historicalRequest.id}`, { session: primaryAdmin }), 200,
+      "read the historical request with a current CMS screen date");
+    assert.equal(activeScreenRequest.playbackEnd, historicalRequest.playbackEnd);
+    assert.equal(activeScreenRequest.targets[0].cmsPlaybackEnd, end);
+    assert.equal(activeScreenRequest.targets[0].cmsPlaybackEndOverridden, true);
+    assert.equal(activeScreenRequest.targets[0].progress, "pending");
+    assert.deepEqual(activeScreenRequest.releasableCmsScreenIds, [], "an explicitly changed screen date is not an untouched draft row");
+    await write(primaryAdmin, { id: historicalRequest.id, version: activeScreenRequest.version, action: "releaseCms",
+      expectedScreenIds: [landscape], reviewNote: "Try to release a changed screen" }, 409, "release cannot discard an explicit screen date");
+    const { assets: protectedVideos } = await bodyAt(request(media, { session: primaryAdmin }), 200, "check video archive eligibility for adjusted dates");
+    assert.equal(protectedVideos.find(asset => asset.id === historicalVideo.id)?.canArchive, false);
+    await bodyAt(archive(primaryAdmin), 409, "an extended or open-ended screen blocks archiving even after the original requested date");
+  }
+  // Old application versions cannot remove a screen-specific date, create a
+  // report that omits it, or move its still-active video to the archive.
+  const screenDateRollbackWriter = await pool.connect();
+  try {
+    await screenDateRollbackWriter.query("BEGIN; SET LOCAL ROLE pixcom_sephora_runtime");
+    const rejectOldScreenDateWrite = async (sql, params, error) => {
+      await screenDateRollbackWriter.query("SAVEPOINT old_screen_date_write");
+      await assert.rejects(screenDateRollbackWriter.query(sql, params), { code: "23514", message: error });
+      await screenDateRollbackWriter.query("ROLLBACK TO SAVEPOINT old_screen_date_write");
+      await screenDateRollbackWriter.query("RELEASE SAVEPOINT old_screen_date_write");
+    };
+    await rejectOldScreenDateWrite("UPDATE cms_updates SET payload=$1 WHERE id=$2", [{ ...historicalScreenDates.payload,
+      screens: historicalScreenDates.payload.screens.map(screen => ({ ...screen, playbackEndOverride: undefined })) }, historicalCmsId],
+      "Edit individual screen playback dates in the current application.");
+    await screenDateRollbackWriter.query("SELECT set_config('pixcom.cms_request_report','validated',true)");
+    await rejectOldScreenDateWrite("INSERT INTO cms_reports (id,update_id,revision,source_version,pdf,created_by) VALUES ($1,$2,1,$3,$4,$5)",
+      [randomUUID(), historicalCmsId, historicalScreenDates.version, Buffer.from("%PDF-1.7"), "old-build@example.test"],
+      "Finalize reports with individual screen playback dates in the current application.");
+    await rejectOldScreenDateWrite("UPDATE content_media SET archive_state='copied' WHERE id=$1", [historicalVideo.id],
+      "Videos used by current CMS screen playback cannot be archived.");
+  } finally {
+    try { await screenDateRollbackWriter.query("ROLLBACK"); }
+    finally { screenDateRollbackWriter.release(); }
+  }
+  // Model a copy checkpoint committed by an earlier build. A retry must still
+  // refuse to release the active original while a screen has an open end.
+  await pool.query("UPDATE content_media SET archive_state='copied' WHERE id=$1", [historicalVideo.id]);
+  try {
+    await bodyAt(archive(primaryAdmin), 409, "an interrupted archive cannot remove video for open-ended screen playback");
+    assert.deepEqual((await pool.query("SELECT archive_state,storage_released FROM content_media WHERE id=$1", [historicalVideo.id])).rows[0],
+      { archive_state: "copied", storage_released: false });
+    const legacyArchiveWriter = await pool.connect();
+    try {
+      await legacyArchiveWriter.query("BEGIN; SET LOCAL ROLE pixcom_sephora_runtime");
+      await assert.rejects(legacyArchiveWriter.query("UPDATE content_media SET archive_state='archived' WHERE id=$1", [historicalVideo.id]),
+        { code: "23514", message: "Videos used by current CMS screen playback cannot be archived." });
+    } finally {
+      try { await legacyArchiveWriter.query("ROLLBACK"); }
+      finally { legacyArchiveWriter.release(); }
+    }
+  } finally { await pool.query("UPDATE content_media SET archive_state=NULL WHERE id=$1", [historicalVideo.id]); }
+  ({ record: historicalScreenDates } = await postHistoricalOverride(undefined));
+  assert.equal(historicalScreenDates.payload.screens[0].playbackEndOverride, undefined);
+  await pool.query("UPDATE content_media SET archive_state='copied' WHERE id=$1", [historicalVideo.id]);
+  try {
+    await postHistoricalOverride("2090-01-03", 409);
+    await postHistoricalOverride("", 409);
+    assert.equal((await readHistoricalCms()).version, historicalScreenDates.version, "a copied asset cannot be reactivated by changing a screen's date");
+  } finally { await pool.query("UPDATE content_media SET archive_state=NULL WHERE id=$1", [historicalVideo.id]); }
+  const { assets: unblockedVideos } = await bodyAt(request(media, { session: primaryAdmin }), 200, "restore archive eligibility after reverting to the original past date");
+  assert.equal(unblockedVideos.find(asset => asset.id === historicalVideo.id)?.canArchive, true);
   const historicalWithoutCms = { ...historicalRequest, id: randomUUID(), campaignName: "Historical request without a CMS draft" };
   const { request: historicalUnlinked } = await submitReviewed(uploader, historicalWithoutCms, 200, "submit another expired request without creating a CMS draft");
   const { request: futureDraft } = await write(uploader, { ...historicalRequest, id: randomUUID(), action: "save",
@@ -1527,6 +1704,12 @@ try {
 
   const { record: historicalCms } = await bodyAt(request(`${cms}?id=${historicalCmsId}`, { session: primaryAdmin }), 200, "open the historical CMS draft");
   assert.equal(historicalCms.payload.contentAssetId, archived.id);
+  historicalScreenDates = historicalCms;
+  await postHistoricalOverride("2090-01-03", 409);
+  await postHistoricalOverride("", 409);
+  assert.deepEqual((await readHistoricalCms()).payload, historicalCms.payload, "archived asset date changes cannot reactivate playback");
+  ({ record: historicalScreenDates } = await postHistoricalOverride(undefined));
+  assert.deepEqual(historicalScreenDates.payload, historicalCms.payload, "unchanged historical dates remain editable");
   const historicalDownload = await request(historicalVideo.video + "?download=1", { session: uploader });
   assert.equal(historicalDownload.status, 200);
   assert.match(historicalDownload.headers.get("content-disposition"), /^attachment/);
@@ -1900,6 +2083,135 @@ try {
     [readyForCorrection.id, convertedReady.cmsIds[0], undefined], [replacementForCorrection.id, null, undefined], [null, null, false],
   ]);
   console.log("PASS incomplete submissions retain automatic matching and manual clears through a CMS-linked correction");
+
+  {
+    const historicalStart = new Date(Date.now() + 4 * 3600000).toISOString().slice(0, 10);
+    const historicalEnd = new Date(Date.now() + 28 * 3600000).toISOString().slice(0, 10);
+    const legacyCampaignRequest = { ...content, id: randomUUID(), campaignName: "Completed historical CMS fixture",
+      playbackStart: historicalStart, playbackEnd: historicalEnd, folderId: secondaryFolder.id,
+      targets: [{ screenId: movingId, assetId: otherVideo }] };
+    const { request: historicalSubmitted } = await submitReviewed(secondaryUploader, legacyCampaignRequest, 200,
+      "submit a request for the historical CMS regression");
+    const { cmsIds: [historicalCms] } = await write(secondaryAdmin, { id: historicalSubmitted.id, version: historicalSubmitted.version, action: "cms" }, 200,
+      "create the completed historical CMS fixture");
+    const readSecondaryCms = async id => (await bodyAt(request(`${cms}?id=${id}`, { session: secondaryAdmin }), 200, "read secondary CMS record")).record;
+    const postSecondaryCms = (body, status, label) => bodyAt(request(cms, { session: secondaryAdmin, body }), status, label);
+    const readHistoricalPayload = async id => (await pool.query("SELECT payload FROM cms_updates WHERE client_id=$1 AND id=$2", [secondaryId, id])).rows[0].payload;
+    // Simulate records already stored while the campaign cancellation feature was available.
+    async function seedHistoricalCms(id) {
+      const version = randomUUID();
+      const legacy = { reason: "Historical client instruction", cancelledAt: new Date().toISOString(), cancelledBy: "historical@example.test" };
+      const { rows } = await pool.query(`UPDATE cms_updates SET version=$1,payload=payload || jsonb_build_object('cancellation',$2::jsonb)
+        WHERE client_id=$3 AND id=$4 RETURNING payload`, [version, JSON.stringify(legacy), secondaryId, id]);
+      assert.equal(rows.length, 1);
+      return { version, payload: rows[0].payload };
+    }
+    const historicalDraft = await readSecondaryCms(historicalCms);
+    const checkedAt = new Date().toISOString();
+    const { record: verifiedBeforeHistory } = await postSecondaryCms({ action: "update", id: historicalCms, version: historicalDraft.version,
+      payload: { ...historicalDraft.payload, scheduledAt: checkedAt,
+        screens: historicalDraft.payload.screens.map(screen => ({ ...screen, network: "Online", scheduling: "Scheduled", playback: "Verified", checkedAt })) } }, 200,
+      "record completed playback before preserving the historical fixture");
+    const { reportId: originalHistoricalReport } = await postSecondaryCms({ action: "finalize", id: historicalCms, version: verifiedBeforeHistory.version }, 200,
+      "finalize the original campaign report");
+    const { request: completedBeforeHistory } = await bodyAt(request(`${route}?id=${legacyCampaignRequest.id}`, { session: secondaryAdmin }), 200,
+      "read completed request");
+    assert.equal(completedBeforeHistory.status, "complete");
+    await write(secondaryAdmin, { action: "shareReport", id: legacyCampaignRequest.id,
+      version: completedBeforeHistory.version, reportId: originalHistoricalReport }, 200, "share original confirmed report");
+    const historicalReportPath = reportId => `${route}?id=${legacyCampaignRequest.id}&reportId=${reportId}`;
+    const originalHistoricalPdf = Buffer.from(await (await request(historicalReportPath(originalHistoricalReport), { session: secondaryUploader })).arrayBuffer());
+    assert.equal(originalHistoricalPdf.subarray(0, 4).toString(), "%PDF");
+    await postSecondaryCms({ action: "cancel", id: historicalCms, version: verifiedBeforeHistory.version,
+      reason: "Disabled action" }, 400, "the removed campaign cancellation action is rejected");
+    assert.deepEqual(await readHistoricalPayload(historicalCms), verifiedBeforeHistory.payload);
+    const { requests: startingBeforeHistory } = await filteredQueue(secondaryAdmin, { search: legacyCampaignRequest.campaignName, starts: "soon" },
+      "completed campaign is counted by upcoming scheduled dates");
+    assert.equal(startingBeforeHistory.length, 1);
+    const beforeAttention = await bodyAt(request("/api/clients/overview", { session: globalAdmin }), 200, "read client upcoming campaign count");
+    const completedHistoricalCms = await seedHistoricalCms(historicalCms);
+    for (const session of [secondaryAdmin, secondaryUploader]) {
+      const { request: requestHistory } = await bodyAt(request(`${route}?id=${legacyCampaignRequest.id}`, { session }), 200,
+        "legacy historical CMS progress is shown to staff and the request owner");
+      assert.equal(requestHistory.status, "in_review");
+      assert.equal(requestHistory.historicalCmsOnly, true);
+      assert.equal(requestHistory.editable, false);
+      assert.deepEqual(requestHistory.targets.map(target => [target.cmsId, target.progress, target.playbackVerified]), [[historicalCms, "failed", false]]);
+      await bodyAt(request(`${route}?status=cancelled`, { session }), 400, "the former cancellation filter is rejected");
+      const { requests: filteredReview } = await filteredQueue(session, { search: legacyCampaignRequest.campaignName, status: "in_review" },
+        "historical request matches the in-review status filter");
+      assert.deepEqual(filteredReview.map(item => item.id), [legacyCampaignRequest.id]);
+      const { requests: filteredComplete } = await filteredQueue(session, { search: legacyCampaignRequest.campaignName, status: "complete" },
+        "historical request is excluded from complete requests");
+      assert.equal(filteredComplete.length, 0);
+      const { requests: startingHistorical } = await filteredQueue(session, { search: legacyCampaignRequest.campaignName, starts: "soon" },
+        "historical request is excluded from the starting-soon list");
+      assert.equal(startingHistorical.length, 0);
+    }
+    const afterAttention = await bodyAt(request("/api/clients/overview", { session: globalAdmin }), 200, "read client upcoming campaign count with historical CMS");
+    const startingCount = overview => overview.clients.find(client => client.id === secondaryId).attention.starting;
+    assert.equal(startingCount(afterAttention), startingCount(beforeAttention) - 1);
+    const { reports: stillShared } = await bodyAt(request(`${route}?reports=${legacyCampaignRequest.id}`, { session: secondaryUploader }), 200,
+      "previously shared finalized report remains available from historical CMS");
+    assert.deepEqual(stillShared.map(report => report.id), [originalHistoricalReport]);
+    assert.deepEqual(Buffer.from(await (await request(historicalReportPath(originalHistoricalReport), { session: secondaryUploader })).arrayBuffer()), originalHistoricalPdf);
+    await postSecondaryCms({ action: "finalize", id: historicalCms, version: completedHistoricalCms.version }, 409,
+      "a legacy historical CMS update cannot finalize another report");
+
+    const historicalAppendScreen = await createEntity(secondaryAdmin, "screen", "Historical append fixture 1920×1080", originalLocation);
+    const partialHistory = { ...legacyCampaignRequest, id: randomUUID(), campaignName: "Partial historical CMS fixture",
+      targets: [{ screenId: movingId, assetId: otherVideo }, { screenId: historicalAppendScreen, assetId: null }] };
+    const partialReview = await reviewAssignments(secondaryUploader, partialHistory);
+    assert.equal(partialReview.warningCount, 1);
+    const { request: partialSubmitted } = await write(secondaryUploader, { ...partialHistory, action: "submit",
+      assignmentFingerprint: partialReview.fingerprint, incompleteAcknowledgement: partialReview.fingerprint }, 200, "submit a request with one pending assignment");
+    const { cmsIds: [firstHistoricalCms] } = await write(secondaryAdmin, { id: partialSubmitted.id, version: partialSubmitted.version, action: "cms" }, 200,
+      "link only the ready screen");
+    const { request: beforePartialHistory } = await bodyAt(request(`${route}?id=${partialHistory.id}`, { session: secondaryAdmin }), 200,
+      "read the pending linked target");
+    assert.deepEqual(beforePartialHistory.releasableCmsScreenIds, [movingId]);
+    const firstHistoricalRecord = await seedHistoricalCms(firstHistoricalCms);
+    const { request: partiallyHistorical } = await bodyAt(request(`${route}?id=${partialHistory.id}`, { session: secondaryAdmin }), 200,
+      "other unlinked target remains pending alongside a historical target");
+    assert.equal(partiallyHistorical.status, "in_review");
+    assert.equal(partiallyHistorical.historicalCmsOnly, undefined);
+    assert.deepEqual(partiallyHistorical.targets.map(target => [target.cmsId, target.progress]), [[firstHistoricalCms, "failed"], [null, "pending"]]);
+    assert.deepEqual(partiallyHistorical.releasableCmsScreenIds, []);
+    await write(secondaryAdmin, { id: partialHistory.id, version: partiallyHistorical.version, action: "releaseCms",
+      expectedScreenIds: [movingId], reviewNote: "Stale attempt to release the historical target" }, 409, "cannot release historical CMS");
+    const { request: partialCorrection } = await write(secondaryAdmin, { id: partialHistory.id, version: partiallyHistorical.version,
+      action: "review", status: "changes_requested", reviewNote: "Complete the other screen." }, 200, "request changes for the remaining assignment");
+    const { request: correctionCompleted } = await submitReviewed(secondaryUploader, { ...partialHistory, version: partialCorrection.version,
+      notes: "Updated note for the remaining screen", targets: partialHistory.targets.map(target => ({ ...target, assetId: otherVideo })) },
+      200, "resubmit remaining target with the same asset as the historical target");
+    assert.deepEqual(await readHistoricalPayload(firstHistoricalCms), firstHistoricalRecord.payload, "resubmission cannot change historical CMS notes");
+    const { cmsIds: appendedCmsIds, request: correctionConverted } = await write(secondaryAdmin, { id: partialHistory.id, version: correctionCompleted.version,
+      action: "cms" }, 200, "create a new CMS draft for the remaining screen without altering the historical one");
+    assert.equal(appendedCmsIds.length, 2);
+    const secondHistoricalCms = correctionConverted.targets.find(target => target.screen.id === historicalAppendScreen).cmsId;
+    assert.notEqual(secondHistoricalCms, firstHistoricalCms);
+    assert.deepEqual(correctionConverted.targets.map(target => target.progress), ["failed", "pending"]);
+    assert.deepEqual(await readHistoricalPayload(firstHistoricalCms), firstHistoricalRecord.payload, "append cannot modify historical CMS");
+    const { request: pendingSecondCorrection } = await write(secondaryAdmin, { id: partialHistory.id, version: correctionConverted.version,
+      action: "review", status: "changes_requested", reviewNote: "Review pending for the other target" }, 200, "request changes before making the final legacy fixture");
+    await seedHistoricalCms(secondHistoricalCms);
+    const { request: fullyHistoricalCorrection } = await bodyAt(request(`${route}?id=${partialHistory.id}`, { session: secondaryUploader }), 200,
+      "fully historical request supersedes a pending correction");
+    assert.equal(fullyHistoricalCorrection.status, "in_review");
+    assert.equal(fullyHistoricalCorrection.historicalCmsOnly, true);
+    assert.equal(fullyHistoricalCorrection.editable, false);
+    assert.equal(fullyHistoricalCorrection.correctionDraft, undefined);
+    assert.ok(fullyHistoricalCorrection.targets.every(target => target.progress === "failed"));
+    for (const action of ["review", "releaseCms", "cms", "reassign"]) {
+      await write(secondaryAdmin, { id: partialHistory.id, version: fullyHistoricalCorrection.version, action, status: "in_review", reviewNote: "Historical request",
+        expectedScreenIds: [movingId], assigneeId: nextUploaderId }, 409, `fully historical requests cannot ${action}`);
+    }
+    for (const action of ["save", "submit"]) await write(secondaryUploader, { ...partialHistory, version: fullyHistoricalCorrection.version, action }, 409,
+      `fully historical correction cannot ${action}`);
+    await bodyAt(request(`${route}?assignees=${partialHistory.id}`, { session: secondaryAdmin }), 409, "fully historical requests cannot expose reassignment options");
+    assert.equal(fullyHistoricalCorrection.version, pendingSecondCorrection.version);
+    console.log("PASS removed campaign cancellation leaves historical reports, partial assignments and request history protected");
+  }
 
   await pool.query("UPDATE clients SET archived_at=now() WHERE id=$1", [secondaryId]);
   const unavailablePortal = await request("/content-requests", { session: secondaryUploader });

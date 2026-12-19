@@ -57,6 +57,8 @@ export type ContentTarget = {
   progress: ContentProgress;
   playbackVerified?: boolean;
   cmsId: string | null;
+  cmsPlaybackEnd?: string;
+  cmsPlaybackEndOverridden?: boolean;
 };
 
 export type ContentDraftTarget = { screenId: string; assetId: string | null; autoMatch?: boolean };
@@ -83,6 +85,7 @@ export type ContentRequest = Omit<ContentRequestDraft, "targets"> & {
   assignmentFingerprint?: string;
   correctionDraft?: ContentRequestDraft;
   orphanedDraft?: boolean;
+  historicalCmsOnly?: true;
   releasableCmsScreenIds?: string[];
 };
 

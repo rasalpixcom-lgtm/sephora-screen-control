@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { database, type ServerDatabase } from "@/lib/database";
-import { readObject, requestFailure, RequestError } from "@/lib/request";
+import { readObject, requestFailure, RequestError, validInventoryReference } from "@/lib/request";
 import { hardwareSections, parseHardwareFields, type HardwareSection } from "@/lib/screen-hardware";
 import { parsePpmFields, ppmChecks } from "@/lib/screen-ppm-inspection";
 import { parseSurveyText, ppmImportLabels, selectedSurveyWarnings, surveyGeneralWarnings, surveyLedResolutionWarning, surveyPlaybackFields, surveyWarningsForFields, type SurveyFields, type SurveyPreview, type SurveyRow } from "@/lib/survey-import";
@@ -58,7 +58,7 @@ async function handle(request: Request, saving: boolean) {
     if (!session || !user) throw new RequestError("Sign in again.", 401);
     if (user.role !== "admin") throw new RequestError("Admin access required.", 403);
     const body = await readObject(request);
-    if (typeof body.screenId !== "string" || !body.screenId || body.screenId.length > 256 || typeof body.text !== "string") throw new RequestError("Choose a screen and paste its survey details.");
+    if (!validInventoryReference(body.screenId) || typeof body.text !== "string") throw new RequestError("Choose a screen and paste its survey details.");
     const screenId = body.screenId, text = body.text;
     return await database().transaction(async db => {
       // Shared with inventory, hardware edits, photo edits and PPM edits.

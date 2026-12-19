@@ -1,8 +1,8 @@
 import { withWorkspace } from "@/lib/client-workspace";
 import { auth, currentUser, sameOrigin, sessionUser } from "@/lib/auth";
-import { roles } from "@/lib/auth-policy";
+import { passwordValidationMessage, roles, validPassword } from "@/lib/auth-policy";
 import { getPool, ServerDatabase } from "@/lib/database";
-import { readObject, requestFailure } from "@/lib/request";
+import { readObject, RequestError, requestFailure } from "@/lib/request";
 export const runtime = "nodejs";
 async function GETHandler() {
   return Response.json({ error: "Not found" }, { status: 404 });
@@ -46,6 +46,7 @@ async function POSTHandler(request: Request) {
       return signedOut();
     }
     const body = await readObject(request);
+    if (changingPassword && !validPassword(body.newPassword)) throw new RequestError(passwordValidationMessage);
     const headers = new Headers(request.headers);
     headers.delete("content-length");
     request = new Request(request.url, { method: "POST", headers, body: JSON.stringify(changingPassword ? { ...body, revokeOtherSessions: true } : body) });

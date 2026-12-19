@@ -2,13 +2,12 @@ import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-wo
 import { currentUser, lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { database, DatabaseCommitUnknown } from "@/lib/database";
 import { discardPreparedScreenPhoto, prepareScreenPhoto, readScreenMutation, readScreenPhoto, removeScreenPhoto } from "@/lib/screen-photo";
-import { RequestError, requestFailure } from "@/lib/request";
+import { RequestError, requestFailure, validInventoryReference } from "@/lib/request";
 import { validPhotoCategory, photoCategoryApplies, photoCategoriesForScreen } from "@/lib/screen-gallery-shared";
 
 export const runtime = "nodejs";
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie", "X-Content-Type-Options": "nosniff" };
 const reply = (body: object, status = 200) => Response.json(body, { status, headers });
-const validId = (id: unknown): id is string => typeof id === "string" && id.length > 0 && id.length <= 256;
 const validKey = (key: unknown) => key === null || (typeof key === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key));
 
 async function GETHandler(request: Request) {
@@ -17,7 +16,7 @@ async function GETHandler(request: Request) {
     if (!user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const params = new URL(request.url).searchParams, screenId = params.get("screenId");
-    if (!validId(screenId)) throw new RequestError("Choose a screen.");
+    if (!validInventoryReference(screenId)) throw new RequestError("Choose a screen.");
     const db = database();
     const screen = await db.prepare('SELECT photo_key AS key, screen_type AS "screenType" FROM entities WHERE id = ? AND type = \'screen\'').bind(screenId).first<{ key: string | null; screenType: string | null }>();
     if (!screen) return reply({ error: "Screen not found." }, 404);
@@ -49,7 +48,7 @@ async function PUTHandler(request: Request) {
     if (!session || !user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const { body, file } = await readScreenMutation(request);
-    if (!validId(body.screenId) || !validPhotoCategory(body.category) || !validKey(body.expectedKey)) throw new RequestError("Choose a valid screen photo.");
+    if (!validInventoryReference(body.screenId) || !validPhotoCategory(body.category) || !validKey(body.expectedKey)) throw new RequestError("Choose a valid screen photo.");
     const category = body.category;
     if (typeof body.action !== "string" || !["replace", "remove"].includes(body.action) || (body.action === "replace") !== !!file) throw new RequestError("Choose a photo change.");
     if (file) prepared = await prepareScreenPhoto(file);

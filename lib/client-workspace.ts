@@ -51,7 +51,9 @@ export function workspaceGrantsSql(role: "current_user" | "r.oid" | "runtime_rol
     AND has_table_privilege(${role}, 'public.content_media_folders', 'INSERT')
     AND has_column_privilege(${role}, 'public.content_media_folders', 'name', 'UPDATE')
     AND has_table_privilege(${role}, 'public.content_media_folder_entries', 'SELECT')
-    AND has_table_privilege(${role}, 'public.content_media_folder_entries', 'INSERT')`;
+    AND has_table_privilege(${role}, 'public.content_media_folder_entries', 'INSERT')
+    AND has_table_privilege(${role}, 'public.cms_change_history', 'SELECT')
+    AND NOT has_table_privilege(${role}, 'public.cms_change_history', 'INSERT,UPDATE,DELETE,TRUNCATE')`;
 }
 export function runWithWorkspace<T>(workspace: ClientWorkspace, work: () => T): T {
   if (!validClientId(workspace.id)) throw new Error("Invalid client workspace.");

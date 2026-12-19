@@ -12,7 +12,7 @@ export function parseActivityQuery(params: URLSearchParams, includeAdministratio
   const rawPage = params.get("page") || "1";
   if (!/^[1-9]\d{0,5}$/.test(rawPage)) throw new ActivityQueryError("Choose a valid page.");
   const q = (params.get("q") || "").trim();
-  if (q.length > 120) throw new ActivityQueryError("Search must be 120 characters or fewer.");
+  if (q.length > 120 || !q.isWellFormed() || q.includes("\0")) throw new ActivityQueryError("Use valid search text up to 120 characters.");
   const action = params.get("action") || "all";
   if (!activityActions.includes(action as ActivityAction)) throw new ActivityQueryError("Choose a valid action filter.");
   const from = params.get("from") || "", to = params.get("to") || "";

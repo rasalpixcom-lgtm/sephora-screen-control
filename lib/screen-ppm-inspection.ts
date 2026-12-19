@@ -34,7 +34,7 @@ function parseDate(value: string, label: string) {
 }
 
 function parseText(value: unknown, label: string, maxLength: number, multiline = false) {
-  if (typeof value !== "string") throw new Error(`Enter a valid ${label}.`);
+  if (typeof value !== "string" || !value.isWellFormed()) throw new Error(`Enter a valid ${label}.`);
   const text = (multiline ? value.replace(/\r\n?/g, "\n") : value).trim();
   if (text.length > maxLength || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) || (!multiline && /[\r\n]/.test(text))) throw new Error(`${label} is too long or contains invalid characters.`);
   return text;

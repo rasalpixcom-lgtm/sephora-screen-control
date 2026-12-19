@@ -1,14 +1,15 @@
 import { validClientId, withWorkspace } from "@/lib/client-workspace";
 import { hashPassword } from "@/lib/password";
 import { auditUser, lockFullAdmin, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
-import { isFullAdmin, roles, validPassword, type Role } from "@/lib/auth-policy";
+import { isFullAdmin, passwordValidationMessage, roles, validPassword, type Role } from "@/lib/auth-policy";
 import { database, type ServerDatabase } from "@/lib/database";
 import { parseLoginId } from "@/lib/login-id.mjs";
-import { readObject, RequestError, requestFailure } from "@/lib/request";
+import { readObject, RequestError, requestFailure, validDatabaseText } from "@/lib/request";
 
 export const runtime = "nodejs";
 const noStore = { "Cache-Control": "no-store" };
 const bad = (error: string, status = 400) => Response.json({ error }, { status, headers: noStore });
+const validDisplayName = (name: string) => name.length > 0 && name.length <= 80 && name.isWellFormed() && !/[\u0000-\u001f\u007f]/.test(name);
 
 async function managementSession(headers: Headers) {
   const session = await sessionUser(headers);
@@ -84,10 +85,10 @@ async function POSTHandler(request: Request) {
         const email = parseLoginId(body.email);
         const name = typeof body.name === "string" ? body.name.trim() : "";
         const role = body.role as Role;
-        if (!email || !name || name.length > 80 || !roles.includes(role)) {
+        if (!email || !validDisplayName(name) || !roles.includes(role)) {
           throw new RequestError("Enter a name, email-style login ID, and role.");
         }
-        if (!validPassword(body.password)) throw new RequestError("Use a password between 12 and 128 characters.");
+        if (!validPassword(body.password)) throw new RequestError(passwordValidationMessage);
         const clientIds = parseClientIds(body.clientIds) ?? null;
         checkRoleClientAccess(role, clientIds);
         if (await transaction.prepare("SELECT id FROM auth_user WHERE email = ?").bind(email).first()) {
@@ -102,7 +103,7 @@ async function POSTHandler(request: Request) {
         return listUsers(transaction);
       }
 
-      if (typeof body.id !== "string") throw new RequestError("Choose an account.");
+      if (typeof body.id !== "string" || !validDatabaseText(body.id)) throw new RequestError("Choose an account.");
       const target = await transaction.prepare(
         'SELECT id, email, role, disabled, controller_client_ids AS "clientIds", EXTRACT(EPOCH FROM updated_at)::text AS "editVersion" ' +
         'FROM auth_user WHERE id = ? FOR UPDATE',
@@ -114,7 +115,7 @@ async function POSTHandler(request: Request) {
         auditAction = "revoke account";
       } else if (body.action === "reset") {
         if (target.id === actor.id) throw new RequestError("Change your own password from Settings.");
-        if (!validPassword(body.password)) throw new RequestError("Use a password between 12 and 128 characters.");
+        if (!validPassword(body.password)) throw new RequestError(passwordValidationMessage);
         const password = await hashPassword(body.password);
         await transaction.prepare("UPDATE auth_account SET password = ?, updated_at = ? WHERE user_id = ? AND provider_id = 'credential'").bind(password, now, target.id).run();
         auditAction = "reset account";
@@ -137,7 +138,7 @@ async function POSTHandler(request: Request) {
         // Existing accounts may have a legacy login ID. Validate replacements and allow other edits.
         const email = body.email === undefined || body.email === target.email ? target.email : parseLoginId(body.email);
         const name = body.name === undefined ? null : typeof body.name === "string" ? body.name.trim() : "";
-        if (email === null || (name !== null && (!name || name.length > 80))) {
+        if (email === null || (name !== null && !validDisplayName(name))) {
           throw new RequestError("Enter a valid name and email-style login ID.");
         }
         if (await transaction.prepare("SELECT id FROM auth_user WHERE email = ? AND id <> ?").bind(email, target.id).first()) {

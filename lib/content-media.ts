@@ -104,12 +104,14 @@ const currentOrUnknownPeriod = `(COALESCE(payload->>'playbackEnd','') !~ '^[0-9]
   OR payload->>'playbackEnd' >= to_char(now() AT TIME ZONE 'Asia/Dubai', 'YYYY-MM-DD'))`;
 const canArchiveVideo = `(media.status='ready' AND (media.archive_state IS NOT DISTINCT FROM 'copied' OR (
   media.archive_state IS NULL AND ${videoInUse("media.id")}
+))
   AND NOT EXISTS (SELECT 1 FROM content_requests
     WHERE ${requestUsesVideo("media.id")}
       AND (status IN ('draft','changes_requested') OR ${currentOrUnknownPeriod}))
   AND NOT EXISTS (SELECT 1 FROM cms_updates
-    WHERE payload->>'contentAssetId'=media.id AND payload->>'withdrawn' IS DISTINCT FROM 'true' AND ${currentOrUnknownPeriod})
-)))`;
+    WHERE payload->>'contentAssetId'=media.id AND payload->>'withdrawn' IS DISTINCT FROM 'true'
+      AND jsonb_typeof(payload->'cancellation') IS DISTINCT FROM 'object' AND public.pixcom_cms_current_playback(payload))
+)`;
 
 export async function listContentMedia(userId: string, manage: boolean, folder: string | undefined) {
   const db = database();
@@ -400,10 +402,10 @@ export async function archiveContentUpload(clientId: string, id: string, actor: 
     });
     await verifyGuard();
     const { finished, receipt } = await database().transaction(async db => {
-      const asset = await db.prepare(`SELECT ${assetFields}, archive_sha256 AS "archiveSha256" FROM content_media WHERE id=? FOR UPDATE`)
-        .bind(id).first<AssetRow & { archiveSha256: string | null }>();
-      await lock(db);
-      if (!asset || asset.archiveState !== "copied" || asset.archiveSha256 !== digest) throw archiveBusy();
+      // Recheck current screen playback before releasing the active original,
+      // including retries of an interrupted archive and concurrent CMS changes.
+      const asset = await eligibleAsset(db);
+      if (asset.archiveState !== "copied" || asset.archiveSha256 !== digest) throw archiveBusy();
       const receipt = await discardContentVideo(clientId, id, "archive", checkAvailable);
       await checkAvailable();
       const updated = await db.prepare(`UPDATE content_media SET archive_state='archived' WHERE id=? RETURNING ${assetFields}`).bind(id).first<AssetRow>();

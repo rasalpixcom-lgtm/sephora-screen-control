@@ -30,6 +30,7 @@ const origin = "http://" + testHost + ":" + port;
 const aliasOrigin = "http://localhost:" + port;
 const token = crypto.randomBytes(32).toString("hex");
 const password = crypto.randomBytes(24).toString("base64url");
+const malformedPasswords = ["Password\uD800fixture", "Password\uDC00fixture"];
 const videoDir = path.join(root, ".server-runtime", `${databaseName}-videos`);
 const serverEnv = {
   ...process.env,
@@ -142,6 +143,12 @@ try {
   check((await request("/api/activate", { token, password }, "", { Origin: "https://attacker.test" })).status === 403, "cross-origin setup is rejected");
   check((await request("/api/activate", { token: "0".repeat(64), password })).status === 400, "incorrect setup tokens are rejected");
   check((await request("/api/activate", { token, password: "short" })).status === 400, "first Admin setup rejects weak passwords");
+  for (const invalid of malformedPasswords) {
+    check((await request("/api/activate", { token, password: invalid }, "", { "x-forwarded-for": "192.0.2.81" })).status === 400,
+      "first Admin setup rejects ill-formed Unicode passwords");
+  }
+  check(!(await pool.query("SELECT id FROM auth_bootstrap")).rowCount && !(await pool.query("SELECT id FROM auth_user")).rowCount,
+    "invalid setup passwords leave the token and account tables unused");
   const competingSetups = await Promise.all([request("/api/activate", { token, password }), request("/api/activate", { token, password })]);
   const setup = competingSetups.find((response) => response.status === 200);
   if (!setup) console.error("Setup response statuses:", competingSetups.map(response => response.status));
@@ -174,6 +181,7 @@ try {
     check((await request(page, undefined, admin.cookie)).status === 200, `Admin route renders: ${page}`);
   }
   check((await request("/admin/unknown", undefined, admin.cookie)).status === 404, "unknown Admin section returns 404");
+  check((await request("/admin/screens/a%00b", undefined, admin.cookie)).status === 404, "malformed screen detail URL returns not found");
   for (const route of ["/api/state", "/api/users", "/api/auth/change-password"]) {
     check((await request(route, null, admin.cookie)).status === 400, `null JSON body is rejected: ${route}`);
     check((await request(route, [], admin.cookie)).status === 400, `array JSON body is rejected: ${route}`);
@@ -213,7 +221,34 @@ try {
   check((await request("/api/state", { action: "create", type: "country", name: country.name, id: country.id }, admin.cookie)).status === 400, "a supplied ID cannot bypass duplicate-name validation during creation");
   const region = await createEntity("region", "Test region", country.id);
   const location = await createEntity("store", "Test mall", region.id);
-  const screen = await createEntity("screen", "Test screen", location.id, "https://example.test/preview");
+  const screen = await createEntity("screen", "Test screen 📺", location.id, "https://example.test/preview");
+  const inventoryBeforeMalformedNames = (await pool.query("SELECT count(*)::int AS total FROM entities")).rows[0].total;
+  const unchangedScreen = await currentEntity(screen.id);
+  check(unchangedScreen.name === "Test screen 📺", "inventory creation preserves valid supplementary Unicode characters");
+  for (const malformedName of ["Invalid\0name", "Invalid\uD800name", "Invalid\uDC00name"]) {
+    check((await request("/api/state", { action: "create", type: "screen", name: malformedName, parentId: location.id }, admin.cookie)).status === 400,
+      "invalid Unicode or null characters in a new inventory name return a validation error");
+    check((await saveEntityDraft(unchangedScreen, { name: malformedName })).status === 400,
+      "invalid Unicode or null characters in an edited inventory name return a validation error");
+  }
+  check((await pool.query("SELECT count(*)::int AS total FROM entities")).rows[0].total === inventoryBeforeMalformedNames &&
+    (await currentEntity(screen.id)).editVersion === unchangedScreen.editVersion, "malformed names leave existing inventory unchanged");
+  const inventoryAuditBeforeMalformedLinks = (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  for (const invalidCharacter of ["\0", "\uD800", "\uDC00", "\n", "\t", "\u007f"]) {
+    const liveUrl = `https://example.test/a${invalidCharacter}b`;
+    check((await request("/api/state", { action: "create", type: "screen", name: "Invalid live link", parentId: location.id, liveUrl }, admin.cookie)).status === 400,
+      "a new screen rejects malformed Unicode and control characters in its live link");
+    check((await saveEntityDraft(unchangedScreen, { liveUrl })).status === 400,
+      "an edited screen rejects malformed Unicode and control characters in its live link");
+  }
+  check((await pool.query("SELECT count(*)::int AS total FROM entities")).rows[0].total === inventoryBeforeMalformedNames &&
+    (await currentEntity(screen.id)).editVersion === unchangedScreen.editVersion &&
+    (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total === inventoryAuditBeforeMalformedLinks,
+    "malformed live links preserve inventory and create no audit events");
+  const validUnicodeLiveUrl = "https://example.test/preview/📺?label=café";
+  check((await saveEntityDraft(unchangedScreen, { liveUrl: `  ${validUnicodeLiveUrl}  ` })).ok &&
+    (await currentEntity(screen.id)).liveUrl === validUnicodeLiveUrl, "a valid Unicode HTTPS link retains its actual URL after trimming");
+  check((await editEntity(screen.id, { liveUrl: unchangedScreen.liveUrl })).ok, "screen can restore its original HTTPS live link");
   const importedScreenId = crypto.randomUUID();
   const importedScreenName = "  Imported screen ".padEnd(100, "x") + " 📺  ";
   await pool.query(`INSERT INTO entities (id,type,name,parent_id,created_at)
@@ -228,12 +263,12 @@ try {
     "new inventory cannot use a legacy-length name");
   check((await editEntity(importedScreenId, { name: screen.name })).status === 400,
     "renaming an imported screen still rejects a duplicate name");
-  const shortenedScreen = await editEntity(importedScreenId, { name: "  Renamed imported screen  " });
+  const shortenedScreen = await editEntity(importedScreenId, { name: "  Renamed imported screen 📺  " });
   const savedShortenedScreen = (await shortenedScreen.json()).entities?.find(item => item.id === importedScreenId);
-  check(shortenedScreen.ok && savedShortenedScreen?.name === "Renamed imported screen" && savedShortenedScreen.screenType === "LCD",
-    "renaming an imported screen to an allowed name trims it and keeps the saved type");
+  check(shortenedScreen.ok && savedShortenedScreen?.name === "Renamed imported screen 📺" && savedShortenedScreen.screenType === "LCD",
+    "renaming an imported screen trims the name, preserves valid Unicode, and keeps the saved type");
   assert.ok((await confirmDeletion(await currentEntity(importedScreenId))).ok);
-  const locationFields = {address:"Unit 12",gps_lat:"25.123",gps_lng:"55.456",contact_name:"Test contact",contact_phone:"+971 50 123 4567",contact_email:"contact@example.test",working_hours:"10:00-22:00",access_notes:"Use loading bay\nCall reception"};
+  const locationFields = {address:"Unit 12",gps_lat:"25.123",gps_lng:"55.456",contact_name:"Test contact",contact_phone:"+971 50 123 4567",contact_email:"contact@example.test",working_hours:"10:00-22:00",access_notes:"Use loading bay 📍\nCall reception"};
   const editLocation = extra => editEntity(location.id, extra);
   check(!(await (await request("/api/state",undefined,admin.cookie)).json()).locationDetails[location.id], "existing locations start without invented survey details");
   const locationSaved = await editLocation({locationDetails:locationFields,locationDetailsExpected:null});
@@ -243,6 +278,21 @@ try {
   check((await editLocation({locationDetails:{address:"stale"},locationDetailsExpected:null})).status === 409, "stale location details cannot overwrite a newer record");
   check((await editLocation({})).status === 200 && (await (await request("/api/state",undefined,admin.cookie)).json()).locationDetails[location.id].version === locationVersion, "older location edits preserve omitted details and version");
   for (const fields of [{gps_lat:"91",gps_lng:"0"},{gps_lat:"0"},{contact_email:"invalid"},{access_notes:"x".repeat(2001)},{contact_phone:10},{unknown:"x"},null,[]]) check((await editLocation({locationDetails:fields,locationDetailsExpected:locationVersion})).status === 400, "invalid location details are rejected: " + JSON.stringify(fields).slice(0,60));
+  const locationAuditBeforeMalformedText = (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  const locationBeforeMalformedText = await currentEntity(location.id);
+  for (const malformedText of ["Invalid\uD800address", "Invalid\uDC00address"]) {
+    check((await request("/api/state",{action:"create",type:"store",name:"Malformed details location",parentId:region.id,locationDetails:{address:malformedText}},admin.cookie)).status === 400,
+      "location creation rejects malformed Unicode details");
+    check((await editLocation({locationDetails:{access_notes:malformedText},locationDetailsExpected:locationVersion})).status === 400,
+      "location editing rejects malformed Unicode details");
+  }
+  const stateAfterMalformedLocation = await (await request("/api/state?activity=none",undefined,admin.cookie)).json();
+  check(!stateAfterMalformedLocation.entities.some(item=>item.name === "Malformed details location") &&
+    stateAfterMalformedLocation.entities.find(item=>item.id===location.id).editVersion === locationBeforeMalformedText.editVersion &&
+    stateAfterMalformedLocation.locationDetails[location.id].version === locationVersion &&
+    (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total === locationAuditBeforeMalformedText,
+    "malformed location detail requests leave inventory, stored details and audit unchanged");
+  assert.deepEqual(stateAfterMalformedLocation.locationDetails[location.id].fields,locationFields);
   check((await request("/api/state",{action:"update",type:"screen",id:screen.id,name:screen.name,parentId:location.id,locationDetails:locationFields},admin.cookie)).status === 400,"location details cannot be attached to screens");
   const clearLocation = await editLocation({locationDetails:{},locationDetailsExpected:locationVersion});
   const clearLocationBody = await clearLocation.json();
@@ -440,6 +490,9 @@ try {
   check((await request("/api/health")).status === 200, "health recovers after restoring Video Wall migration metadata");
   await pool.query("DELETE FROM screen_hardware_sections WHERE screen_id=$1", [screen.id]);
   for (const onsignPlayerId of [false,42,"bad id","x".repeat(257)]) check((await editScreen({onsignPlayerId})).status === 400,"invalid OnSign mappings are rejected");
+  for (const id of ["a\0b","a\uD800b","a\uDC00b"]) {
+    check((await request("/api/state", { action: "update", type: "screen", id, name: "Invalid reference", parentId: location.id, onsignPlayerId: "player-1" }, admin.cookie)).status === 400, "invalid linked-screen references are rejected before the provider lookup");
+  }
   check((await editScreen({onsignPlayerId:"player-1"})).status === 503,"new links require configured OnSign access");
   await db.prepare("UPDATE entities SET onsign_player_id = ? WHERE id = ?").bind("saved-player",screen.id).run();
   const preserved = await editScreen({});
@@ -447,9 +500,9 @@ try {
   check((await editScreen({onsignPlayerId:"saved-player"})).status === 200,"unchanged links remain editable during an OnSign outage");
   check((await editScreen({onsignPlayerId:""})).status === 200,"Admin can unlink a player without API access");
   check(country.shortName === null, "existing country creation remains compatible without a short name");
-  const shortCountryResponse = await request("/api/state",{action:"create",type:"country",name:"Short named country",shortName:"  KSA  "},admin.cookie);
+  const shortCountryResponse = await request("/api/state",{action:"create",type:"country",name:"Short named country",shortName:"  KSA 📍  "},admin.cookie);
   const shortCountry = (await shortCountryResponse.json()).entities.find(item=>item.name==="Short named country");
-  check(shortCountryResponse.status===200 && shortCountry.shortName==="KSA", "new countries can be created with an optional trimmed short name");
+  check(shortCountryResponse.status===200 && shortCountry.shortName==="KSA 📍" && (await currentEntity(shortCountry.id)).shortName==="KSA 📍", "new countries can be created with an optional trimmed Unicode short name");
   assert.ok((await confirmDeletion(await currentEntity(shortCountry.id))).ok);
   const updateCountry = shortName => editEntity(country.id, { shortName });
   check((await updateCountry("  TST  ")).status === 200, "Admin can save a trimmed optional country short name");
@@ -457,6 +510,17 @@ try {
   check(countryData.shortName === "TST" && countryData.name === country.name, "country short names preserve the full country name");
   check((await editEntity(country.id, {})).status===200 && (await db.prepare("SELECT short_name FROM entities WHERE id=?").bind(country.id).first()).short_name === "TST", "omitting a country short name preserves the stored value");
   for (const shortName of [123,{},"1234567890123","A\nB"]) check((await updateCountry(shortName)).status===400,"invalid country short names are rejected");
+  const abbreviationAuditBeforeMalformedText = (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  const countryBeforeMalformedAbbreviation = await currentEntity(country.id);
+  for (const shortName of ["A\uD800B", "A\uDC00B"]) {
+    check((await request("/api/state",{action:"create",type:"country",name:"Malformed short name",shortName},admin.cookie)).status===400,"country creation rejects malformed Unicode abbreviations");
+    check((await updateCountry(shortName)).status===400,"country editing rejects malformed Unicode abbreviations");
+  }
+  const afterMalformedAbbreviation = await currentEntity(country.id);
+  check(afterMalformedAbbreviation.shortName === "TST" && afterMalformedAbbreviation.editVersion === countryBeforeMalformedAbbreviation.editVersion &&
+    (await pool.query("SELECT count(*)::int AS total FROM entities WHERE name='Malformed short name'")).rows[0].total === 0 &&
+    (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total === abbreviationAuditBeforeMalformedText,
+    "malformed abbreviations leave inventory and audit unchanged");
   check((await request("/api/state",{action:"create",type:"country",name:"Duplicate short name",shortName:"tst"},admin.cookie)).status===400,"country short names cannot be duplicated with different casing");
   check((await editScreen({ shortName: "SCR" })).status===400,"short names cannot be assigned to screens");
   check((await updateCountry(" ")).status === 200 && (await db.prepare("SELECT short_name FROM entities WHERE id=?").bind(country.id).first()).short_name === null,"Admin can clear a short name to restore the full-name fallback");
@@ -543,7 +607,7 @@ try {
   }
   check((await queuedSave).status === 401 && (await currentEntity(screen.id)).editVersion === formBeforeRevocation.editVersion,
     "the queued save is blocked after session revocation without changing inventory");
-  check((await request("/api/users", { action: "create", name: "Viewer", email: "viewer2@example.test", role: "controller", password }, admin.cookie)).status === 200, "Admin creates another Controller");
+  check((await request("/api/users", { action: "create", name: "Viewer 📺", email: "viewer2@example.test", role: "controller", password }, admin.cookie)).status === 200, "Admin creates another Controller with a valid supplementary Unicode name");
   check((await request("/api/users", { action: "create", name: "Retired", email: "retired@example.test", role: "wall", password }, admin.cookie)).status === 400, "retired monitor role cannot be created");
   check((await request("/api/users", { action: "create", name: "Duplicate", email: "controller2@example.test", role: "controller", password }, admin.cookie)).status === 400, "duplicate login IDs are rejected");
   check((await request("/api/users", { action: "create", name: "Weak", email: "weak@example.test", role: "controller", password: "short" }, admin.cookie)).status === 400, "short passwords are rejected");
@@ -775,6 +839,33 @@ try {
   const submitUserEdit = (target, fields, cookie = admin.cookie) => request("/api/users", {
     action: "update", id: target.id, expectedVersion: target.editVersion, ...fields,
   }, cookie);
+  for (const id of ["a\0b","a\uD800b","a\uDC00b"]) {
+    check((await request("/api/users", { action: "revoke", id }, admin.cookie)).status === 400, "account mutations reject malformed account references");
+  }
+  check(w.name === "Viewer 📺", "user creation preserves valid supplementary Unicode characters");
+  const malformedUserEmail = "malformed-name@example.test";
+  for (const name of ["Invalid\0name", "Invalid\uD800name", "Invalid\uDC00name", "Invalid\nname"]) {
+    check((await request("/api/users", { action: "create", name, email: malformedUserEmail, role: "controller", password }, admin.cookie)).status === 400,
+      "malformed new display names produce validation errors");
+    check((await submitUserEdit(w, { name, role: w.role, disabled: w.disabled })).status === 400,
+      "malformed edited display names produce validation errors");
+  }
+  const usersAfterInvalidNames = (await (await request("/api/users", undefined, admin.cookie)).json()).users;
+  const unchangedUser = usersAfterInvalidNames.find(user => user.id === w.id);
+  check(!usersAfterInvalidNames.some(user => user.email === malformedUserEmail) && unchangedUser.name === w.name && unchangedUser.editVersion === w.editVersion &&
+    (await request("/api/session", undefined, viewer.cookie)).status === 200, "invalid display names neither create nor change accounts or revoke sessions");
+  const malformedPasswordEmail = "malformed-password@example.test";
+  const passwordBeforeInvalidReset = (await pool.query("SELECT password FROM auth_account WHERE user_id=$1 AND provider_id='credential'", [w.id])).rows[0].password;
+  for (const invalid of malformedPasswords) {
+    check((await request("/api/users", { action: "create", name: "Invalid password fixture", email: malformedPasswordEmail, role: "controller", password: invalid }, admin.cookie)).status === 400,
+      "account creation rejects ill-formed Unicode passwords");
+    check((await request("/api/users", { action: "reset", id: w.id, password: invalid }, admin.cookie)).status === 400,
+      "administrator password resets reject ill-formed Unicode passwords");
+  }
+  check(!(await pool.query("SELECT id FROM auth_user WHERE email=$1", [malformedPasswordEmail])).rowCount &&
+    (await pool.query("SELECT password FROM auth_account WHERE user_id=$1 AND provider_id='credential'", [w.id])).rows[0].password === passwordBeforeInvalidReset &&
+    (await request("/api/session", undefined, viewer.cookie)).status === 200,
+    "malformed new passwords neither create an account nor replace existing credentials or revoke sessions");
   const editController = async fields => {
     const { users: currentUsers } = await (await request("/api/users", undefined, admin.cookie)).json();
     return submitUserEdit(currentUsers.find(user => user.id === c.id), fields);
@@ -789,14 +880,40 @@ try {
   check((await login(w.email, password, "192.0.2.14")).response.status === 401, "old password stops working");
   const newWall = await login(w.email, replacement, "192.0.2.15"); check(newWall.response.status === 200, "new password works");
   check((await request("/api/auth/sign-out", {}, newWall.cookie)).status === 200 && (await request("/api/state", undefined, newWall.cookie)).status === 401, "sign-out invalidates the server session");
-  const passwordChange = await login(w.email, replacement, "192.0.2.16"); const nextPassword = crypto.randomBytes(24).toString("base64url");
+  const passwordChange = await login(w.email, replacement, "192.0.2.16"); const nextPassword = crypto.randomBytes(24).toString("base64url") + "\u212B\uFFFD\u{1F680}";
   const otherWallSession = await login(w.email, replacement, "192.0.2.22");
+  const passwordBeforeInvalidChange = (await pool.query("SELECT password FROM auth_account WHERE user_id=$1 AND provider_id='credential'", [w.id])).rows[0].password;
+  for (const invalid of malformedPasswords) {
+    check((await request("/api/auth/change-password", { currentPassword: replacement, newPassword: invalid }, passwordChange.cookie, { "x-forwarded-for": "192.0.2.82" })).status === 400,
+      "self password changes reject ill-formed Unicode passwords");
+  }
+  check((await pool.query("SELECT password FROM auth_account WHERE user_id=$1 AND provider_id='credential'", [w.id])).rows[0].password === passwordBeforeInvalidChange &&
+    (await request("/api/session", undefined, passwordChange.cookie)).status === 200 &&
+    (await request("/api/session", undefined, otherWallSession.cookie)).status === 200,
+    "invalid password changes preserve the password and existing sessions");
   await pool.query("UPDATE auth_session SET created_at=now()-interval '10 days' WHERE user_id=$1",[w.id]);
   check((await request("/api/auth/change-password",{currentPassword:"incorrect-password",newPassword:nextPassword},passwordChange.cookie)).status!==200, "a long-lived session must still supply the correct current password");
   check((await request("/api/auth/change-password", { currentPassword: "wrong-password", newPassword: nextPassword, revokeOtherSessions: true }, passwordChange.cookie)).status === 400, "self password changes require the current password");
   check((await request("/api/auth/change-password", { currentPassword: replacement, newPassword: nextPassword, revokeOtherSessions: false }, passwordChange.cookie)).status === 200, "Controller can change its own password");
   check((await request("/api/state", undefined, otherWallSession.cookie)).status === 401, "password changes revoke other sessions even if a client requests otherwise");
-  check((await login(w.email, replacement, "192.0.2.17")).response.status === 401 && (await login(w.email, nextPassword, "192.0.2.18")).response.status === 200, "self password change replaces credentials");
+  check((await login(w.email, replacement, "192.0.2.17")).response.status === 401 && (await login(w.email, nextPassword.normalize("NFKC"), "192.0.2.18")).response.status === 200,
+    "self password change replaces credentials and preserves valid Unicode and NFKC normalization");
+
+  // Older versions allowed ill-formed UTF-16 input. Keep existing hashes usable until the account changes its password.
+  const legacyPasswordEmail = "legacy-password@example.test";
+  const legacyPassword = malformedPasswords[0];
+  const legacyPasswordAccount = await request("/api/users", { action: "create", name: "Legacy password fixture", email: legacyPasswordEmail, role: "controller", password }, admin.cookie);
+  check(legacyPasswordAccount.ok, "create a disposable legacy password account");
+  const legacyPasswordUserId = (await legacyPasswordAccount.json()).users.find(user => user.email === legacyPasswordEmail).id;
+  const legacyPasswordSalt = crypto.randomBytes(16).toString("hex");
+  const legacyPasswordHash = crypto.scryptSync(legacyPassword.normalize("NFKC"), legacyPasswordSalt, 64, { N: 16384, r: 16, p: 1, maxmem: 64 * 1024 * 1024 });
+  await pool.query("UPDATE auth_account SET password=$1 WHERE user_id=$2 AND provider_id='credential'", [`${legacyPasswordSalt}:${legacyPasswordHash.toString("hex")}`, legacyPasswordUserId]);
+  const legacyPasswordSession = await login(legacyPasswordEmail, legacyPassword, "192.0.2.83");
+  check(legacyPasswordSession.response.ok, "existing ill-formed password hashes can still sign in");
+  const newLegacyPassword = crypto.randomBytes(24).toString("base64url");
+  check((await request("/api/auth/change-password", { currentPassword: legacyPassword, newPassword: newLegacyPassword }, legacyPasswordSession.cookie, { "x-forwarded-for": "192.0.2.84" })).status === 200 &&
+    (await login(legacyPasswordEmail, newLegacyPassword, "192.0.2.85")).response.ok,
+    "an existing ill-formed current password can be replaced with a normal password");
 
   async function queueCredentialRequests(...sendRequests) {
     const gate = await pool.connect(), pending = [];
@@ -861,7 +978,8 @@ try {
   check((await editController({ role: "admin", disabled: false })).status === 200 && (await request("/api/state", undefined, enabled.cookie)).status === 401, "changing roles revokes the old session");
   const changed = await login(c.email, password, "192.0.2.20");
   check((await request("/admin", undefined, changed.cookie)).status === 200, "new sessions enforce the changed role");
-  check((await editController({ name: "Updated staff", email: "updated@example.test", role: "controller", disabled: false })).status === 200, "Admin can edit a user's name and login ID");
+  const renamedStaff = await editController({ name: "Updated staff 📺", email: "updated@example.test", role: "controller", disabled: false });
+  check(renamedStaff.status === 200 && (await renamedStaff.json()).users.some(user => user.id === c.id && user.name === "Updated staff 📺"), "Admin can edit a user's name and login ID while preserving valid Unicode");
   check((await request("/api/state", undefined, changed.cookie)).status === 401, "editing an account revokes its existing sessions");
   check((await login(c.email, password, "192.0.2.23")).response.status === 401 && (await login("updated@example.test", password, "192.0.2.24")).response.status === 200, "edited login ID replaces the old credentials without changing the password");
   check((await editController({ name: "Updated staff", email: self.email, role: "controller", disabled: false })).status === 400, "editing cannot duplicate another account's login ID");

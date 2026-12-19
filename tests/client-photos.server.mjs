@@ -136,9 +136,21 @@ try{
  check(replacedScreen.editVersion === stateBody.expectedVersion, "photo replacement preserves the ordinary inventory edit version");
  await verifyStaleDeletion(openingState, "replacing a descendant's front photo invalidates parent deletion");
  check((await get(front("sephora-screen",newFront))).ok&&(await get(front("sephora-screen",newFront,true))).ok,"new screen front full and thumbnail served");
- const locationBody={action:"update",type:"store",id:"sephora-store",name:"sephora store",parentId:"sephora-region",locationPhotos:[{uploadIndex:0,label:"New own location"}],locationPhotoExpected:[{id:ownLocation,label:"Own location"}],expectedVersion:openingEntities.find(e=>e.id==="sephora-store").editVersion};
- const form=new FormData();form.set("metadata",JSON.stringify(locationBody));form.set("locationPhoto0",new Blob([image],{type:"image/webp"}),"location.webp");
- const locationUpdate=await fetch(origin+"/api/state",{method:"POST",headers:{Cookie:cookie,Origin:origin,"x-location-photos":"1"},body:form});const locationState=await locationUpdate.json();check(locationUpdate.ok,"existing location photo replaced");
+ const locationBody={action:"update",type:"store",id:"sephora-store",name:"sephora store",parentId:"sephora-region",locationPhotos:[{uploadIndex:0,label:"New own location 📍"}],locationPhotoExpected:[{id:ownLocation,label:"Own location"}],expectedVersion:openingEntities.find(e=>e.id==="sephora-store").editVersion};
+ const uploadLocation=metadata=>{const form=new FormData();form.set("metadata",JSON.stringify(metadata));form.set("locationPhoto0",new Blob([image],{type:"image/webp"}),"location.webp");return fetch(origin+"/api/state",{method:"POST",headers:{Cookie:cookie,Origin:origin,"x-location-photos":"1"},body:form});};
+ const locationRows=async()=>JSON.stringify((await pool.query("SELECT to_jsonb(t) AS row FROM location_photos t ORDER BY id")).rows);
+ const beforeMalformedLabels=await locationRows(),beforeMalformedLabelFiles=await diskSnapshot();
+ const beforeMalformedLabelAudits=(await pool.query("SELECT count(*)::int AS n FROM activity_log")).rows[0].n;
+ for(const label of ["Invalid \uD800label","Invalid \uDC00label"]){
+  const locationPhotos=[{uploadIndex:0,label}];
+  check((await uploadLocation({action:"create",type:"store",name:"Malformed photo label location",parentId:"sephora-region",locationPhotos})).status===400,"location photo creation rejects malformed Unicode labels");
+  check((await uploadLocation({...locationBody,locationPhotos})).status===400,"location photo replacement rejects malformed Unicode labels");
+  check((await json("/api/state",{...locationBody,locationPhotos:[{id:ownLocation,label}]})).status===400,"existing photo label editing rejects malformed Unicode");
+ }
+ check(await locationRows()===beforeMalformedLabels && JSON.stringify(await diskSnapshot())===JSON.stringify(beforeMalformedLabelFiles),"malformed photo labels preserve the stored gallery and files");
+ check((await pool.query("SELECT count(*)::int AS n FROM entities WHERE name='Malformed photo label location'")).rows[0].n===0 && (await pool.query("SELECT count(*)::int AS n FROM activity_log")).rows[0].n===beforeMalformedLabelAudits,"malformed photo labels create no location or audit entries");
+ const locationUpdate=await uploadLocation(locationBody);const locationState=await locationUpdate.json();check(locationUpdate.ok,"existing location photo replaced");
+ check(locationState.locationPhotos.find(p=>p.locationId==="sephora-store").label==="New own location 📍" && (await inventory()).locationPhotos.find(p=>p.locationId==="sephora-store").label==="New own location 📍","valid supplementary Unicode photo label is preserved after persistence");
  const newLocation=locationState.locationPhotos.find(p=>p.locationId==="sephora-store").id;
  await verifyStaleDeletion(replacedState, "replacing a descendant's location photo invalidates parent deletion");
  check((await fs.stat(path.join(locationDir,"clients/client-sephora",newLocation+".webp"))).isFile(),"new location photo saved under Sephora folder");

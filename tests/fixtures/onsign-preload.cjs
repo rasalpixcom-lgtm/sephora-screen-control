@@ -2,10 +2,16 @@
 const original = globalThis.fetch;
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- Node loads this fixture with --require before the standalone server.
 const { sectionPlayer } = require("./onsign-expanded.cjs");
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- Loaded only by the server test process.
+const { appendFileSync } = require("node:fs");
 const longPlayers = process.env.ONSIGN_TEST_LONG_NAMES === "true" ? Array.from({ length: 30 }, (_, index) => ({ id: `long-player-${index}`, name: `Sephora long-name player ${String(index).padStart(2, "0")} - ${"Mall location and display description - ".repeat(5)}${"UnbrokenPlayerName".repeat(12)}` })) : [];
 globalThis.fetch = async (url, options) => {
   if (String(url) !== "https://api.onsign.tv/graphql") return original(url, options);
   if (options.headers.Authorization !== "token onsign-test-token") throw new Error("Unexpected test credentials");
+  if (process.env.ONSIGN_TEST_OUTAGE_LOG) {
+    appendFileSync(process.env.ONSIGN_TEST_OUTAGE_LOG, "request\n");
+    return Response.json({ error: "Simulated OnSign outage" }, { status: 503 });
+  }
   const { query, variables } = JSON.parse(options.body);
   if (!query.startsWith("query ")) throw new Error("Unexpected write request");
   if (query.includes("query Organizations")) return Response.json({ data: { organizations: {

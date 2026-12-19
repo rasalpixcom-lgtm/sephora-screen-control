@@ -572,7 +572,25 @@ try{
  const long=lib.whatsAppMessageText({...message,kind:"recovery",rows:Array.from({length:100},(_,i)=>({...row,screenName:"Screen "+i,resolvedAt:at(10).toISOString()}))});
  check(long===null,"oversized recovery reports cannot produce a partial chat message");
  check(lib.whatsAppMessageText({...message,kind:"recovery",rows:[{...row,resolvedAt:at(10).toISOString()}]}).includes("Outage lasted: 10m"),"recovery duration ends when the preview recovers");
- provider=http.createServer(async(req,res)=>{let content="";for await(const chunk of req)content+=chunk;requests.push({url:req.url,method:req.method,type:req.headers["content-type"],form:Object.fromEntries(new URLSearchParams(content))});res.setHeader("Content-Type","application/json");if(mode==="http500"){res.statusCode=500;res.end("{}");}else if(mode==="http401"){res.statusCode=401;res.end("{}");}else if(mode==="disconnect")res.destroy();else if(mode==="invalid")res.end("invalid-json");else if(mode==="large")res.end("X".repeat(70000));else if(mode==="reject")res.end(JSON.stringify({sent:"false",error:"private test token fake-whatsapp-test-token"}));else res.end(JSON.stringify({sent:mode==="boolean"?true:"true",message:"ok",id:12345}));});
+ const providerIds = new Map([["invalid-id","bad\0id"],["invalid-unicode-id","bad\ud800id"],["invalid-low-surrogate-id","bad\udc00id"],
+  ["unicode-id","message📺"],["long-unicode-id","x".repeat(99)+"📺"]]);
+ provider=http.createServer(async(req,res)=>{
+  let content="";for await(const chunk of req)content+=chunk;
+  requests.push({url:req.url,method:req.method,type:req.headers["content-type"],form:Object.fromEntries(new URLSearchParams(content))});
+  res.setHeader("Content-Type","application/json");
+  if(mode==="http500"){res.statusCode=500;res.end("{}");}
+  else if(mode==="http401"){res.statusCode=401;res.end("{}");}
+  else if(mode==="disconnect")res.destroy();
+  else if(mode==="invalid")res.end("invalid-json");
+  else if(mode==="large")res.end("X".repeat(70000));
+  else if(mode==="invalid-utf8")res.end(Buffer.concat([Buffer.from('{"sent":true,"id":"'),Buffer.from([0xff]),Buffer.from('"}')]));
+  else if(mode==="reject")res.end(JSON.stringify({sent:"false",error:"private test token fake-whatsapp-test-token"}));
+  else if(mode==="error-only")res.end(JSON.stringify({error:"private test token fake-whatsapp-test-token"}));
+  else if(mode==="contradictory-boolean")res.end(JSON.stringify({sent:true,id:12345,error:"private test token fake-whatsapp-test-token"}));
+  else if(mode==="contradictory-string")res.end(JSON.stringify({sent:"true",id:12345,error:{message:"private test token fake-whatsapp-test-token"}}));
+  else if(mode==="falsy-error")res.end(JSON.stringify({sent:true,id:12345,error:false}));
+  else res.end(JSON.stringify({sent:mode==="boolean"?true:"true",message:"ok",id:providerIds.get(mode)??12345}));
+ });
  await new Promise(resolve=>provider.listen(0,"127.0.0.1",resolve));process.env.ULTRAMSG_TEST_ORIGIN="http://127.0.0.1:"+provider.address().port;
  check((await lib.sendWhatsAppMessage(message)).providerId==="12345","transport accepts UltraMsg string success response and records provider id");
  const wire=requests.at(-1);check(wire.method==="POST"&&wire.url==="/instance8591/messages/document"&&wire.type==="application/x-www-form-urlencoded","provider request uses POST form data without token in the URL");
@@ -594,7 +612,21 @@ try{
  const beforePdfFailure=requests.length;await assert.rejects(()=>lib.sendWhatsAppMessage({...message,rows:[]}),error=>error.code==="pdf"&&!error.uncertain);
  check(requests.length===beforePdfFailure,"PDF generation errors fail before any provider request or text fallback");
  mode="boolean";check((await lib.sendWhatsAppMessage(message)).providerId==="12345","transport also accepts boolean success response");
- for(const [failureMode,code,uncertain] of [["disconnect","uncertain",true],["http500","uncertain",true],["http401","rejected",false],["invalid","uncertain",true],["large","uncertain",true],["reject","rejected",false]]){mode=failureMode;await assert.rejects(()=>lib.sendWhatsAppMessage(message),error=>error.code===code&&error.uncertain===uncertain&&!error.message.includes("fake-whatsapp-test-token"));check(true,"provider "+failureMode+" is safely classified without leaking credentials");}mode="accept";
+ mode="falsy-error";check((await lib.sendWhatsAppMessage(message)).providerId==="12345","a falsy error field does not contradict provider acceptance");
+ mode="unicode-id";check((await lib.sendWhatsAppMessage(message)).providerId==="message📺","transport preserves valid Unicode provider IDs");
+ mode="long-unicode-id";check((await lib.sendWhatsAppMessage(message)).providerId==="x".repeat(99),"truncating provider IDs preserves complete Unicode characters");
+ for(const [failureMode,code,uncertain] of [["disconnect","uncertain",true],["http500","uncertain",true],["http401","rejected",false],["invalid","uncertain",true],["large","uncertain",true],["reject","rejected",false],["error-only","rejected",false],["contradictory-boolean","uncertain",true],["contradictory-string","uncertain",true],["invalid-id","uncertain",true],["invalid-unicode-id","uncertain",true],["invalid-low-surrogate-id","uncertain",true],["invalid-utf8","uncertain",true]]){mode=failureMode;await assert.rejects(()=>lib.sendWhatsAppMessage(message),error=>error.code===code&&error.uncertain===uncertain&&!error.message.includes("fake-whatsapp-test-token"));check(true,"provider "+failureMode+" is safely classified without leaking credentials");}mode="accept";
+ for(const ambiguousMode of ["invalid-id","invalid-unicode-id","contradictory-boolean","contradictory-string"]){
+  await reset();await settings({recipients:[one],thresholdMinutes:1,groupingMinutes:1,recoveryEmail:false});
+  await observe("a",0);await observe("a",20);await processAt(20,lib.sendWhatsAppMessage);
+  const beforeSend=requests.length;
+  mode=ambiguousMode;await observe("a",21);await processAt(21,lib.sendWhatsAppMessage);
+  const {rows:[delivery]}=await pool.query(`SELECT d.status AS delivery_status,d.error_code,d.provider_id,q.status,q.retry_at
+    FROM whatsapp_alert_delivery d JOIN whatsapp_alert_queue q ON q.delivery_id=d.id`);
+  assert.deepEqual(delivery,{delivery_status:"uncertain",error_code:"uncertain",provider_id:null,status:"uncertain",retry_at:null},ambiguousMode);
+  mode="accept";await observe("a",25);await processAt(25,lib.sendWhatsAppMessage);
+  check(requests.length===beforeSend+1,ambiguousMode+" provider response becomes uncertain without leaving a sending record or automatically resending");
+ }
  const closedProbe=net.createServer();await new Promise(resolve=>closedProbe.listen(0,"127.0.0.1",resolve));const closedPort=closedProbe.address().port;await new Promise(resolve=>closedProbe.close(resolve));const savedOrigin=process.env.ULTRAMSG_TEST_ORIGIN;process.env.ULTRAMSG_TEST_ORIGIN="http://127.0.0.1:"+closedPort;
  await assert.rejects(()=>lib.sendWhatsAppMessage(message),error=>error.code==="connection"&&!error.uncertain);check(true,"refused connections are definite failures eligible for automatic retry");process.env.ULTRAMSG_TEST_ORIGIN=savedOrigin;
 

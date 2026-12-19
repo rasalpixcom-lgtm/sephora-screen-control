@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { cmsId } from "./cms-support";
 import type { ContentMediaFolder } from "./content-requests";
 import type { ServerDatabase } from "./database";
-import { RequestError } from "./request";
+import { RequestError, validDatabaseText } from "./request";
 
 export function readContentFolderId(value: unknown): string | undefined {
   if (value === undefined) return;
@@ -35,7 +35,7 @@ export async function createContentFolder(db: ServerDatabase, value: unknown) {
 
 export async function renameContentFolder(db: ServerDatabase, id: unknown, value: unknown, expectedName: unknown) {
   const folderId = readContentFolderId(id);
-  if (!folderId || typeof expectedName !== "string") throw new RequestError("Choose a valid folder to rename.");
+  if (!folderId || typeof expectedName !== "string" || !validDatabaseText(expectedName)) throw new RequestError("Choose a valid folder to rename.");
   const name = contentFolderName(value);
   try {
     const folder = await db.prepare("UPDATE content_media_folders SET name=? WHERE id=? AND name=? RETURNING id,name")

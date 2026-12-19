@@ -73,12 +73,19 @@ export async function sendWhatsAppMessage(message:WhatsAppMessage):Promise<{prov
   let result:{sent?:unknown;id?:unknown;error?:unknown};
   try{
     if(!response.body)throw new Error();
-    const reader=response.body.getReader(),decoder=new TextDecoder();let content="",bytes=0;
+    const reader=response.body.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});let content="",bytes=0;
     try{for(;;){const chunk=await reader.read();if(chunk.done)break;bytes+=chunk.value.byteLength;if(bytes>65536){await reader.cancel();throw new Error();}content+=decoder.decode(chunk.value,{stream:true});}content+=decoder.decode();}
-    finally{reader.releaseLock();}
+    finally{void reader.cancel().catch(()=>{});reader.releaseLock();}
     result=JSON.parse(content);if(!result||typeof result!=="object"||Array.isArray(result))throw new Error();
   }catch{throw new WhatsAppSendError("uncertain",true);}
+  const sent = result.sent === true || result.sent === "true";
+  // Contradictory acceptance and error signals may mean the message was delivered.
+  if (sent && result.error) throw new WhatsAppSendError("uncertain", true);
   if(result.error||result.sent===false||result.sent==="false")throw new WhatsAppSendError("rejected");
-  if(result.sent!==true&&result.sent!=="true")throw new WhatsAppSendError("uncertain",true);
-  return {providerId:typeof result.id==="string"||typeof result.id==="number"?String(result.id).slice(0,100):null};
+  if(!sent)throw new WhatsAppSendError("uncertain",true);
+  const id=typeof result.id==="string"||typeof result.id==="number"?String(result.id):null;
+  if(id!==null&&(!id.isWellFormed()||/[\u0000-\u001f\u007f]/.test(id)))throw new WhatsAppSendError("uncertain",true);
+  const providerId=id?.slice(0,100)??null;
+  // Truncating an otherwise valid ID must preserve complete Unicode characters.
+  return {providerId:providerId!==null&&!providerId.isWellFormed()?providerId.slice(0,-1):providerId};
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import net from "node:net";
 import fs from "node:fs";
@@ -20,6 +20,9 @@ const pool = new pg.Pool({ connectionString: testUrl.toString() });
 let server, media, logs = "", created = false, checks = 0;
 const uiFinished = path.resolve(".server-runtime/onsign-ui-finished");
 const check = (value, message) => { assert.ok(value, message); checks++; console.log("PASS " + message); };
+const stopServer = async () => {
+  if (server && server.exitCode === null && server.signalCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+};
 try {
   await adminPool.query(`CREATE DATABASE "${databaseName}"`); created = true;
   await migrate(pool); await migrate(pool);
@@ -31,36 +34,68 @@ try {
   const photoDirectory = media.env.SCREEN_PHOTO_DIR;
   const screenClientDirectory = path.join(photoDirectory, "clients/client-sephora");
   const locationClientDirectory = path.join(media.env.LOCATION_PHOTO_DIR, "clients/client-sephora");
-  server = spawn(process.execPath, ["--require", path.resolve("tests/fixtures/onsign-preload.cjs"), path.resolve(".next/standalone/server.js")], {
-    cwd: process.cwd(), env: { ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), AUTH_URL: origin,
-      AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "onsign-admin@example.test",
-      AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
-      PIXCOM_CLIENT_INTEGRATIONS: "", ONSIGN_API_TOKEN: "onsign-test-token", ONSIGN_ORGANIZATION_ID: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
-    }, stdio: ["ignore", "pipe", "pipe"],
-  });
-  server.stdout.on("data", chunk => { logs += chunk; }); server.stderr.on("data", chunk => { logs += chunk; });
-  let ready = false;
-  for (let i = 0; i < 80; i++) {
-    try { if ((await fetch(origin + "/api/health")).ok) { ready = true; break; } } catch {}
-    if (server.exitCode !== null) break;
-    await new Promise(resolve => setTimeout(resolve, 300));
+  const serverEnv = { ...process.env, ...media.env, COMPLAINT_ALERTS_ENABLED: "false", PORT: String(port), HOSTNAME: "127.0.0.1", DATABASE_URL: testUrl.toString(), AUTH_URL: origin,
+    AUTH_ADDITIONAL_ORIGINS: "", AUTH_SECRET: crypto.randomBytes(48).toString("hex"), AUTH_ADMIN_EMAIL: "onsign-admin@example.test",
+    AUTH_BOOTSTRAP_HASH: crypto.createHash("sha256").update(token).digest("hex"), AUTH_BOOTSTRAP_EXPIRES: String(Date.now() + 600000),
+    PIXCOM_CLIENT_INTEGRATIONS: "", ONSIGN_API_TOKEN: "onsign-test-token", ONSIGN_ORGANIZATION_ID: "", ALERT_EMAIL_USER: "", ALERT_EMAIL_APP_PASSWORD: "", ULTRAMSG_TOKEN: "",
+  };
+  async function startServer(outageLog = "") {
+    server = spawn(process.execPath, ["--require", path.resolve("tests/fixtures/onsign-preload.cjs"), path.resolve(".next/standalone/server.js")], {
+      cwd: process.cwd(), env: { ...serverEnv, ONSIGN_TEST_OUTAGE_LOG: outageLog }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    server.stdout.on("data", chunk => { logs += chunk; }); server.stderr.on("data", chunk => { logs += chunk; });
+    for (let i = 0; i < 80; i++) {
+      try { if ((await fetch(origin + "/api/health")).ok) return; } catch {}
+      if (server.exitCode !== null || server.signalCode !== null) break;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    assert.fail("test server starts: " + logs.slice(-2000));
   }
-  assert.ok(ready, "test server starts: " + logs.slice(-2000));
+  const outageLog = path.join(media.env.CONTENT_VIDEO_DIR, "onsign-outage-requests.log");
+  await startServer(outageLog);
   const request = (route, body, cookie = "", extra = {}) => fetch(origin + route, { method: body === undefined ? "GET" : "POST", headers: { Origin: origin, "Content-Type": "application/json", Cookie: cookie, ...extra }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   check((await request("/api/onsign")).status === 401, "API requires authentication");
   check((await request("/api/activate", { token, password })).ok, "isolated admin account is activated");
   const login = await request("/api/auth/sign-in/email", { email: "onsign-admin@example.test", password });
   const cookie = login.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
   check(login.ok, "isolated admin can sign in");
-  const listResponse = await request("/api/onsign", undefined, cookie), list = await listResponse.json();
-  check(listResponse.ok && list.players.length === (process.env.ONSIGN_TEST_LONG_NAMES === "true" ? 32 : 2) && list.players[0].name === "Abu Dhabi Player", "authenticated endpoint discovers Sephora on a later organization page and returns only its paginated players");
-  check(listResponse.headers.get("cache-control") === "no-store", "device information is not cached by browsers");
   async function create(type, name, parentId = null, extra = {}) {
     const response = await request("/api/state", { action: "create", type, name, parentId, ...extra }, cookie);
     assert.ok(response.ok, await response.clone().text());
     return (await response.json()).entities.find(item => item.name === name && item.type === type);
   }
   const country = await create("country", "Test country"), region = await create("region", "Test region", country.id), location = await create("store", "Test location", region.id);
+  const outageScreen = await create("screen", "Unlinked outage fixture", location.id);
+  const unlinkedSnapshot = await request("/api/onsign?view=filters", undefined, cookie);
+  const unlinkedData = await unlinkedSnapshot.json();
+  check(unlinkedSnapshot.ok && unlinkedData.configured && unlinkedData.players.length === 0, "unlinked inventory filter options remain available during an OnSign outage");
+  async function checkOutagePdf(query, count, message) {
+    const response = await request(`/api/reports/screens/pdf?${query}`, undefined, cookie);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    check(response.ok && response.headers.get("content-type") === "application/pdf" && bytes.subarray(0, 5).toString() === "%PDF-", message);
+    if (process.env.PDF_TEST_PYTHON) {
+      const text = execFileSync(process.env.PDF_TEST_PYTHON, ["-c", "import io,sys\nfrom pypdf import PdfReader\nprint('\\n'.join(p.extract_text() or '' for p in PdfReader(io.BytesIO(sys.stdin.buffer.read())).pages))"], { input: bytes, encoding: "utf8" });
+      assert.ok(text.split(/\r?\n/).some(line => line.trim() === `${count} ${count === 1 ? "screen" : "screens"}`), "filtered PDF contains the expected inventory count");
+    }
+  }
+  await checkOutagePdf("connectivity=%40unlinked", 1, "unlinked filter exports without OnSign during an outage");
+  await checkOutagePdf("connectivity=v:Connected", 0, "an entirely unlinked inventory has no connected candidates without OnSign");
+  const linkedOutageScreen = await create("screen", "Linked outage fixture", location.id);
+  // Simulate a previously saved link without attempting to validate it against the unavailable provider.
+  await pool.query("UPDATE entities SET onsign_player_id = 'player-1' WHERE id = $1", [linkedOutageScreen.id]);
+  await checkOutagePdf("os=%40unlinked&ssid=%40unlinked", 1, "combined unlinked filters omit linked screens without consulting OnSign");
+  await checkOutagePdf("connectivity=%40unlinked&ssid=v:DSI", 0, "incompatible unlinked and Wi-Fi filters return an empty PDF during an outage");
+  await checkOutagePdf("search=Unlinked%20outage&os=%40unknown", 0, "search filtering to unlinked candidates avoids OnSign data requests");
+  await checkOutagePdf("search=NoMatchingOutageScreen&connectivity=v:Connected", 0, "no inventory candidates returns an empty PDF without OnSign");
+  check(!fs.existsSync(outageLog), "local-only and logically empty filters never contact the unavailable provider");
+  check((await request("/api/reports/screens/pdf?connectivity=v:Connected", undefined, cookie)).status === 503 && fs.existsSync(outageLog), "linked connectivity filters continue to report genuine provider failures");
+  await pool.query("DELETE FROM entities WHERE id = ANY($1::text[])", [[outageScreen.id, linkedOutageScreen.id]]);
+  // Start with a fresh OnSign cache for the healthy provider tests, preserving the login.
+  await stopServer();
+  await startServer();
+  const listResponse = await request("/api/onsign", undefined, cookie), list = await listResponse.json();
+  check(listResponse.ok && list.players.length === (process.env.ONSIGN_TEST_LONG_NAMES === "true" ? 32 : 2) && list.players[0].name === "Abu Dhabi Player", "authenticated endpoint discovers Sephora on a later organization page and returns only its paginated players");
+  check(listResponse.headers.get("cache-control") === "no-store", "device information is not cached by browsers");
   const screen = await create("screen", "Dubai Screen", location.id, { onsignPlayerId: "player-1", liveUrl: "https://example.test/preview" });
   check((await request("/api/onsign?view=filters")).status===401,"OnSign filter snapshot requires authentication");
   check((await request("/api/onsign?view=invalid",undefined,cookie)).status===400,"invalid OnSign list view rejected");
@@ -337,7 +372,7 @@ try {
     fs.rmSync(uiFinished, { force: true });
   }
 } finally {
-  if (server && server.exitCode === null) { const exit = once(server, "exit"); server.kill(); await exit; }
+  await stopServer();
   await media?.dispose();
   await closeTestPool(pool);
   if (created) await adminPool.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);

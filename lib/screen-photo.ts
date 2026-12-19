@@ -1,7 +1,7 @@
 import sharp from "sharp";
 import { activeClientId } from "./client-workspace";
 import { privatePhotoStorage } from "./private-photo-storage";
-import { readObject, RequestError } from "./request";
+import { parseUtf8FormData, readObject, RequestError } from "./request";
 import { screenPhotoLimit, screenPhotoTypes } from "./screen-photo-shared";
 
 const storage = () => privatePhotoStorage("screen", activeClientId());
@@ -53,7 +53,7 @@ export async function readScreenMutation(request: Request) {
     }
   } finally { reader.releaseLock(); }
   let form: FormData;
-  try { form = await new Response(Buffer.concat(chunks), { headers: { "Content-Type": request.headers.get("content-type")! } }).formData(); }
+  try { form = await parseUtf8FormData(Buffer.concat(chunks), request.headers.get("content-type")!); }
   catch { throw new RequestError("Invalid photo upload."); }
   if (Array.from(form.keys()).some(key => !["metadata", "photo"].includes(key)) || form.getAll("metadata").length !== 1 || form.getAll("photo").length > 1) throw new RequestError("Send one screen photo.");
   const metadata = form.get("metadata"), file = form.get("photo");

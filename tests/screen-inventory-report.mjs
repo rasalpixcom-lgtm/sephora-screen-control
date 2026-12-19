@@ -28,6 +28,14 @@ try {
   assert.equal(one.subarray(0, 5).toString(), "%PDF-");
   assert.equal((one.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length, 1);
   assert.ok(!one.includes(Buffer.from("private-preview-token")) && !one.includes(Buffer.from("private-photo-key")));
+  const multilineCountry = `United${"\n".repeat(50)}Emirates`;
+  const multilineRows = screenInventoryRows(entities.map(item => item.id === "uae" ? { ...item, name: multilineCountry } : item), { ...all, countryId: "uae" });
+  const multilinePdf = await renderScreenInventoryPdf(multilineRows, { ...all, countryId: "uae" }, { country: multilineCountry });
+  assert.equal((multilinePdf.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length, 1, "multiline country filter labels leave room for the table");
+  const wideValue = "\u{10FFFD}".repeat(256);
+  const extremeFilters = { ...all, search: "\u{10FFFD}".repeat(100), countryId: "uae", regionId: "dubai", storeId: "mall", connectivity: "v:Connected", ssid: `v:${wideValue}`, os: `v:${wideValue}` };
+  const extremePdf = await renderScreenInventoryPdf(multilineRows.slice(0, 1), extremeFilters, { country: wideValue, region: wideValue, location: wideValue });
+  assert.equal((extremePdf.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length, 1, "maximum OnSign values and long geography labels leave room for screen rows");
   const many = [...Array(75)].map((_, index) => entity(`screen-${index}`, "screen", index % 10 === 0 ? `Display ${index} - ${"Long label ".repeat(6)}` : `Display ${index}`, "mall"));
   const pages = await renderScreenInventoryPdf(screenInventoryRows([...entities.slice(0, 3), ...many], all), all);
   assert.ok((pages.toString("latin1").match(/\/Type\s*\/Page\b/g) || []).length > 1);

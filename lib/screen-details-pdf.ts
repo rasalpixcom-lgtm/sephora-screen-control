@@ -51,6 +51,17 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     return reportText.draw(value, x, at, w, size, color, face);
   }
   function newPage() { doc.addPage(); y = 42; }
+  function heading(value: string, size: number, color: string, face: string, gap: number) {
+    // Collapse legacy embedded line breaks in names. Very long imported names
+    // still retain every word, with continuation on subsequent pages.
+    const lineHeight = size * 1.4;
+    for (const line of wrap(value.replace(/\s+/g, " "), width, size, face)) {
+      if (y + lineHeight > bottom) newPage();
+      reportText.drawLine(line, left, y, size, color, face);
+      y += lineHeight;
+    }
+    y += gap;
+  }
   function sectionTitle(title: string) {
     doc.rect(left, y, 3, 16).fill(accent);
     y += draw(title, left + 12, y, width - 12, 12, ink, bold) + 12;
@@ -87,8 +98,11 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     if (!items.length) return;
     for (let i = 0; i < items.length; i++) {
       if (i % 2 === 0) { newPage(); sectionTitle(`${title} (${items.length})`); }
-      const top = i % 2 === 0 ? 80 : 431, boxY = top + 28, boxH = 302;
-      draw(items[i].label, left, top, width, 10, ink, bold);
+      const top = i % 2 === 0 ? 80 : 431;
+      const labelHeight = draw(items[i].label.replace(/\s+/g, " "), left, top, width, 10, ink, bold);
+      // Keep the bottom of each photo slot fixed, while reserving the measured
+      // caption height. Location photo labels are bounded to 80 characters.
+      const boxY = top + Math.max(28, labelHeight + 6), boxH = top + 330 - boxY;
       doc.roundedRect(left, boxY, width, boxH, 5).fill(soft);
       let jpeg: Buffer | null = null;
       if (items[i].bytes) {
@@ -110,25 +124,31 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
     y += 48;
     doc.moveTo(left, y).lineTo(left + width, y).strokeColor(accent).lineWidth(1.4).stroke();
     y += 18;
-    y += draw(report.name, left, y, width, 18, ink, bold) + 8;
-    y += draw([report.location, report.region, report.country].filter(Boolean).join(" · ") || "Location not recorded", left, y, width, 10, muted) + 18;
+    heading(report.name, 18, ink, bold, 8);
+    heading([report.location, report.region, report.country].filter(Boolean).join(" · ") || "Location not recorded", 10, muted, regular, 18);
     const resolutionField = isScreenType(report.screenType) ? summaryResolutions[report.screenType] : null;
     const resolution = resolutionField && report.hardware[resolutionField.section]?.[resolutionField.key];
     const resolutionLabel = resolutionField?.label ?? "Screen resolution (px)";
-    const summary = [["Screen ID", report.id], ["Screen type", report.screenType || "Not specified"], [resolutionLabel, resolution || "Not recorded"]];
+    const summary: [string, string][] = [["Screen ID", report.id], ["Screen type", report.screenType || "Not specified"], [resolutionLabel, resolution || "Not recorded"]];
     const padding = 14, gap = 20, cellWidth = (width - padding * 2 - gap) / 2;
     const rowHeights = [0, 1].map(row => Math.max(...summary.slice(row * 2, row * 2 + 2).map(([, value]) => 16 + wrap(value, cellWidth, 9, bold).length * 12.6)));
     const summaryHeight = padding * 2 + rowHeights.reduce((sum, height) => sum + height, 0) + 12;
-    if (y + summaryHeight > bottom) newPage();
-    doc.roundedRect(left, y, width, summaryHeight, 6).fillAndStroke(soft, border);
-    let rowY = y + padding;
-    summary.forEach(([label, value], index) => {
-      if (index === 2) rowY += rowHeights[0] + 12;
-      const x = left + padding + (index % 2) * (cellWidth + gap);
-      draw(label, x, rowY, cellWidth, 7.5, muted);
-      draw(value, x, rowY + 16, cellWidth, 9, value === "Not recorded" ? muted : ink, bold);
-    });
-    y += summaryHeight + 22;
+    if (summaryHeight > bottom - 42) {
+      // A legacy identifier can contain enough lines to exceed an entire
+      // page. Reuse the paginated table so its complete value remains visible.
+      table("Screen information", summary);
+    } else {
+      if (y + summaryHeight > bottom) newPage();
+      doc.roundedRect(left, y, width, summaryHeight, 6).fillAndStroke(soft, border);
+      let rowY = y + padding;
+      summary.forEach(([label, value], index) => {
+        if (index === 2) rowY += rowHeights[0] + 12;
+        const x = left + padding + (index % 2) * (cellWidth + gap);
+        draw(label, x, rowY, cellWidth, 7.5, muted);
+        draw(value, x, rowY + 16, cellWidth, 9, value === "Not recorded" ? muted : ink, bold);
+      });
+      y += summaryHeight + 22;
+    }
     for (const section of hardwareSectionsForType(report.screenType)) {
       const fields = displayHardwareFields(section, report.hardware[section] || {});
       const definitions = hardwareSections[section].fields.filter(([key]) => section !== resolutionField?.section || key !== resolutionField?.key);
@@ -149,11 +169,16 @@ export async function renderScreenDetailsPdf(report: ScreenDetailsReport, genera
       await photos("Location photos", report.locationPhotos);
     }
     const generated = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Dubai" }).format(generatedAt) + " GST";
+    const footerSuffix = ` Screen Control | Generated ${generated}`;
+    const clientName = activeClientName().replace(/\s+/g, " ");
+    const footerWidth = width - 80;
+    const footerClient = reportText.measure(clientName + footerSuffix, 7, regular) <= footerWidth ? clientName
+      : `${wrap(clientName, footerWidth - reportText.measure("..." + footerSuffix, 7, regular), 7)[0]}...`;
     const pages = doc.bufferedPageRange();
     for (let i = 0; i < pages.count; i++) {
       doc.switchToPage(i); doc.page.margins.bottom = 10;
       doc.moveTo(left, doc.page.height - 42).lineTo(left + width, doc.page.height - 42).strokeColor(border).lineWidth(.5).stroke();
-      draw(`${activeClientName()} Screen Control | Generated ${generated}`, left, doc.page.height - 30, width - 80, 7, muted);
+      reportText.drawLine(footerClient + footerSuffix, left, doc.page.height - 30, 7, muted, regular);
       draw(`Page ${i + 1} of ${pages.count}`, left + width - 65, doc.page.height - 30, 65, 7, muted);
     }
     doc.end();

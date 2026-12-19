@@ -5,6 +5,7 @@ import { useUnsavedWork } from "@/hooks/use-unsaved-work";
 import { ArrowLeft, Check, Download, FileText, Film, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { clientFetch } from "@/lib/client-fetch";
+import { cmsPlaybackEndLabel } from "@/lib/cms-support";
 import type { ContentRequestAssignee } from "@/lib/content-request-assignee";
 import { pendingReviewNotes } from "@/lib/content-request-review-drafts";
 import {
@@ -103,7 +104,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const finalReportsSection = useRef<HTMLDetailsElement>(null);
   const finalReportsRequest = useRef<AbortController | null>(null);
   const loadRequest = useRef<{ controller: AbortController; purpose: "list" | "edit" } | null>(null);
-  const canEditReviewNote = Boolean(admin && saved && !saved.orphanedDraft && saved.status !== "complete");
+  const canEditReviewNote = Boolean(admin && saved && !saved.orphanedDraft && saved.status !== "complete" && !saved.historicalCmsOnly);
   const savedReviewNote = saved?.reviewNote ?? "";
   const reviewNote = canEditReviewNote ? reviewNoteDraft ?? savedReviewNote : savedReviewNote;
   const reviewNoteDirty = canEditReviewNote && reviewNote !== savedReviewNote;
@@ -435,7 +436,7 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
   const byAsset = useMemo(() => new Map(mediaLoaded ? media.assets.map(asset => [asset.id, asset]) : []), [media.assets, mediaLoaded]);
   const canCreateCms = saved?.targets.some(target =>
     target.assetId && target.match === "ready" && !target.cmsId && !target.archived);
-  const canReassign = saved?.status === "changes_requested" || saved?.orphanedDraft;
+  const canReassign = !saved?.historicalCmsOnly && (saved?.status === "changes_requested" || saved?.orphanedDraft);
   const releasableCmsScreenIds = new Set(saved?.releasableCmsScreenIds);
   function addScreens(ids: string[]) {
     if (!editingDraft || inventoryStale || locked) return;
@@ -643,6 +644,8 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
                 <span className="cr-status" data-status={target.progress}>{progressNames[target.progress]}</span>
                 {target.playbackVerified && target.progress !== "verified" && <span className="cr-status" data-status="verified">Playback verified</span>}
               </div>
+              {target.cmsPlaybackEnd !== undefined && <small>CMS playback end · {cmsPlaybackEndLabel(target.cmsPlaybackEnd)}{target.cmsPlaybackEndOverridden &&
+                (!target.cmsPlaybackEnd || (saved.playbackEnd && target.cmsPlaybackEnd > saved.playbackEnd) ? " · Extended" : " · Custom screen date")}</small>}
               {admin && releasableCmsScreenIds.has(target.screen.id) && <small>Can be released for correction</small>}
             </div>
             <div className="cr-actions">
@@ -653,17 +656,18 @@ export default function ContentRequestsPanel({ admin = false, adminAccountId, cl
         </section>
         {admin && <section className="adm-panel cr-panel">
           <h2>{saved.orphanedDraft ? "Recover draft" : "Review request"}</h2>
+          {saved.historicalCmsOnly && <p className="cr-hint">This request contains only historical CMS updates.</p>}
           {saved.orphanedDraft
             ? <p className="cr-hint">The current uploader no longer has access to this client. Assign the draft to an enabled uploader so it can be finished or cleared.</p>
             : canEditReviewNote && <label>Note visible to the client<textarea maxLength={600} rows={3} disabled={locked} value={reviewNote} onChange={event => updateReviewNote(event.target.value)}/></label>}
           <div className="cr-actions cr-review-actions">
             {!saved.orphanedDraft && <>
-              <button type="button" className="adm-secondary-btn" disabled={locked || saved.status === "in_review" || saved.status === "complete" || saved.status === "changes_requested"} onClick={() => void review("in_review")}>Start review</button>
-              <button type="button" className="adm-secondary-btn" disabled={locked || !reviewNote.trim() || saved.status === "complete"} onClick={() => void review("changes_requested")}>Request changes</button>
+              <button type="button" className="adm-secondary-btn" disabled={locked || saved.status === "in_review" || saved.status === "complete" || saved.historicalCmsOnly || saved.status === "changes_requested"} onClick={() => void review("in_review")}>Start review</button>
+              <button type="button" className="adm-secondary-btn" disabled={locked || !reviewNote.trim() || saved.status === "complete" || saved.historicalCmsOnly} onClick={() => void review("changes_requested")}>Request changes</button>
               {releasableCmsScreenIds.size > 0 && <button type="button" className="adm-secondary-btn" disabled={locked || !reviewNote.trim()} onClick={() => void review("releaseCms")}>
                 Release {releasableCmsScreenIds.size} pending {releasableCmsScreenIds.size === 1 ? "screen" : "screens"} for correction
               </button>}
-              <button type="button" className="adm-primary-btn" disabled={locked || saved.status === "changes_requested" || !canCreateCms} onClick={() => void createCms()}>Create CMS drafts</button>
+              <button type="button" className="adm-primary-btn" disabled={locked || saved.status === "changes_requested" || saved.historicalCmsOnly || !canCreateCms} onClick={() => void createCms()}>Create CMS drafts</button>
             </>}
             {canReassign && !reassignment && <button type="button" className="adm-secondary-btn" disabled={locked} onClick={() => void chooseAssignee()}>{saved.orphanedDraft ? "Reassign draft" : "Reassign request"}</button>}
           </div>

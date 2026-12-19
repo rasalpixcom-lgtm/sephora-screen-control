@@ -12,6 +12,13 @@ assert.deepEqual(valid, {
   findings: "Loose cable\nDust found", correctiveAction: "Secure cable",
 });
 assert.deepEqual(parsePpmFields({ clientProject: "", findings: "", correctiveAction: "" }), {});
+for (const key of ["clientProject", "findings", "correctiveAction", "repairOwner"]) {
+  for (const malformed of ["A\ud800B", "A\udc00B"]) {
+    assert.throws(() => parsePpmFields({ [key]: malformed }), /Enter a valid/i);
+  }
+  assert.deepEqual(parsePpmFields({ [key]: "  معدات \u{1F527}  " }), { [key]: "معدات \u{1F527}" });
+}
+assert.deepEqual(parsePpmFields({ findings: "معدات \u{1F527}\r\nChecked" }), { findings: "معدات \u{1F527}\nChecked" });
 assert.throws(() => parsePpmFields({ extra: "no" }), /valid PPM inspection/i);
 assert.throws(() => parsePpmFields({ ppmDate: "2026-02-30" }), /real date/i);
 assert.throws(() => parsePpmFields({ ppmDate: "2026-11-03", nextPpmDate: "2026-11-02" }), /cannot be before/i);

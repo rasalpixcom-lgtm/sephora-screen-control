@@ -87,6 +87,10 @@ try {
   for (const fields of [{token:"new-secret",organizationId:""},{token:"bad\nsecret",organizationId:"other-org"},{token:"x".repeat(8193),organizationId:"other-org"},{token:"new-secret",organizationId:"bad org"},{organizationId:"other-org"}]) {
     check((await save(other,null,"save",fields)).status===400,"invalid or incomplete credentials rejected");
   }
+  for (const organizationId of ["invalid\ud800org", "invalid\udc00org"]) {
+    check((await save(other,null,"save",{token:"new-secret",organizationId})).status===400,"malformed Unicode organization IDs are rejected for new settings");
+  }
+  check(!(await pool.query("SELECT 1 FROM client_onsign_settings WHERE client_id=$1",[other])).rowCount,"malformed organization IDs never create a settings record");
   check((await request("/api/client-onsign?client=missing",undefined,cookie)).status===404,"unknown clients rejected");
   check((await save(other,undefined,"disable")).status===400,"version is mandatory");
   for(const action of [["test"],["save"],["organizations"],{},null,123]) {
@@ -119,6 +123,11 @@ try {
   let current=await status(other);
   const stored=(await pool.query("SELECT encrypted_token FROM client_onsign_settings WHERE client_id=$1",[other])).rows[0].encrypted_token;
   check(stored.startsWith("v1.")&&!stored.includes("new-secret"),"database stores authenticated ciphertext rather than plaintext");
+  const beforeMalformedOrganization=(await pool.query("SELECT * FROM client_onsign_settings WHERE client_id=$1",[other])).rows[0];
+  for (const organizationId of ["invalid\ud800org", "invalid\udc00org"]) {
+    check((await save(other,current.version,"save",{token:"rotated-secret",organizationId})).status===400,"malformed Unicode organization IDs are rejected for saved settings");
+  }
+  assert.deepEqual((await pool.query("SELECT * FROM client_onsign_settings WHERE client_id=$1",[other])).rows[0],beforeMalformedOrganization,"malformed organization edits preserve all existing credentials and version fields");
   check((await save(other,null,"organizations")).status===409,"stale discovery is rejected");
   const customDiscovery=await save(other,current.version,"organizations");
   check(customDiscovery.ok&&(await customDiscovery.json()).organizations.length===2,"discovery can use an encrypted saved token without exposing it");

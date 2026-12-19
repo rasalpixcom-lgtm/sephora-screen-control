@@ -19,6 +19,10 @@ for (const section of hardwareSectionIds) {
   assert.deepEqual(parseHardwareFields(section, {}), {});
   const [key] = hardwareSections[section].fields[0];
   assert.deepEqual(parseHardwareFields(section, { [key]: "  Example  " }), { [key]: "Example" });
+  assert.deepEqual(parseHardwareFields(section, { [key]: "  معدات \u{1F527}  " }), { [key]: "معدات \u{1F527}" });
+  for (const malformed of ["A\ud800B", "A\udc00B"]) {
+    assert.throws(() => parseHardwareFields(section, { [key]: malformed }), /valid hardware details/i);
+  }
   assert.throws(() => parseHardwareFields(section, { unexpected: "value" }));
   assert.throws(() => parseHardwareFields(section, { [key]: 1 }));
   assert.throws(() => parseHardwareFields(section, { [key]: "x".repeat(201) }));

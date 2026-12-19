@@ -130,7 +130,7 @@ export function parseHardwareFields(section: HardwareSection, value: unknown): H
   if (section === "ledDisplay") { allowed.add("dimensions"); allowed.add("totalSqm"); }
   const fields: HardwareFields = {};
   for (const [key, raw] of Object.entries(value)) {
-    if (!allowed.has(key) || typeof raw !== "string") throw new Error("Enter valid hardware details.");
+    if (!allowed.has(key) || typeof raw !== "string" || !raw.isWellFormed()) throw new Error("Enter valid hardware details.");
     const trimmed = raw.trim();
     if (trimmed.length > 200 || /[\u0000-\u001f\u007f]/.test(trimmed)) throw new Error("Each detail must be 200 characters or fewer, without line breaks.");
     if (trimmed) fields[key] = trimmed;

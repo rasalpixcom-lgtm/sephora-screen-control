@@ -41,6 +41,17 @@ export const cmsReports = pgTable("cms_reports", { clientId: clientOwnership(),
   foreignKey({ name: "cms_reports_update_id_owner_fk", columns: [table.clientId, table.updateId], foreignColumns: [cmsUpdates.clientId, cmsUpdates.id] }).onDelete("no action"),
   index("cms_reports_client_idx").on(table.clientId), check("cms_reports_revision_check", sql`${table.revision} > 0`), check("cms_reports_pdf_check", sql`octet_length(${table.pdf}) <= 10485760`), uniqueIndex("cms_reports_update_revision_idx").on(table.updateId, table.revision), uniqueIndex("cms_reports_update_version_idx").on(table.updateId, table.sourceVersion)]).enableRLS();
 
+export const cmsChangeHistory = pgTable("cms_change_history", {
+  id: text("id").primaryKey(), clientId: text("client_id").notNull().references(() => clients.id, { onDelete: "restrict" }),
+  updateId: text("update_id").notNull(), changedAt: timestamp("changed_at", { withTimezone: true }).notNull(),
+  changedBy: text("changed_by").notNull(), changes: jsonb("changes").notNull(),
+}, table => [
+  pgPolicy("client_workspace", { to: "public", for: "select", using: sql`${table.clientId} = public.pixcom_workspace()` }),
+  foreignKey({ name: "cms_change_history_update_owner_fk", columns: [table.clientId, table.updateId], foreignColumns: [cmsUpdates.clientId, cmsUpdates.id] }).onDelete("no action"),
+  index("cms_change_history_update_idx").on(table.clientId, table.updateId, table.changedAt.desc(), table.id.desc()),
+  check("cms_change_history_changes_check", sql`jsonb_typeof(${table.changes}) = 'array' AND jsonb_array_length(${table.changes}) > 0`),
+]).enableRLS();
+
 export const contentMedia = pgTable("content_media", {
   id: text("id").primaryKey(),
   clientId: text("client_id").notNull().default(sql`public.pixcom_workspace()`).references(() => clients.id, { onDelete: "restrict" }),
@@ -117,6 +128,7 @@ export const contentRequests = pgTable("content_requests", {
   id: text("id").notNull(), version: text("version").notNull(), createdBy: text("created_by").notNull(), status: text("status").notNull(),
   assignedTo: text("assigned_to"),
   payload: jsonb("payload").notNull(), correctionDraft: jsonb("correction_draft"), reviewNote: text("review_note").notNull().default(""),
+  sharedReportIds: text("shared_report_ids").array().notNull().default(sql`'{}'::text[]`),
   submittedAt: timestamp("submitted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -225,6 +237,7 @@ export const screenNotes = pgTable("screen_notes", { clientId: clientOwnership()
 export const screenPpmInspections = pgTable("screen_ppm_inspections", { clientId: clientOwnership(),
   screenId: text("screen_id").primaryKey().references(() => entities.id, { onDelete: "cascade" }),
   fields: jsonb("fields").$type<Record<string, string>>().notNull().default({}),
+  repairOwner: text("repair_owner"),
   version: text("version").notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => [

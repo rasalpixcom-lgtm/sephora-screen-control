@@ -6,7 +6,7 @@ import { database, readState, serializeDisplaySelection, type Entity, type Entit
 import { DatabaseCommitUnknown, type ServerDatabase } from "@/lib/database";
 import { currentUser, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { canAccessClient, canMutate, isFullAdmin, type Role } from "@/lib/auth-policy";
-import { readObject, RequestError, requestFailure } from "@/lib/request";
+import { readObject, RequestError, requestFailure, validDatabaseText } from "@/lib/request";
 import { wallActivityDescription } from "@/lib/activity-description";
 import { OnSignApiError } from "@/lib/onsign-api";
 import { onSignApi } from "@/lib/onsign-runtime";
@@ -27,7 +27,8 @@ const inventoryNameLimit = 80;
 const types: EntityType[] = ["country", "region", "store", "screen", "group"];
 const parentType: Partial<Record<EntityType, EntityType>> = { region: "country", store: "region", screen: "store" };
 const bad = (message: string, status = 400) => NextResponse.json({ error: message }, { status });
-const validName = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= inventoryNameLimit;
+const validName = (value: unknown, keepLegacyLength = false) => typeof value === "string" && value.isWellFormed() &&
+  !value.includes("\0") && value.trim().length > 0 && (keepLegacyLength || value.trim().length <= inventoryNameLimit);
 
 function editVersion(item: Entity) {
   return createHash("sha256").update(JSON.stringify([
@@ -163,6 +164,7 @@ async function POSTHandler(request: NextRequest) {
   let verifiedPlayerId: string | null = null;
   if ((body.action === "create" || body.action === "update") && body.onsignPlayerId !== undefined && body.onsignPlayerId !== null && body.onsignPlayerId !== "") {
     if (body.type !== "screen" || !validOnSignPlayerId(body.onsignPlayerId)) return bad("Choose a valid OnSign player for this screen.");
+    if (body.action === "update" && typeof body.id === "string" && !validDatabaseText(body.id)) return bad("Choose a valid screen.");
     const previous = body.action === "update" && typeof body.id === "string" ? await database().prepare("SELECT onsign_player_id AS \"playerId\" FROM entities WHERE id = ? AND type = 'screen'").bind(body.id).first<{ playerId: string | null }>() : null;
     // Do not hold the inventory transaction lock during a network request.
     // Existing links remain editable if OnSign is temporarily unavailable.
@@ -208,7 +210,7 @@ async function POSTHandler(request: NextRequest) {
       const existing = body.action === "update" ? entity(body.id) : undefined;
       // Imported names can exceed the editor's limit. Keep an unchanged name exactly as saved.
       const keepsLegacyName = existing?.name === body.name && body.name.length > inventoryNameLimit && !!body.name.trim();
-      if (!keepsLegacyName && !validName(body.name)) return bad("Enter a valid name.");
+      if (!validName(body.name, keepsLegacyName)) return bad("Enter a valid name.");
       const name = keepsLegacyName ? body.name : body.name.trim();
       if (body.action === "update" && (!existing || existing.type !== type)) return bad("Item not found.", 404);
       if (existing && body.expectedVersion !== editVersion(existing)) return bad("This item changed. Close the form, refresh inventory, and reopen it before saving.", 409);
@@ -216,7 +218,7 @@ async function POSTHandler(request: NextRequest) {
       if (screenType !== null && (type !== "screen" || !isScreenType(screenType))) return bad("Choose LED, LCD or Video Wall for the screen type.");
       if (body.shortName !== undefined && body.shortName !== null && typeof body.shortName !== "string") return bad("Enter a valid abbreviation.");
       const shortName = body.shortName === undefined ? existing?.shortName || null : typeof body.shortName === "string" && body.shortName.trim() ? body.shortName.trim() : null;
-      if (shortName && (shortName.length > 12 || /[\u0000-\u001f\u007f]/.test(shortName))) return bad("Abbreviations must be 12 characters or fewer, without line breaks.");
+      if (shortName && (!shortName.isWellFormed() || shortName.length > 12 || /[\u0000-\u001f\u007f]/.test(shortName))) return bad("Abbreviations must be 12 characters or fewer, without line breaks.");
       if (shortName && type !== "country") return bad("Only countries can have abbreviations.");
       if (shortName && state.entities.some(item => item.type === "country" && item.shortName?.toLowerCase() === shortName.toLowerCase() && (body.action === "create" || item.id !== body.id))) return bad("A country with this abbreviation already exists.");
       if (body.parentId !== undefined && body.parentId !== null && typeof body.parentId !== "string") return bad("Choose a valid parent.");
@@ -224,7 +226,8 @@ async function POSTHandler(request: NextRequest) {
       if (!sharedLocationId && parentType[type] && entity(parentId)?.type !== parentType[type]) return bad(`Select a ${parentType[type]} first.`);
       if (!parentType[type] && parentId) return bad("This item cannot have a parent.");
       const liveUrl = typeof body.liveUrl === "string" && body.liveUrl.trim() ? body.liveUrl.trim() : null;
-      if (body.liveUrl !== undefined && body.liveUrl !== null && typeof body.liveUrl !== "string" || liveUrl && liveUrl.length > 8192) return bad("Enter a valid live link.");
+      if ((body.liveUrl !== undefined && body.liveUrl !== null && typeof body.liveUrl !== "string") ||
+        (liveUrl && (liveUrl.length > 8192 || !liveUrl.isWellFormed() || /[\u0000-\u001f\u007f]/.test(liveUrl)))) return bad("Enter a valid live link.");
       if (type === "screen" && liveUrl) {
         let parsed: URL;
         try { parsed = new URL(liveUrl); } catch { return bad("Enter a valid HTTPS live link."); }
@@ -280,7 +283,7 @@ async function POSTHandler(request: NextRequest) {
     } else if (body.action === "duplicate-group") {
       const source = entity(body.sourceGroupId);
       if (source?.type !== "group") return bad("The original group could not be found. Refresh the page and try again.", 404);
-      if (typeof body.name !== "string" || !validName(body.name) || body.name.includes("\0") || !body.name.isWellFormed()) {
+      if (typeof body.name !== "string" || !validName(body.name)) {
         return bad("Enter a valid group name of up to 80 characters.");
       }
       const name = body.name.trim();

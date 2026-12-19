@@ -8,6 +8,11 @@ export const onSignFilterValueLabel = (value: string) => value === "@unlinked" ?
 export function validOnSignScreenFilters(filters: OnSignScreenFilters) {
   return Object.entries(filters).every(([key, value]) => value === "" || value === "@unlinked" || value === "@unknown" || (value.startsWith("v:") && value.length > 2 && value.length <= 514 && !/[\u0000-\u001f\u007f]/.test(value) && (key !== "connectivity" || ["v:Connected", "v:Disconnected"].includes(value))));
 }
+export function needsOnSignScreenSnapshot(screens: readonly { onsignPlayerId?: string | null }[], filters: OnSignScreenFilters) {
+  const values = Object.values(filters).filter(Boolean);
+  // Any unlinked filter rules out all linked screens. Their provider values cannot affect the result.
+  return values.length > 0 && !values.includes("@unlinked") && screens.some(screen => !!screen.onsignPlayerId);
+}
 export function onSignScreenValues(playerId: string | null | undefined, player: OnSignFilterPlayer | undefined, key: OnSignScreenFilterKey): string[] {
   if (!playerId) return ["@unlinked"];
   if (!player) return ["@unknown"];

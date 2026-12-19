@@ -132,12 +132,15 @@ test("collects low, medium and high alerts over the fixed HTTPS routes with inde
 });
 
 test("skips malformed and out-of-scope events, and retains only the allowed fields for a valid unmapped screen", async () => {
-  const good = event(50, { screen_id: 9742, issue_label: "  Power failure  ", description: "Private report text", phone: "Private contact" });
+  const good = event(50, { screen_id: 9742, issue_label: "  Power failure 📺  ", description: "Private report text", phone: "Private contact" });
   const alerts = [null, {}, event(1, { event_id: "not-a-uuid" }), event(2, { client_id: 8 }),
     event(3, { store_id: 33 }), event(4, { complaint_id: Number.MAX_SAFE_INTEGER + 1 }),
     event(5, { screen_id: "123" }), event(6, { priority: "urgent" }),
     event(7, { created_at: "2026-02-30T01:02:03Z" }), event(8, { created_at: "2026-11-24T04:45:01+04:00" }),
-    event(9, { screen_name: "x".repeat(256) }), event(10, { issue_label: "Line\nBreak" }), good];
+    event(9, { screen_name: "x".repeat(256) }), event(10, { issue_label: "Line\nBreak" }),
+    ...["client_name", "store_name", "screen_name", "issue_label"].flatMap((field, index) => [
+      event(11 + index * 2, { [field]: "Broken\ud800text" }), event(12 + index * 2, { [field]: "Broken\udc00text" }),
+    ]), good];
   const saved = [], acked = [];
   const result = await collectComplaintAlerts(config, {
     fetch: async (_url, { method, body }) => {
@@ -151,7 +154,7 @@ test("skips malformed and out-of-scope events, and retains only the allowed fiel
   assert.deepEqual(acked, [good.event_id]);
   assert.deepEqual(saved.map(alert => alert.eventId), [good.event_id]);
   assert.equal(saved[0].sourceScreenId, 9742);
-  assert.equal(saved[0].issueLabel, "Power failure");
+  assert.equal(saved[0].issueLabel, "Power failure 📺");
   assert.equal(Object.hasOwn(saved[0], "description"), false);
   assert.equal(Object.hasOwn(saved[0], "phone"), false);
 });

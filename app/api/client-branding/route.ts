@@ -14,7 +14,7 @@ export const POST = withWorkspace(async (request: Request) => {
     if (typeof body.clientId !== "string" || !validClientId(body.clientId)) throw new RequestError("Choose a client.");
     const rename = Object.hasOwn(body, "name") || Object.hasOwn(body, "expectedName");
     const name = rename ? clientNameInput(body.name) : null;
-    if (rename && typeof body.expectedName !== "string") throw new RequestError("Reload the client before saving.");
+    if (rename && (typeof body.expectedName !== "string" || !body.expectedName.isWellFormed() || body.expectedName.includes("\0"))) throw new RequestError("Reload the client before saving.");
     const changes = [];
     for (const [kind, upload] of [["logo", file], ["background", background]] as const) {
       const change = body[kind];

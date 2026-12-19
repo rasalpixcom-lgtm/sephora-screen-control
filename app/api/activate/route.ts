@@ -2,7 +2,7 @@ import { withWorkspace } from "@/lib/client-workspace";
 const env = process.env;
 import { hashPassword } from "@/lib/password";
 import { sameOrigin, tokenHash } from "@/lib/auth";
-import { validPassword } from "@/lib/auth-policy";
+import { passwordValidationMessage, validPassword } from "@/lib/auth-policy";
 import { parseLoginId } from "@/lib/login-id.mjs";
 import { database } from "@/lib/store";
 import { readObject, RequestError, requestFailure } from "@/lib/request";
@@ -18,7 +18,7 @@ async function POSTHandler(request: Request) {
   if (typeof body.token !== "string" || !/^[a-f0-9]{64}$/.test(body.token) || env.AUTH_BOOTSTRAP_HASH !== await tokenHash(body.token) || !(Number(env.AUTH_BOOTSTRAP_EXPIRES) > now) || !env.AUTH_ADMIN_EMAIL || await db.prepare("SELECT id FROM auth_bootstrap WHERE id = 'main'").first()) return Response.json({ error: "This setup link is invalid or expired." }, { status: 400 });
     const email = parseLoginId(env.AUTH_ADMIN_EMAIL);
     if (!email) throw new RequestError("Configure a valid first Admin login ID on the server before trying again.", 503);
-  if (!validPassword(body.password)) return Response.json({ error: "Use a password between 12 and 128 characters." }, { status: 400 });
+  if (!validPassword(body.password)) return Response.json({ error: passwordValidationMessage }, { status: 400 });
   const password = await hashPassword(body.password); const id = crypto.randomUUID();
   try {
     await db.batch([

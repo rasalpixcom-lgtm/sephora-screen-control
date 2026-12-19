@@ -23,4 +23,7 @@ export function safeReturnTo(value: string | null, role: Role) {
   const page = value.startsWith("/admin") ? "admin" : value.slice(1) as WorkspacePage;
   return canOpen(role, page) ? value : roleHome(role);
 }
-export function validPassword(value: unknown): value is string { return typeof value === "string" && value.length >= 12 && value.length <= 128; }
+export const passwordValidationMessage = "Use a password between 12 and 128 characters with valid Unicode.";
+export function validPassword(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 12 && value.length <= 128 && value.isWellFormed();
+}

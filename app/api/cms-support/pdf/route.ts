@@ -2,7 +2,7 @@ import { withWorkspace } from "@/lib/client-workspace";
 import { NextRequest } from "next/server";
 import { currentUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import { cmsId, cmsSchedulingTimeLabel, sameCmsPlaybackPeriod, type CmsPayload } from "@/lib/cms-support";
+import { cmsId, cmsLatestPlaybackEnd, cmsPreparedByReportError, cmsRecordWithdrawn, cmsScreenPlaybackEnd, cmsSchedulingTimeLabel, hasCmsPreparedBy, sameCmsPlaybackPeriod, type CmsPayload } from "@/lib/cms-support";
 import { loadLinkedRequestDetails } from "@/lib/cms-support-server";
 import { renderCmsPdf, type CmsPdfSelection } from "@/lib/cms-pdf";
 import { RequestError, requestFailure } from "@/lib/request";
@@ -29,12 +29,13 @@ async function GETHandler(request: NextRequest) {
       const db = database();
       const row = await db.prepare("SELECT payload, image, version FROM cms_updates WHERE id = ?").bind(id).first<{ payload: CmsPayload; image: Buffer | null; version: string }>();
       if (!row) throw new RequestError("Content update not found.", 404);
-      if (row.payload.withdrawn) throw new RequestError("This CMS draft was withdrawn when its request was returned for correction.", 409);
+      if (cmsRecordWithdrawn(row.payload)) throw new RequestError("This withdrawn CMS update is read-only.", 409);
       const { linkedScreenIds, linkedPlaybackPeriod } = await loadLinkedRequestDetails(db, id);
       if (linkedScreenIds.length && !linkedPlaybackPeriod) throw new RequestError("Linked client requests have conflicting playback dates.", 409);
       if (linkedPlaybackPeriod && !sameCmsPlaybackPeriod(row.payload, linkedPlaybackPeriod)) {
         throw new RequestError("Restore the client's playback dates before exporting this update.", 409);
       }
+      if (!hasCmsPreparedBy(row.payload.resizedBy)) throw new RequestError(cmsPreparedByReportError, 409);
       let payload = row.payload;
       let selection: CmsPdfSelection | undefined;
       if (filtered) {
@@ -46,6 +47,10 @@ async function GETHandler(request: NextRequest) {
         selection = {
           description: cmsResultFilterDescription(filters), total: payload.screens.length,
           schedulingTimeLabel: cmsSchedulingTimeLabel(payload.screens),
+          campaignPlaybackEnd: {
+            latestEnd: cmsLatestPlaybackEnd(payload),
+            differingScreens: payload.screens.filter(screen => cmsScreenPlaybackEnd(payload, screen) !== (payload.playbackEnd ?? "")).length,
+          },
         };
         payload = { ...payload, screens };
       }

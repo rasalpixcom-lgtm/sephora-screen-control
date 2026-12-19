@@ -58,6 +58,12 @@ async function GETHandler() {
     await db.prepare("SELECT client_id, folder_id, media_id FROM content_media_folder_entries LIMIT 0").all();
     await db.prepare("SELECT id, version, status, assigned_to, correction_draft, shared_report_ids FROM content_requests LIMIT 0").all();
     await db.prepare("SELECT request_id, screen_id, cms_id FROM content_request_cms_targets LIMIT 0").all();
+    check = "CMS change history schema";
+    if (!await db.prepare(`SELECT name FROM server_migrations WHERE name = '0067_cms_change_history.sql'
+      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('public.cms_updates')
+        AND tgname = 'cms_updates_record_change_history' AND tgenabled IN ('O', 'A'))`).first()) {
+      throw new HealthCheckFailure("CMS change history migration or trigger is missing");
+    }
     check = "workspace database permissions";
     const workspaceAccess = await db.prepare(`SELECT (${workspaceGrantsSql("current_user")})
         AND NOT EXISTS (
@@ -150,8 +156,13 @@ async function GETHandler() {
     await db.prepare("SELECT client_id, screen_id, fields, repair_owner, version, updated_at FROM screen_ppm_inspections LIMIT 1").first();
     await db.prepare("SELECT client_id, screen_id, note, version, updated_at FROM screen_notes LIMIT 1").first();
     await db.prepare("SELECT client_id, screen_id, teamviewer_id, anydesk_id, version, updated_at FROM screen_remote_access LIMIT 1").first();
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0064_cms_campaign_cancellation.sql'").first()) throw new HealthCheckFailure("CMS campaign cancellation migration is missing");
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0065_cms_screen_playback_end.sql'").first()) throw new HealthCheckFailure("CMS screen playback end migration is missing");
+    if (!await db.prepare("SELECT name FROM server_migrations WHERE name = '0066_remove_cms_campaign_cancellation.sql'").first()) throw new HealthCheckFailure("CMS campaign workflow migration is missing");
+    await db.prepare("SELECT public.pixcom_cms_latest_playback_end('{}'::jsonb), public.pixcom_cms_current_playback('{}'::jsonb)").first();
     await db.prepare("SELECT client_id, id, version, payload FROM cms_updates LIMIT 1").first();
     await db.prepare("SELECT client_id, id, update_id, source_version FROM cms_reports LIMIT 1").first();
+    await db.prepare("SELECT id, client_id, update_id, changed_at, changed_by, changes FROM cms_change_history LIMIT 0").all();
     check = "email and WhatsApp alert schema";
     if (!await db.prepare("SELECT name FROM server_migrations WHERE name='0050_alert_recovery_cutoff.sql'").first()) throw new HealthCheckFailure("Recovery alert cutoff migration is missing");
     await db.prepare("SELECT client_id, id, recovery_enabled_at FROM email_alert_settings LIMIT 1").first();

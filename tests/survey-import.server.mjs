@@ -49,6 +49,10 @@ try {
   check((await call(route, base)).status === 401 && (await call(route, base, controller)).status === 403, "preview requires Admin access");
   check((await call(route, base, cookie, "POST", "https://attacker.test")).status === 403, "cross-origin preview blocked");
   check((await call(route, { ...base, screenId: "missing" }, cookie)).status === 404, "unknown target screen rejected");
+  for (const screenId of ["a\0b", "a\uD800b", "a\uDC00b"]) {
+    check((await call(route, { ...base, screenId }, cookie)).status === 400, "survey preview rejects a malformed screen reference");
+    check((await call(route, { ...base, screenId }, cookie, "PUT")).status === 400, "survey save rejects a malformed screen reference");
+  }
   check((await call(route, { ...base, text: text.replace("Pixel pitch (mm): 2.5", "Unexpected field: 2.5") }, cookie)).status === 400, "unrecognized fields block import preview");
   const preview = await getPreview();
   check(preview.screenName.startsWith("Olaya") && preview.screenType === "LED" && preview.currentType === null && preview.warnings.length >= 3, "preview identifies target, screen type, resolution discrepancy and PPM inconsistency");

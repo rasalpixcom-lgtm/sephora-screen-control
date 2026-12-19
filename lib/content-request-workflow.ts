@@ -3,8 +3,18 @@ import type { ContentRequestReport } from "./content-requests";
 import type { ServerDatabase } from "./database";
 import { RequestError } from "./request";
 
+// Preserve read-only request history from the former CMS cancellation workflow.
+export const allRequestTargetsHistorical = `COALESCE((
+  SELECT bool_and(jsonb_typeof(cms.payload->'cancellation') IS NOT DISTINCT FROM 'object')
+  FROM jsonb_array_elements(content_requests.payload->'targets') AS target
+  LEFT JOIN public.content_request_cms_targets link ON (link.client_id,link.request_id,link.screen_id)=
+    (content_requests.client_id,content_requests.id,target->'screen'->>'id')
+  LEFT JOIN public.cms_updates cms ON (cms.client_id,cms.id)=(link.client_id,link.cms_id)
+),false)`;
+
 export const startsWithinWeek = `payload->>'playbackStart' BETWEEN to_char(now() AT TIME ZONE 'Asia/Dubai','YYYY-MM-DD')
-  AND to_char((now() AT TIME ZONE 'Asia/Dubai') + interval '6 days','YYYY-MM-DD')`;
+  AND to_char((now() AT TIME ZONE 'Asia/Dubai') + interval '6 days','YYYY-MM-DD')
+  AND NOT ${allRequestTargetsHistorical}`;
 
 // An update shared by several requests may contain results belonging to another request.
 const reportFrom = `FROM public.content_requests request

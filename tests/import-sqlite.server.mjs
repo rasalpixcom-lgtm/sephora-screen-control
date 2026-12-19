@@ -47,7 +47,7 @@ try {
   assert.notEqual(run().status,0,"nonempty destination must be refused");
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM auth_user")).rows[0].n,3);
   await pool.query("TRUNCATE auth_user CASCADE");
-  await pool.query("TRUNCATE content_request_cms_targets, cms_reports, cms_updates, whatsapp_alert_queue, email_alert_queue, preview_screen_state, preview_incident, screen_hardware_sections, screen_notes, screen_ppm_inspections, screen_reference_photos, location_details, location_photos, screen_remote_access, group_members, client_geography_links, entities, activity_log");
+  await pool.query("TRUNCATE content_request_cms_targets, cms_reports, cms_change_history, cms_updates, whatsapp_alert_queue, email_alert_queue, preview_screen_state, preview_incident, screen_hardware_sections, screen_notes, screen_ppm_inspections, screen_reference_photos, location_details, location_photos, screen_remote_access, group_members, client_geography_links, entities, activity_log");
   const unexpected = new DatabaseSync(file);
   unexpected.exec('ALTER TABLE auth_user ADD COLUMN "alternate""name" TEXT');
   unexpected.close();

@@ -9,7 +9,7 @@ export async function listManagedClients(): Promise<ClientManagementData> {
 }
 export function clientNameInput(value: unknown) {
   const name = typeof value === "string" ? value.trim() : "";
-  if (!name || [...name].length > 120 || /[\u0000-\u001f\u007f]/.test(name)) throw new RequestError("Enter a client name between 1 and 120 characters.");
+  if (!name || !name.isWellFormed() || [...name].length > 120 || /[\u0000-\u001f\u007f]/.test(name)) throw new RequestError("Enter a client name between 1 and 120 characters.");
   return name;
 }
 export function clientManagementInput(body: Record<string, unknown>) {

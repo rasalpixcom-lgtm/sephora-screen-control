@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import AdminDashboard from "@/components/admin-dashboard";
 import { requirePage } from "@/lib/auth";
 import { database } from "@/lib/database";
+import { validInventoryReference } from "@/lib/request";
 import type { Entity } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
 async function Page({ params }: { params: Promise<{ screenId: string }> }) {
   const account = await requirePage("admin");
   const { screenId } = await params;
-  if (!screenId || screenId.length > 256) notFound();
+  if (!validInventoryReference(screenId)) notFound();
   const screen = await database().prepare(`
     SELECT e.id, e.type, e.name, e.short_name AS "shortName", e.parent_id AS "parentId",
       e.photo_key AS "photoKey", e.live_url AS "liveUrl", e.onsign_player_id AS "onsignPlayerId", e.is_demo AS "isDemo",

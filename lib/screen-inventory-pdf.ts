@@ -32,11 +32,14 @@ export async function renderScreenInventoryPdf(rows: Row[], filters: ScreenInven
     if (filters[key]) labels.push(`${onSignFilterLabels[key]}: ${onSignFilterValueLabel(filters[key]!)}`);
   }
   const filterSummary = labels.length ? labels.join("  |  ") : "All screens";
+  const visibleFilterLines = reportText.wrapFilterSummary(filterSummary, width - 14, 9, regular);
+  const filterLineHeight = 9 * 1.4;
   const generated = generatedAt.toLocaleString("en-GB", { timeZone: "Asia/Dubai", dateStyle: "medium", timeStyle: "short" });
   function header() {
     doc.fillColor("#238767").rect(left, 34, 4, 29).fill();
     doc.font(bold).fontSize(19).fillColor("#14201d").text("Screens report", left + 14, 34);
-    const filterHeight = reportText.draw(filterSummary, left + 14, 62, width - 14, 9, "#66736e", regular);
+    visibleFilterLines.forEach((line, index) => reportText.drawLine(line, left + 14, 62 + index * filterLineHeight, 9, "#66736e", regular));
+    const filterHeight = visibleFilterLines.length * filterLineHeight;
     const metaY = Math.max(82, 62 + filterHeight + 8);
     doc.font(regular).fontSize(9).fillColor("#66736e").text(`Generated ${generated} GST`, left + 14, metaY);
     doc.font(bold).fillColor("#14201d").text(`${rows.length} ${rows.length === 1 ? "screen" : "screens"}`, left + 14, metaY + 15);

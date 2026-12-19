@@ -107,6 +107,25 @@ with pdfplumber.open(io.BytesIO(data)) as pdf:
     out_of_bounds = sum(char['bottom'] > page.height - 15 for page in pdf.pages for char in page.chars)
 print(json.dumps({'pages': [page.extract_text() or '' for page in reader.pages], 'actual': actual, 'outOfBounds': out_of_bounds}))
 `;
+const previewSummaryEntries = ["First preview row", "Last preview row"].map((screenName, index) => ({
+  ...baseEntry, incidentId: `summary-${index}`, screenId: `summary-${index}`, screenName,
+  locationName: "Store", regionName: "Dubai", countryName: "UAE",
+}));
+const wideFilterName = "\u{10FFFD}".repeat(256);
+for (const [description, q, filterNames, omitted] of [
+  ["multiline", `First${"\n".repeat(90)}string`, [`United${"\n".repeat(50)}Emirates`], false],
+  ["oversized", "\u{10FFFD}".repeat(60), Array(3).fill(wideFilterName), true],
+]) {
+  const pdf = await renderPreviewReportPdf({ total: 2, generatedAt: now.toISOString(), truncated: false, entries: previewSummaryEntries, filterNames }, { threshold: 20, q });
+  const result = spawnSync(process.env.PDF_TEST_PYTHON || "python", ["-c", inspectTall], { input: pdf, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  const { pages, outOfBounds } = JSON.parse(result.stdout);
+  assert.equal(pages.length, 1, `${description} preview filter summary leaves room for the table`);
+  assert.ok(pages[0].includes("First preview row") && pages[0].includes("Last preview row"), `${description} preview filter summary preserves rows`);
+  assert.equal(pages[0].includes("additional filter text omitted"), omitted);
+  assert.equal(outOfBounds, 0, `${description} preview filter summary stays within page margins`);
+}
+console.log("PASS multiline and oversized preview filter summaries leave room for report rows");
 for (const [report, pdf] of tallReports) {
   const result = spawnSync(process.env.PDF_TEST_PYTHON || "python", ["-c", inspectTall], { input: pdf, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr || String(result.error));

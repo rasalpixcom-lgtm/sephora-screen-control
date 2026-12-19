@@ -2,12 +2,11 @@ import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-wo
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser, lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import { readObject, requestFailure } from "@/lib/request";
+import { readObject, requestFailure, validInventoryReference } from "@/lib/request";
 import { parsePpmFields, type PpmFields } from "@/lib/screen-ppm-inspection";
 
 export const runtime = "nodejs";
 const reply = (body: object, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
-const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256;
 
 async function GETHandler(request: NextRequest) {
   try {
@@ -15,7 +14,7 @@ async function GETHandler(request: NextRequest) {
     if (!user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const screenId = request.nextUrl.searchParams.get("screenId");
-    if (!validId(screenId)) return reply({ error: "Choose a screen." }, 400);
+    if (!validInventoryReference(screenId)) return reply({ error: "Choose a screen." }, 400);
     const db = database();
     if (!await db.prepare("SELECT id FROM entities WHERE id = ? AND type = 'screen'").bind(screenId).first()) return reply({ error: "Screen not found." }, 404);
     const row = await db.prepare('SELECT fields, repair_owner AS "repairOwner", version, updated_at AS "updatedAt" FROM screen_ppm_inspections WHERE screen_id = ?')
@@ -33,7 +32,7 @@ async function PUTHandler(request: NextRequest) {
     if (!session || !user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const body = await readObject(request);
-    if (!validId(body.screenId)) return reply({ error: "Choose a screen." }, 400);
+    if (!validInventoryReference(body.screenId)) return reply({ error: "Choose a screen." }, 400);
     if (body.version !== null && (typeof body.version !== "string" || !/^[a-f0-9-]{36}$/.test(body.version))) return reply({ error: "Refresh this inspection and try again." }, 400);
     let fields: PpmFields;
     try { fields = parsePpmFields(body.fields); }

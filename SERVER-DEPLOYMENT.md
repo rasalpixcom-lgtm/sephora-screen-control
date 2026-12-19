@@ -100,7 +100,11 @@ new app release. Keep the previous build and a database backup for rollback.
 
 Before starting this release, run `npm run db:migrate` with the migration login
 to apply all pending migrations in order. This build requires migrations through
-`0063_ppm_repair_owner.sql`. Migration `0062_content_request_workflow.sql` adds
+`0067_cms_change_history.sql`, which records saved changes to campaign details
+and preserves them in client-specific history. Migration `0066_remove_cms_campaign_cancellation.sql` retires campaign cancellation
+and protects historical records and finalized reports. Migration `0065_cms_screen_playback_end.sql`
+protects screen-specific playback dates, report history and media retention. Migration `0063_ppm_repair_owner.sql` adds the PPM repair
+owner. Migration `0062_content_request_workflow.sql` adds
 finalized PDF sharing and Media Library folder renaming. Migration `0060_content_media_folders.sql` adds Media Library
 folders. Migration `0058_copied_content_storage_health.sql`
 checks videos with interrupted archive copies. Migration
@@ -117,7 +121,7 @@ Restore the database and folders from the same backup into an isolated environme
 
 Stop old app and email worker processes before applying `0043_email_alert_recipient_progress.sql` and starting the new build. If you roll back after the new build processes automatic email, start the older build with `EMAIL_ALERT_WORKER_DISABLED=true` until pending deliveries with recipient progress have been reconciled. Older workers can resend those alerts to recipients who already received them.
 
-Keep `0055_cms_request_rollback_guard.sql` applied during an application-only rollback. The preceding build can view CMS updates and download existing finalized reports. The database rejects its edits that would remove request attachments or notes, change linked playback dates, or edit withdrawn records. Use the current build to finalize new reports for linked requests. For a database rollback, restore the database and private video folders from the same backup.
+Keep the CMS request history, screen playback and change history migrations through `0067_cms_change_history.sql` applied during an application-only rollback. Earlier builds can view CMS updates and download existing finalized reports. The database rejects edits that would remove request attachments or notes, change linked playback dates, discard screen-specific dates, create campaign cancellations, or edit withdrawn records. Previously stopped campaigns are historical and read-only. Earlier builds may display playback statuses from the original campaign dates. The database continues recording permitted campaign-detail and image changes made by earlier builds, and the change history is visible in the current build. Use the current build to review and edit screen-specific dates and finalize new reports. For a database rollback, restore the database and private video folders from the same backup.
 
 If an application-only rollback restores a build that predates an LED, LCD or Video Wall playback resolution field, that build rejects edits to hardware records containing the corresponding field. It follows its earlier video-matching rules. Use the current build to edit those records or to match videos against the saved resolution.
 

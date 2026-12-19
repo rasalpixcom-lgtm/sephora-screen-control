@@ -89,7 +89,7 @@ try {
     await db.prepare("INSERT INTO activity_log (id,action,entity_name,actor,created_at) VALUES (?,?,?,?,?)").bind("gst-"+index,"created","GST boundary","fixture@example.test",time).run();
   }
   check((await history("q=GST%20boundary&from=2026-10-09&to=2026-10-09")).total===2, "date filters use inclusive GST calendar days");
-  for (const query of ["page=0","page=-1","page=1.5","action=invalid","from=2026-02-30","from=2026-10-10&to=2026-10-09","q="+"x".repeat(121)]) {
+  for (const query of ["page=0","page=-1","page=1.5","action=invalid","from=2026-02-30","from=2026-10-10&to=2026-10-09","q="+"x".repeat(121),"q=a%00b"]) {
     check((await request("/api/activity?"+query,undefined,admin.cookie)).status === 400,"invalid query rejected: "+query.slice(0,50));
   }
   check((await history("q="+encodeURIComponent("' OR 1=1 --"))).total===0,"search text cannot become SQL");

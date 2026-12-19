@@ -41,7 +41,7 @@ function validTimestamp(value: unknown): value is string {
 
 function label(value: unknown) {
   const trimmed = typeof value === "string" ? value.trim() : "";
-  return trimmed && trimmed.length <= 255 && !/[\u0000-\u001f\u007f]/u.test(trimmed) ? trimmed : null;
+  return trimmed && trimmed.length <= 255 && trimmed.isWellFormed() && !/[\u0000-\u001f\u007f]/u.test(trimmed) ? trimmed : null;
 }
 
 function parseAlert(value: unknown, config: CollectorConfig): ComplaintAlertEvent | null {

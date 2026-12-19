@@ -62,7 +62,9 @@ try {
  check(anonymousUsersPage.status===307&&anonymousUsersPage.headers.get('location')==='/login?next=/admin/users',
    'Users keeps its direct link and requires sign-in');
  check((await (await fetch(origin+'/workspaces',{headers:{Cookie:cookie}})).text()).includes('Administration'),'Admin picker includes management card');
- for(const name of ['', '  ', 'x'.repeat(121), 'line\nname'])check((await request('/api/clients',{action:'create',name},cookie)).status===400,'invalid client name rejected');
+ const originalClients=await getData();
+ for(const name of ['', '  ', 'x'.repeat(121), 'line\nname', 'Invalid\0name', 'Invalid\uD800name', 'Invalid\uDC00name'])check((await request('/api/clients',{action:'create',name},cookie)).status===400,'invalid client name rejected');
+ check(JSON.stringify(await getData())===JSON.stringify(originalClients),'invalid names leave the existing client list unchanged');
  check((await request('/api/clients',{action:'assign',clientId:'sephora',members:[]},cookie)).status===400,'obsolete assignment endpoint is rejected');
  check((await fetch(origin+'/api/clients',{method:'POST',headers:{Origin:'https://evil.example','Content-Type':'application/json',Cookie:cookie},body:'{"action":"create","name":"Evil"}'})).status===403,'client changes require same origin');
  const users=[];
@@ -83,8 +85,9 @@ try {
  check((await getData()).clients.some(c=>c.id===id&&c.name==='New Client'),'new client is listed');
  check(!('users' in await getData())&&!JSON.stringify(await getData()).includes('members'),'client list has no individual assignment model');
  check((await request('/api/clients',{action:'create',name:'new CLIENT'},cookie)).status===409,'duplicate name is rejected ignoring case');
- const parallel=await Promise.all([request('/api/clients',{action:'create',name:'Concurrent Client'},cookie),request('/api/clients',{action:'create',name:'Concurrent Client'},cookie)]);
+ const parallel=await Promise.all([request('/api/clients',{action:'create',name:'Concurrent Client 📺'},cookie),request('/api/clients',{action:'create',name:'Concurrent Client 📺'},cookie)]);
  check(parallel.map(r=>r.status).sort().join(',')==='201,409','concurrent duplicate client creation cannot duplicate data');
+ check((await getData()).clients.filter(client=>client.name==='Concurrent Client 📺').length===1,'client creation preserves valid supplementary Unicode characters');
  const role='pixcom_client_'+crypto.createHash('md5').update(id).digest('hex');
  const info=(await pool.query('SELECT * FROM pg_roles WHERE rolname=$1',[role])).rows[0];
  check(!info.rolsuper&&!info.rolcanlogin&&!info.rolbypassrls&&!info.rolcreaterole&&!info.rolinherit,'new client runtime role retains restricted privileges');

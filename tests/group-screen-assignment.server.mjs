@@ -161,7 +161,7 @@ try {
   check((await duplicate("group-main", "Test copy", controllerCookie)).status === 403, "Controllers cannot duplicate groups");
   check((await duplicate("group-main", "Test copy", adminCookie, { Origin: "https://evil.example" })).status === 403, "group duplication requires the same origin");
   check((await duplicate("group-main", "Test copy", adminCookie, { "x-client-id": otherClient })).status === 403, "a stale tab cannot duplicate a group in another client");
-  for (const invalidName of [undefined, "   ", 42, "x".repeat(81), "Invalid\0copy"]) {
+  for (const invalidName of [undefined, "   ", 42, "x".repeat(81), "Invalid\0copy", "Invalid\uD800copy", "Invalid\uDC00copy"]) {
     check((await duplicate("group-main", invalidName)).status === 400, "invalid duplicate group names are rejected");
   }
   for (const invalidSource of ["missing-group", screenIds[0], "foreign-group"]) {

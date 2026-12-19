@@ -56,7 +56,7 @@ await single.client.details("player-1"); check(single.calls.length === 1, "detai
 single.advance(60001); await single.client.details("player-1"); check(single.calls.length === 2, "details expire after one minute");
 single.token("rotated-token"); await single.client.details("player-1"); check(single.calls.length === 3, "rotating the token clears prior account data");
 check(single.organizationCalls.length === 2, "rotating the token also revalidates the selected organization");
-for (const id of ["", "bad id", "x\n", "a".repeat(257)]) await rejects(() => single.client.details(id), 400, "invalid player identifiers are rejected");
+for (const id of ["", "bad id", "x\n", "a".repeat(257), "invalid\ud800id", "invalid\udc00id"]) await rejects(() => single.client.details(id), 400, "invalid player identifiers are rejected");
 single.token(""); check(!single.client.configured(), "configuration status handles missing token");
 await rejects(() => single.client.details("player-1"), 503, "missing token fails without a request");
 const unknown = harness(() => ok({ player: null })); await rejects(() => unknown.client.details("player-1"), 404, "deleted or inaccessible player is reported clearly");
@@ -97,6 +97,12 @@ check(pinned.organizationCalls.length === 0 && pinned.calls[0].variables.organiz
 pinned.organization("replacement-id"); await pinned.client.details("player-1");
 check(pinned.calls.length === 2 && pinned.calls[1].variables.organizationId === "replacement-id", "changing organization ID invalidates cached player details");
 pinned.organization("invalid id"); await rejects(() => pinned.client.list(), 503, "invalid configured organization IDs are rejected before requests");
+const unicodeIds = harness(({ variables }) => ok({ player: fixture({ id: variables.id }) }, variables.organizationId));
+unicodeIds.organization("organization📺");
+check((await unicodeIds.client.details("player📺")).player.id === "player📺" && unicodeIds.calls[0].variables.organizationId === "organization📺", "valid Unicode player and organization IDs are preserved");
+unicodeIds.organization("invalid\ud800id");
+await rejects(() => unicodeIds.client.list(), 503, "malformed Unicode organization IDs are rejected before requests");
+check(unicodeIds.calls.length === 1, "malformed organization IDs make no provider request");
 const deletedPlayer = harness(() => ok({ player: null }));
 await rejects(() => deletedPlayer.client.details("other-brand-player"), 404, "players outside Sephora are not returned even if token can access other brands");
 const normalized = harness(() => ok({ player: fixture() }), () => organizations([{ id: "sephora-org", name: "  sePHora  " }]));

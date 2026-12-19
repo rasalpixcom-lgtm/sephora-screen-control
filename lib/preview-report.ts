@@ -1,6 +1,7 @@
 import { database, type ServerDatabase } from "./database";
 import { previewFingerprintForLink } from "./preview-source";
 import { REPORT_DURATION_OPTIONS, REPORT_THRESHOLDS, type PreviewReportRow, type ReportThreshold } from "./preview-report-shared";
+import { validDatabaseText } from "./request";
 
 export const REPORT_PAGE_SIZE = 25;
 export type PreviewReportFilters = { threshold:ReportThreshold; upperThreshold?:number; history?:boolean; countryId:string; regionId:string; locationId:string; q:string; page:number };
@@ -21,11 +22,11 @@ export function parsePreviewReportQuery(params:URLSearchParams):PreviewReportFil
   if (!/^\d+$/.test(pageText) || !Number.isSafeInteger(Number(pageText)) || Number(pageText) < 1) throw new PreviewReportQueryError("Choose a valid page.");
   const cleanId = (name:string) => {
     const value = (params.get(name) || "").trim();
-    if (value.length > 100) throw new PreviewReportQueryError("Choose a valid location filter.");
+    if (value.length > 100 || !validDatabaseText(value)) throw new PreviewReportQueryError("Choose a valid location filter.");
     return value;
   };
   const q = (params.get("q") || "").trim();
-  if (q.length > 120) throw new PreviewReportQueryError("Search must be 120 characters or fewer.");
+  if (q.length > 120 || !validDatabaseText(q)) throw new PreviewReportQueryError("Use valid search text up to 120 characters.");
   return { threshold:threshold as ReportThreshold, upperThreshold, ...(period === "7d" && { history: true }), countryId:cleanId("countryId"), regionId:cleanId("regionId"), locationId:cleanId("locationId"), q, page:Number(pageText) };
 }
 

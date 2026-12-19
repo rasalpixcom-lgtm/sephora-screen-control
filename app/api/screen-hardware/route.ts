@@ -2,12 +2,11 @@ import { activeClientId, inventoryLockSql, withWorkspace } from "@/lib/client-wo
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser, lockWorkspaceWriter, sameOrigin, sessionUser, sessionWorkspaceUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import { readObject, requestFailure } from "@/lib/request";
+import { readObject, requestFailure, validInventoryReference } from "@/lib/request";
 import { displayHardwareFields, hardwareSectionsForType, hardwareSections, isHardwareSection, parseHardwareFields, type HardwareRecord, type HardwareSection } from "@/lib/screen-hardware";
 
 export const runtime = "nodejs";
 const reply = (body: object, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
-const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256;
 
 async function GETHandler(request: NextRequest) {
   try {
@@ -15,7 +14,7 @@ async function GETHandler(request: NextRequest) {
     if (!user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const screenId = request.nextUrl.searchParams.get("screenId");
-    if (!validId(screenId)) return reply({ error: "Choose a screen." }, 400);
+    if (!validInventoryReference(screenId)) return reply({ error: "Choose a screen." }, 400);
     const db = database();
     const screen = await db.prepare("SELECT id, screen_type AS \"screenType\" FROM entities WHERE id = ? AND type = 'screen'").bind(screenId).first<{ id: string; screenType: string | null }>();
     if (!screen) return reply({ error: "Screen not found." }, 404);
@@ -35,7 +34,7 @@ async function PUTHandler(request: NextRequest) {
     if (!session || !user) return reply({ error: "Sign in again." }, 401);
     if (user.role !== "admin") return reply({ error: "Admin access required." }, 403);
     const body = await readObject(request);
-    if (!validId(body.screenId) || !isHardwareSection(body.section)) return reply({ error: "Choose a valid screen and section." }, 400);
+    if (!validInventoryReference(body.screenId) || !isHardwareSection(body.section)) return reply({ error: "Choose a valid screen and section." }, 400);
     if (body.version !== null && (typeof body.version !== "string" || !/^[a-f0-9-]{36}$/.test(body.version))) return reply({ error: "Refresh these details and try again." }, 400);
     const section = body.section;
     let fields: Record<string, string>;

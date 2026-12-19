@@ -1,6 +1,7 @@
 import { cmsId } from "./cms-support";
 import type { ServerDatabase } from "./database";
-import { RequestError } from "./request";
+import { RequestError, validDatabaseText } from "./request";
+import { allRequestTargetsHistorical } from "./content-request-workflow";
 
 export type ContentRequestAssignee = { id: string; name: string; email: string };
 
@@ -12,10 +13,11 @@ export const recoverableContentDraft = `(status = 'draft' AND NOT EXISTS (
 
 async function reassignableRequest(db: ServerDatabase, id: string, lock: boolean) {
   const row = await db.prepare(`SELECT version, status, COALESCE(assigned_to, created_by) AS "ownerId",
-    COALESCE(NULLIF(payload->>'campaignName', ''), 'Untitled draft') AS name
+    COALESCE(NULLIF(payload->>'campaignName', ''), 'Untitled draft') AS name, ${allRequestTargetsHistorical} AS "historicalCmsOnly"
     FROM public.content_requests WHERE id = ?${lock ? " FOR UPDATE" : ""}`)
-    .bind(id).first<{ version: string; status: string; ownerId: string; name: string }>();
+    .bind(id).first<{ version: string; status: string; ownerId: string; name: string; historicalCmsOnly: boolean }>();
   if (!row) throw new RequestError("Request not found.", 404);
+  if (row.historicalCmsOnly) throw new RequestError("This request contains only historical CMS updates.", 409);
   if (row.status === "draft") {
     const owner = await db.prepare(`SELECT (${eligible}) AS eligible FROM public.auth_user WHERE id = ?${lock ? " FOR SHARE" : ""}`)
       .bind(row.ownerId).first<{ eligible: boolean | null }>();
@@ -37,7 +39,7 @@ export async function listContentRequestAssignees(db: ServerDatabase, id: unknow
 
 export async function reassignContentRequest(db: ServerDatabase, body: Record<string, unknown>, actor: string) {
   const { id, version, assigneeId } = body;
-  if (!cmsId(id) || !cmsId(version) || typeof assigneeId !== "string" || !assigneeId || assigneeId.length > 128) {
+  if (!cmsId(id) || !cmsId(version) || typeof assigneeId !== "string" || !assigneeId || assigneeId.length > 128 || !validDatabaseText(assigneeId)) {
     throw new RequestError("Choose a valid request and uploader.");
   }
   const row = await reassignableRequest(db, id, true);

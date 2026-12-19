@@ -373,6 +373,41 @@ assert.equal(discardPrompts.length, 2, "A completed request does not restore a d
 reviewPanel.unmount();
 console.log("Admin notes survive a remount, are isolated by request, client, and account, and clear after discard or publish. Completed requests show published feedback.");
 
+const historicalPanel = await panel(true, [{ ...fixtures[0], campaignName: "Historical campaign", status: "in_review",
+  editable: false, historicalCmsOnly: true, targets: [{ ...archiveTarget, progress: "failed", playbackVerified: false, cmsId: "historical-cms" }] }]);
+assert.equal(historicalPanel.render().some(node => node.type === "option" && node.props.value === "cancelled"), false);
+historicalPanel.open("Historical campaign");
+assert.ok(historicalPanel.find("span", node => node.props["data-status"] === "in_review" && text(node) === "In review"));
+assert.ok(historicalPanel.find("span", node => node.props["data-status"] === "failed" && text(node) === "Needs attention"));
+assert.equal(historicalPanel.button("Start review").props.disabled, true);
+assert.equal(historicalPanel.button("Request changes").props.disabled, true);
+assert.equal(historicalPanel.button("Create CMS drafts").props.disabled, true);
+assert.ok(historicalPanel.render().some(node => node.type === "a" && node.props.href === "/admin/cms-support?id=historical-cms"));
+assert.equal(historicalPanel.render().some(node => node.type === "textarea"), false);
+historicalPanel.unmount();
+
+const dateTargets = [
+  ["inherited", "2026-12-20", false, "pending"],
+  ["extended", "2026-12-31", true, "verified"],
+  ["open-ended", "", true, "scheduled"],
+  ["custom", "2026-12-18", true, "failed"],
+].map(([name, cmsPlaybackEnd, cmsPlaybackEndOverridden, progress]) => ({
+  ...archiveTarget, screen: { ...archiveTarget.screen, id: name, name }, cmsId: `cms-${name}`,
+  progress, cmsPlaybackEnd, cmsPlaybackEndOverridden,
+}));
+for (const staff of [true, false]) {
+  const adjustedDates = await panel(staff, [{ ...fixtures[0], campaignName: "Screen dates", status: "in_review", editable: false,
+    targets: [...dateTargets, archiveTarget] }]);
+  adjustedDates.open("Screen dates");
+  assert.ok(adjustedDates.find("dd", node => text(node) === "2026-12-09 to 2026-12-20"), "original requested period stays fixed");
+  const endLabels = adjustedDates.render().filter(node => node.type === "small" && text(node).startsWith("CMS playback end")).map(text);
+  assert.deepEqual(endLabels, ["CMS playback end · 2026-12-20", "CMS playback end · 2026-12-31 · Extended",
+    "CMS playback end · No end date · Extended", "CMS playback end · 2026-12-18 · Custom screen date"]);
+  assert.ok(adjustedDates.find("span", node => node.props["data-status"] === "verified" && text(node) === "Verified"));
+  assert.ok(adjustedDates.find("span", node => node.props["data-status"] === "failed" && text(node) === "Needs attention"));
+  adjustedDates.unmount();
+}
+
 const independentlyVerified = await panel(false, [{
   ...fixtures[0], status: "in_review", targets: [{ ...archiveTarget, playbackVerified: true, cmsId: "cms-fixture" }],
 }], { hasMore: true });

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 const out=new URL("../.server-runtime/onsign-screen-filters.cjs",import.meta.url);
 await build({entryPoints:["lib/onsign-screen-filters.ts"],outfile:fileURLToPath(out),bundle:true,platform:"node",format:"cjs"});
-const {matchesOnSignScreen:matches,emptyOnSignScreenFilters:empty,onSignScreenValues:values,validOnSignScreenFilters:valid,onSignFilterValueLabel:label}=createRequire(import.meta.url)(fileURLToPath(out));
+const {matchesOnSignScreen:matches,needsOnSignScreenSnapshot:needsSnapshot,emptyOnSignScreenFilters:empty,onSignScreenValues:values,validOnSignScreenFilters:valid,onSignFilterValueLabel:label}=createRequire(import.meta.url)(fileURLToPath(out));
 const players=new Map([
  ["one",{id:"one",isConnected:true,osVersion:"Windows 10 x86_64",ssids:["DSI","Guest"]}],
  ["two",{id:"two",isConnected:false,osVersion:"Windows 11 x86_64",ssids:["DSI"]}],
@@ -37,6 +37,17 @@ const wifiPlayers=new Map([
  ['special',{id:'special',isConnected:true,osVersion:'Android 10',ssids:['Store & Café Wi-Fi', 'شبكة المتجر']}]
 ]);
 const screens=[{id:'1',onsignPlayerId:'dsa-online'},{id:'2',onsignPlayerId:'dsa-offline'},{id:'3',onsignPlayerId:'dsi'},{id:'4',onsignPlayerId:'dsa-guest'},{id:'5',onsignPlayerId:'special'},{id:'6',onsignPlayerId:'dsa-online'},{id:'7'}];
+check(!needsSnapshot(screens,empty()));
+for (const field of ["connectivity","ssid","os"]) {
+ check(!needsSnapshot(screens,{...empty(),[field]:"@unlinked"}));
+ check(needsSnapshot(screens,{...empty(),[field]:"@unknown"}));
+}
+check(!needsSnapshot(screens,{...empty(),connectivity:"@unlinked",ssid:"v:DSA"}));
+check(!screens.some(screen=>matches(screen,{...empty(),connectivity:"@unlinked",ssid:"v:DSA"},new Map())));
+check(!needsSnapshot([screens.at(-1)],{...empty(),ssid:"v:DSA"}));
+check(!needsSnapshot([],{...empty(),ssid:"@unknown"}));
+check(needsSnapshot([screens[0]],{...empty(),ssid:"v:DSA"}));
+check(screens.filter(screen=>matches(screen,{...empty(),connectivity:"@unlinked"},new Map())).map(screen=>screen.id).join(",")==="7");
 const wifiOptions=[...new Set(screens.flatMap(s=>values(s.onsignPlayerId,wifiPlayers.get(s.onsignPlayerId),'ssid')))];
 check(wifiOptions.filter(v=>v==='v:DSA').length===1);
 for(const name of ['DSA','DSI','DSA Guest','Guest Wi-Fi','Store & Café Wi-Fi','شبكة المتجر']) check(wifiOptions.includes('v:'+name));

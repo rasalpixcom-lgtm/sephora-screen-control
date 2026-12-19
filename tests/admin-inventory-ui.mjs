@@ -7,7 +7,7 @@ const entities = [
   { id: "country", type: "country", name: "Country" },
   { id: "region", type: "region", name: "Region", parentId: "country" },
   { id: "store", type: "store", name: "Store", parentId: "region" },
-  { id: "screen", type: "screen", name: "Screen", parentId: "store", liveUrl: "https://example.test/screen", hasSavedPlaybackResolution: false },
+  { id: "screen", type: "screen", name: "Screen", parentId: "store", liveUrl: "https://example.test/screen", hasSavedPlaybackResolution: false, onsignPlayerId: "fixture-player" },
   { id: "ready-screen", type: "screen", name: "Ready Screen", parentId: "store", hasSavedPlaybackResolution: true },
 ];
 const inventory = { entities, display: { selection: {} }, locationDetails: {}, locationPhotos: [], members: [] };
@@ -29,6 +29,7 @@ const settle = () => new Promise(setImmediate);
 
 const loadModule = async file => (await transform(await fs.readFile(new URL(`../${file}`, import.meta.url), "utf8"), { format: "cjs", loader: file.endsWith(".tsx") ? "tsx" : "ts", jsx: "automatic" })).code;
 const filterCode = await loadModule("lib/onsign-screen-filters.ts");
+const filterComponentCode = await loadModule("components/onsign-screen-filters.tsx");
 const inventoryCode = await loadModule("lib/screen-inventory-report.ts");
 const navigationCode = await loadModule("components/screen-list-navigation.ts");
 
@@ -56,10 +57,19 @@ async function mount(file, props, browser = {}) {
       useRef: initial => memo(() => ({ current: initial }), []),
       useId: () => "screen-details",
       useSyncExternalStore: (_subscribe, snapshot, serverSnapshot) => browser.window ? snapshot() : serverSnapshot(),
-      useEffect(callback, deps) { memo(() => effects.push(callback), deps); },
+      useEffect(callback, deps) {
+        const index = cursor++;
+        const previous = slots[index];
+        if (previous && previous.deps.length === deps.length && deps.every((value, i) => Object.is(value, previous.deps[i]))) return;
+        effects.push(() => {
+          previous?.cleanup?.();
+          slots[index] = { deps, cleanup: callback() };
+        });
+      },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
-    "@/lib/client-fetch": { clientFetch },
+    "@/lib/client-fetch": { clientFetch: (path, options) =>
+      path === "/api/onsign?view=filters" && browser.onSignFetch ? browser.onSignFetch(options) : clientFetch(path, options) },
     "@/lib/screen-type": { screenTypes: ["LED", "LCD", "Video Wall"] },
     "@/lib/location-filters": { locationCountsByCountry: () => new Map(), locationCountsByRegion: () => new Map() },
     "@/components/onsign-screen-filters": {
@@ -70,12 +80,13 @@ async function mount(file, props, browser = {}) {
   function evaluate(code) {
     const fixtureModule = { exports: {} };
     vm.runInNewContext(code, {
-      module: fixtureModule, URLSearchParams, Event, window: browser.window, document: browser.document,
+      module: fixtureModule, URLSearchParams, Event, AbortController, window: browser.window, document: browser.document,
       require: path => mocks[path] ?? new Proxy({ __esModule: true, default: path }, { get: (value, key) => Reflect.get(value, key) ?? key }),
     });
     return fixtureModule.exports;
   }
   mocks["@/lib/onsign-screen-filters"] = evaluate(filterCode);
+  if (browser.onSignFetch) mocks["@/components/onsign-screen-filters"] = evaluate(filterComponentCode);
   mocks["@/lib/screen-inventory-report"] = evaluate(inventoryCode);
   mocks["@/components/screen-list-navigation"] = evaluate(navigationCode);
   const { default: view } = evaluate(await loadModule(`components/${file}.tsx`));
@@ -262,5 +273,112 @@ const newParams = new URLSearchParams(browser.window.location.hash.slice(1));
 assert.deepEqual(Object.fromEntries(newParams), { search: "New client", client: "other-client" });
 console.log("Screen navigation restores both scroll axes and preserves filters for the same client only.");
 console.log("Playback resolution filtering defaults off, hides configured screens, and resets with Clear filters.");
+
+// Exercise the actual OnSign hook and picker with mixed linked/unlinked inventory.
+const providerRequests = [], localScrolls = [], localTableScrolls = [];
+const providerBrowser = {
+  window: {
+    location: new URL(listUrl + "#client=sephora&connectivity=%40unlinked&scroll=120&left=5"),
+    history: { state: { fixture: true }, replaceState(state, _title, path) {
+      assert.equal(state, this.state);
+      providerBrowser.window.location = new URL(path, listUrl);
+    } },
+    dispatchEvent() {}, setTimeout(callback) { callback(); return 1; }, clearTimeout() {},
+    requestAnimationFrame(callback) { callback(); return 1; }, cancelAnimationFrame() {},
+    scrollTo(options) { localScrolls.push(options.top); },
+  },
+  document: { getElementById: () => null },
+  table: { scrollTo: options => localTableScrolls.push(options.left) },
+  onSignFetch(options) {
+    return new Promise(resolve => providerRequests.push({ signal: options.signal, finish: resolve }));
+  },
+};
+const nodeText = node => Array.isArray(node) ? node.map(nodeText).join("") : node?.props ? nodeText(node.props.children) : typeof node === "string" ? node : "";
+const actualFilter = tree => tree.find(node => typeof node.type === "function" && node.type.name === "OnSignScreenFilters");
+const pickerTree = tree => nodes(actualFilter(tree).type(actualFilter(tree).props));
+const pickerField = tree => pickerTree(tree).filter(node => node.type === "select")[0];
+const pickerValue = tree => pickerTree(tree).filter(node => node.type === "select")[1];
+const optionValues = tree => nodes(pickerValue(tree)).filter(node => node.type === "option").map(node => node.props.value);
+const pdfEnabled = tree => !tree.find(node => node.type === "button" && nodeText(node) === "Download PDF").props.disabled;
+const visible = tree => ["Screen", "Ready Screen"].filter(name => detailsFor(tree, name));
+const mountProviderList = async () => {
+  const render = await mount("admin-dashboard", { section: "screens" }, providerBrowser);
+  render(); await settle();
+  render(); await settle();
+  return render;
+};
+const localList = await mountProviderList();
+assert.deepEqual(visible(localList()), ["Ready Screen"]);
+assert.equal(pdfEnabled(localList()), true);
+assert.equal(providerRequests.length, 0, "a saved unlinked filter requires no provider request even with linked inventory");
+assert.deepEqual(localScrolls, [120]);
+assert.deepEqual(localTableScrolls, [5]);
+
+pickerField(localList()).props.onChange({ target: { value: "ssid" } });
+const pendingOptions = localList();
+assert.equal(actualFilter(pendingOptions).props.state.loading, true);
+assert.deepEqual(optionValues(pendingOptions), ["", "@unlinked"]);
+assert.equal(pickerValue(pendingOptions).props.disabled, false);
+assert.equal(pdfEnabled(pendingOptions), true, "picker loading cannot block an already local-only PDF");
+const abandonedOptions = providerRequests.at(-1);
+pickerValue(pendingOptions).props.onChange({ target: { value: "@unlinked" } });
+localList();
+assert.equal(abandonedOptions.signal.aborted, true, "selecting a local-only filter cancels the fetch when the picker closes");
+abandonedOptions.finish(Response.json({ error: "Abandoned provider error" }, { status: 503 }));
+await settle();
+assert.equal(actualFilter(localList()).props.state.error, "");
+assert.equal(actualFilter(localList()).props.state.loading, false);
+assert.equal(pdfEnabled(localList()), true);
+assert.equal(new URLSearchParams(providerBrowser.window.location.hash.slice(1)).get("ssid"), "@unlinked");
+
+pickerField(localList()).props.onChange({ target: { value: "os" } });
+localList();
+providerRequests.at(-1).finish(Response.json({ error: "Provider offline" }, { status: 503 }));
+await settle();
+const offlineOptions = localList();
+assert.equal(actualFilter(offlineOptions).props.state.error, "Provider offline");
+assert.deepEqual(optionValues(offlineOptions), ["", "@unlinked"]);
+assert.equal(pickerValue(offlineOptions).props.disabled, false);
+assert.deepEqual(visible(offlineOptions), ["Ready Screen"]);
+assert.equal(pdfEnabled(offlineOptions), true);
+pickerValue(offlineOptions).props.onChange({ target: { value: "@unlinked" } });
+assert.equal(actualFilter(localList()).props.state.error, "", "closing the picker removes an irrelevant provider error");
+
+pickerTree(localList()).find(node => node.type === "button" && nodeText(node) === "Clear OnSign filters").props.onClick();
+assert.deepEqual(visible(localList()), ["Screen", "Ready Screen"]);
+pickerField(localList()).props.onChange({ target: { value: "connectivity" } });
+localList();
+providerRequests.at(-1).finish(Response.json({ configured: true, players: [{ id: "fixture-player", isConnected: true, ssids: ["Fixture Wi-Fi"], osVersion: "Windows" }] }));
+await settle();
+const healthyOptions = localList();
+assert.deepEqual(optionValues(healthyOptions), ["", "v:Connected", "@unlinked"]);
+pickerValue(healthyOptions).props.onChange({ target: { value: "v:Connected" } });
+assert.deepEqual(visible(localList()), ["Screen"]);
+assert.equal(pdfEnabled(localList()), true);
+
+const unavailableProviderList = await mountProviderList();
+providerRequests.at(-1).finish(Response.json({ configured: false, players: [] }));
+await settle();
+assert.deepEqual(visible(unavailableProviderList()), []);
+assert.equal(pdfEnabled(unavailableProviderList()), false, "provider-dependent values still require a valid provider result");
+pickerField(unavailableProviderList()).props.onChange({ target: { value: "ssid" } });
+const unavailableOptions = unavailableProviderList();
+assert.equal(actualFilter(unavailableOptions).props.state.error, "OnSign is not configured on the server.");
+assert.deepEqual(optionValues(unavailableOptions), ["", "@unlinked"]);
+pickerValue(unavailableOptions).props.onChange({ target: { value: "@unlinked" } });
+assert.deepEqual(visible(unavailableProviderList()), [], "an unlinked filter combined with a provider value is deterministically empty");
+assert.equal(actualFilter(unavailableProviderList()).props.state.ready, true);
+pickerTree(unavailableProviderList()).find(node => node.props["aria-label"] === "Remove Connectivity: Connected").props.onClick();
+assert.deepEqual(visible(unavailableProviderList()), ["Ready Screen"]);
+assert.equal(pdfEnabled(unavailableProviderList()), true);
+
+const beforeLocalSearch = providerRequests.length;
+providerBrowser.window.location = new URL(listUrl + "#client=sephora&search=Ready+Screen&connectivity=v%3AConnected");
+const locallyEmpty = await mountProviderList();
+assert.equal(actualFilter(locallyEmpty()).props.state.ready, true);
+assert.deepEqual(visible(locallyEmpty()), []);
+assert.equal(pdfEnabled(locallyEmpty()), false);
+assert.equal(providerRequests.length, beforeLocalSearch, "local search excluding every linked candidate does not fetch provider data");
+console.log("OnSign filters and screen PDF availability preserve deterministically local results through provider loading, failure and recovery.");
 
 console.log("Screen Details, CMS Support and Content Requests use native navigation boundaries. Screen Details guards tab changes and inventory drafts survive failed saves.");

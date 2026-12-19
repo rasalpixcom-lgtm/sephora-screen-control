@@ -10,6 +10,7 @@ import {createRequire} from "node:module";
 import {build} from "esbuild";
 import pg from "pg";
 import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
+import { closeTestPool } from "./fixtures/postgres-pool.mjs";
 import {migrate} from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
 import {owned,seed} from "./fixtures/client-ownership.mjs";
@@ -152,8 +153,18 @@ try{
  for(const t of singletons)check(JSON.stringify(foreign.get(t))===JSON.stringify(await rows(t,"WHERE client_id='other'")),t+": all foreign values unchanged after API and worker operations");
  console.log(checks+" client settings checks passed on disposable PostgreSQL.");
 }finally{
- if(server&&server.exitCode===null){const exit=once(server,"exit");server.kill();await exit;}
- await media?.dispose();
- if(lib)await Promise.all([lib.getPool().end(),lib.getPool("sephora","alert-delivery").end()]);await pool.end();
- try{if(created)for(let attempt=0;;attempt++){try{await admin.query(`DROP DATABASE "${name}"`);break;}catch(e){if(e.code!=="55006"||attempt===25)throw e;await new Promise(r=>setTimeout(r,200));}}}finally{await admin.end();}
+ if(server&&server.exitCode===null&&server.signalCode===null){
+  const exit=once(server,"exit");server.kill();await exit;
+ }
+ try {
+  await media?.dispose();
+ } finally {
+  try {
+   const pools=lib?[pool,lib.getPool(),lib.getPool("sephora","alert-delivery")]:[pool];
+   await Promise.all(pools.map(closeTestPool));
+   if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+  } finally {
+   await closeTestPool(admin);
+  }
+ }
 }

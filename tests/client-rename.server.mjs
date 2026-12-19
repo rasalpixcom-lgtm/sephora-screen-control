@@ -117,7 +117,9 @@ try {
   check((await save(meta, "")).status === 401, "renaming requires authentication");
   check((await save(meta, controller)).status === 403, "Controller cannot rename a client");
   check((await save(meta, cookie, { Origin: "https://evil.example" })).status === 403, "renaming requires same origin");
-  for (const value of ["", "   ", "x".repeat(121), "line\nname", null, 42, [], {}]) check((await save({ ...meta, name: value })).status === 400, "invalid client name rejected");
+  for (const value of ["", "   ", "x".repeat(121), "line\nname", "Invalid\0name", "Invalid\uD800name", "Invalid\uDC00name", null, 42, [], {}]) check((await save({ ...meta, name: value })).status === 400, "invalid client name rejected");
+  for (const value of ["Invalid\0name", "Invalid\uD800name", "Invalid\uDC00name"]) check((await save({ ...meta, expectedName: value })).status === 400, "malformed original name rejected");
+  check(JSON.stringify((await pool.query("SELECT * FROM clients WHERE id='sephora'")).rows[0]) === JSON.stringify(sephoraBefore), "invalid name edits leave the existing client record unchanged");
   check((await save({ ...meta, expectedName: undefined })).status === 400, "rename requires the original name");
   check((await save({ ...meta, clientId: "../sephora" })).status === 400, "invalid client ID rejected");
   check((await save({ ...meta, clientId: "missing" })).status === 404, "missing client cannot be renamed");
@@ -168,9 +170,10 @@ try {
   const auditCount = async () => (await pool.query("SELECT count(*)::int AS n FROM client_management_activity")).rows[0].n;
   const noOpAudit = await auditCount();
   check((await save(metadata(client))).ok && await auditCount() === noOpAudit, "unchanged name creates no update or duplicate audit");
-  const unicodeName = "L'Équipe الشرق " + "é".repeat(105);
+  const unicodeName = "L'Équipe الشرق " + "é".repeat(104) + "📺";
   check([...unicodeName].length === 120 && (await save(metadata(client, unicodeName))).ok, "120-character Unicode names and apostrophes save safely");
   client = await managed("sephora");
+  check(client.name === unicodeName, "client rename preserves valid supplementary Unicode characters");
   check((await save(metadata(client, "Sephora Gulf"))).ok, "Unicode rename preserves the same workspace and can be renamed back");
   client = await managed("sephora");
   check((await save(metadata(client, "SEPHORA GULF"))).ok, "case-only name correction is supported");

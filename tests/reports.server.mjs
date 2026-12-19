@@ -10,7 +10,10 @@ import { once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { getTableName } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import pg from "pg";
+import { contentRequests, screenPpmInspections } from "../db/postgres-schema.ts";
 import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
 import { migrate } from "../scripts/migrate-postgres.mjs";
 import { createTestMediaStorage } from "./fixtures/media-storage.mjs";
@@ -48,6 +51,17 @@ try {
   await pool.query("INSERT INTO screen_ppm_inspections(screen_id,fields,version) VALUES($1,$2,$3)",
     [legacyPpmScreen,{overallStatus:"Follow-up",repairOwner:"Original owner"},legacyPpmVersion]);
   await migrate(pool); await migrate(pool);
+  const dialect = new PgDialect();
+  for (const column of [contentRequests.sharedReportIds, screenPpmInspections.repairOwner]) {
+    const table = getTableName(column.table);
+    const { rows: [actual] } = await pool.query(`SELECT format_type(a.atttypid, a.atttypmod) AS type,
+      a.attnotnull AS "notNull", pg_get_expr(d.adbin, d.adrelid) AS "default"
+      FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE a.attrelid = $1::regclass AND a.attname = $2 AND NOT a.attisdropped`, [`public.${table}`, column.name]);
+    assert.deepEqual(actual, { type: column.getSQLType(), notNull: column.notNull,
+      default: column.default ? dialect.sqlToQuery(column.default).sql : null });
+    check(true, `${table}.${column.name}: Drizzle declaration matches the applied migration`);
+  }
   const migratedPpm = (await pool.query("SELECT fields,repair_owner,version FROM screen_ppm_inspections WHERE screen_id=$1",[legacyPpmScreen])).rows[0];
   assert.deepEqual(migratedPpm,{fields:{overallStatus:"Follow-up"},repair_owner:"Original owner",version:legacyPpmVersion});
   check(true,"the repair-owner migration moves existing values and preserves the inspection version");
@@ -68,7 +82,7 @@ try {
   await pool.query("UPDATE server_migrations SET checksum=$1 WHERE name='0005_country_short_names.sql'",[migrationHash(shortNameMigration)]);
   const parsed=reportLib.parsePreviewReportQuery(new URLSearchParams("threshold=120&page=2&q=mall"));
   check(parsed.threshold===120&&parsed.page===2&&parsed.q==="mall","report query accepts supported filters");
-  for(const query of ["threshold=30","duration=30","duration=","page=0","page="+"9".repeat(400),"q="+"x".repeat(121)]) assert.throws(()=>reportLib.parsePreviewReportQuery(new URLSearchParams(query)));
+  for(const query of ["threshold=30","duration=30","duration=","page=0","page="+"9".repeat(400),"q="+"x".repeat(121),"q=a%00b","countryId=a%00b","regionId=a%00b","locationId=a%00b"]) assert.throws(()=>reportLib.parsePreviewReportQuery(new URLSearchParams(query)));
   checks++; console.log("PASS report query rejects invalid values");
   await addEntity(ids.country,"country","United Arab Emirates"); await addEntity(ids.region,"region","Dubai",ids.country); await addEntity(ids.location,"store","Dubai Mall",ids.region);
   await addEntity(ids.persist,"screen","Persistence check",ids.location,liveUrl(ids.persist));
@@ -124,16 +138,42 @@ try {
   check(overview.status===200&&(await overview.json()).clients.find(client=>client.id==="sephora")?.attention?.recurring===1,"all-client overview counts screens with repeated preview issues");
   const noteScreenId="note-screen";
   await addEntity(noteScreenId,"screen","Note test screen",ids.location);
+  for (const route of ["/api/screen-notes", "/api/screen-hardware", "/api/screen-ppm-inspection", "/api/screen-remote-access", "/api/screen-gallery", "/api/screen-photo", "/api/onsign", "/api/reports/screen-details/pdf"]) {
+    check((await request(`${route}?screenId=a%00b`,undefined,admin.cookie)).status===400,`malformed screen reference rejected by ${route}`);
+  }
+  check((await request(`/api/location-photo?locationId=a%00b&id=${crypto.randomUUID()}`,undefined,admin.cookie)).status===400,"malformed location photo reference rejected");
+  const detailWrites=[
+    ["/api/screen-notes",{note:"Valid note",version:null}],
+    ["/api/screen-hardware",{section:"ledDisplay",fields:{manufacturer:"Valid manufacturer"},version:null}],
+    ["/api/screen-ppm-inspection",{fields:{findings:"Valid finding"},version:null}],
+    ["/api/screen-remote-access",{fields:{teamViewerId:"12345",anyDeskId:"12345"},version:null}],
+    ["/api/screen-gallery",{action:"remove",category:"front",expectedKey:null}],
+  ];
+  const invalidReferenceAudit=(await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  for (const screenId of ["a\0b","a\uD800b","a\uDC00b"]) {
+    for (const [route,params] of detailWrites) check((await put(route,{screenId,...params},admin.cookie)).status===400,`malformed write reference rejected by ${route}`);
+  }
+  check((await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total===invalidReferenceAudit,"invalid detail references create no activity entries");
+  for (const route of ["/api/reports/preview","/api/reports/preview/pdf"]) {
+    for (const filter of ["q","countryId","regionId","locationId"]) check((await request(`${route}?${filter}=a%00b`,undefined,admin.cookie)).status===400,`malformed ${filter} query rejected by ${route}`);
+  }
   const noteRoute="/api/screen-notes?screenId="+noteScreenId;
   check((await request(noteRoute)).status===401&&(await request(noteRoute,undefined,controller.cookie)).status===403,"screen notes require Admin access");
   const initialNote=await request(noteRoute,undefined,admin.cookie);
   check(initialNote.status===200&&(await initialNote.json()).note.text==="","a new screen has an empty note");
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"x".repeat(4001),version:null},admin.cookie)).status===400,"screen notes reject oversized text");
-  const createdNote=await put("/api/screen-notes",{screenId:noteScreenId,note:" First line\r\nSecond line ",version:null},admin.cookie);
+  const noteAuditsBeforeMalformedCreate=(await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  for (const note of ["Invalid \uD800note","Invalid \uDC00note"]) check((await put("/api/screen-notes",{screenId:noteScreenId,note,version:null},admin.cookie)).status===400,"screen note creation rejects malformed Unicode");
+  check((await (await request(noteRoute,undefined,admin.cookie)).json()).note.version===null && (await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total===noteAuditsBeforeMalformedCreate,"malformed note creation leaves notes and audit unchanged");
+  const createdNote=await put("/api/screen-notes",{screenId:noteScreenId,note:" First line 📺\r\nSecond line ",version:null},admin.cookie);
   const createdNoteData=(await createdNote.json()).note;
-  check(createdNote.status===200&&createdNoteData.text==="First line\nSecond line"&&createdNoteData.version,"Admin can save a multiline note");
+  check(createdNote.status===200&&createdNoteData.text==="First line 📺\nSecond line"&&createdNoteData.version,"Admin can save a multiline Unicode note");
   const savedNote=(await (await request(noteRoute,undefined,admin.cookie)).json()).note;
   check(savedNote.text===createdNoteData.text&&savedNote.version===createdNoteData.version,"saved note loads independently");
+  const noteAuditsBeforeMalformedEdit=(await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total;
+  for (const note of ["Invalid \uD800note","Invalid \uDC00note"]) check((await put("/api/screen-notes",{screenId:noteScreenId,note,version:savedNote.version},admin.cookie)).status===400,"screen note editing rejects malformed Unicode");
+  assert.deepEqual((await (await request(noteRoute,undefined,admin.cookie)).json()).note,savedNote);
+  check((await pool.query("SELECT count(*)::int AS total FROM activity_log")).rows[0].total===noteAuditsBeforeMalformedEdit,"malformed note edits leave the saved note and audit unchanged");
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"Stale create",version:null},admin.cookie)).status===409,"a second create cannot overwrite an existing note");
   const updatedNote=await put("/api/screen-notes",{screenId:noteScreenId,note:"Updated",version:savedNote.version},admin.cookie);
   const updatedNoteData=(await updatedNote.json()).note;
@@ -141,15 +181,21 @@ try {
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"Stale edit",version:savedNote.version},admin.cookie)).status===409,"stale edits cannot overwrite newer notes");
   check((await put("/api/screen-notes",{screenId:noteScreenId,note:"Not allowed",version:updatedNoteData.version},controller.cookie)).status===403,"Controller cannot edit notes");
   const ppmRoute="/api/screen-ppm-inspection?screenId="+noteScreenId;
-  const ppmBody={screenId:noteScreenId,fields:{ppmDate:"2026-11-01",nextPpmDate:"2026-12-01",clientProject:"Sephora",overallStatus:"Follow-up",led_modules:"Pass",cabinet_alignment:"Fail",findings:"Loose cable",correctiveAction:"Secure cable",repairOwner:"Test technician"},version:null};
+  const ppmBody={screenId:noteScreenId,fields:{ppmDate:"2026-11-01",nextPpmDate:"2026-12-01",clientProject:"Sephora",overallStatus:"Follow-up",led_modules:"Pass",cabinet_alignment:"Fail",findings:"Loose cable \u{1F527}\nChecked",correctiveAction:"Secure cable",repairOwner:"Test technician"},version:null};
   check((await request(ppmRoute)).status===401&&(await request(ppmRoute,undefined,controller.cookie)).status===403,"PPM inspections require Admin access");
   const initialPpm=(await (await request(ppmRoute,undefined,admin.cookie)).json()).record;
   check(initialPpm.version===null&&Object.keys(initialPpm.fields).length===0,"a new screen has an empty PPM inspection");
   check((await put("/api/screen-ppm-inspection",{...ppmBody,fields:{...ppmBody.fields,nextPpmDate:"2026-10-01"}},admin.cookie)).status===400,"PPM inspection rejects a next date before the inspection date");
+  check((await put("/api/screen-ppm-inspection",{...ppmBody,fields:{...ppmBody.fields,findings:"Invalid \ud800"}},admin.cookie)).status===400,"PPM create rejects malformed Unicode");
+  assert.deepEqual((await (await request(ppmRoute,undefined,admin.cookie)).json()).record,initialPpm);
   const ppmSaved=await put("/api/screen-ppm-inspection",ppmBody,admin.cookie),ppmRecord=(await ppmSaved.json()).record;
   check(ppmSaved.status===200&&ppmRecord.fields.cabinet_alignment==="Fail"&&ppmRecord.version,"Admin can save PPM checks and findings");
   const ppmLoaded=(await (await request(ppmRoute,undefined,admin.cookie)).json()).record;
-  check(ppmLoaded.version===ppmRecord.version&&ppmLoaded.fields.clientProject==="Sephora","PPM inspection persists independently");
+  check(ppmLoaded.version===ppmRecord.version&&ppmLoaded.fields.clientProject==="Sephora"&&ppmLoaded.fields.findings===ppmBody.fields.findings,"PPM inspection persists independently with valid Unicode and multiline findings");
+  for (const key of ["findings","repairOwner"]) {
+    check((await put("/api/screen-ppm-inspection",{...ppmBody,fields:{...ppmBody.fields,[key]:"Invalid \udc00"},version:ppmRecord.version},admin.cookie)).status===400,`PPM update rejects malformed Unicode in ${key}`);
+  }
+  assert.deepEqual((await (await request(ppmRoute,undefined,admin.cookie)).json()).record,ppmLoaded);
   check((await request("/api/reports/maintenance",undefined,controller.cookie)).status===403,"maintenance reports require Admin access");
   const maintenance=await request("/api/reports/maintenance",undefined,admin.cookie);
   check(maintenance.status===200&&(await maintenance.json()).screens.some(screen=>screen.id===noteScreenId&&screen.repairOwner==="Test technician"&&screen.lastService===ppmBody.fields.ppmDate&&screen.nextService===ppmBody.fields.nextPpmDate),"maintenance shows inspection dates and the saved repair owner");
@@ -194,12 +240,18 @@ try {
   const initialHardware=await request(hardwareRoute,undefined,admin.cookie);
   check(initialHardware.status===200&&Object.keys((await initialHardware.json()).sections).length===0,"an unspecified screen exposes no hardware sections");
   await pool.query("UPDATE entities SET screen_type='LED' WHERE id=$1",[noteScreenId]);
-  const ledFields={resolution:"2300 x 800",pixelPitch:"2.5",width_mm:"6000",height_mm:"2100",total_sqm:"12.7",dimensions:"999",totalSqm:"999"};
+  const ledFields={manufacturer:"معدات \u{1F527}",resolution:"2300 x 800",pixelPitch:"2.5",width_mm:"6000",height_mm:"2100",total_sqm:"12.7",dimensions:"999",totalSqm:"999"};
+  check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:{...ledFields,manufacturer:"Invalid \ud800"},version:null},admin.cookie)).status===400,"hardware create rejects malformed Unicode");
+  const emptyLedHardware=(await (await request(hardwareRoute,undefined,admin.cookie)).json()).sections.ledDisplay;
+  assert.equal(emptyLedHardware.version,null);
+  assert.deepEqual(emptyLedHardware.fields,{});
   const savedHardware=await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:ledFields,version:null},admin.cookie);
   const savedHardwareRecord=(await savedHardware.json()).record;
   check(savedHardware.status===200&&savedHardwareRecord.fields.width_mm==="6000"&&savedHardwareRecord.fields.total_sqm==="12.7"&&!savedHardwareRecord.fields.dimensions&&!savedHardwareRecord.fields.totalSqm,"server preserves manual LED dimensions and area independently of resolution and pitch");
   const loadedHardware=(await (await request(hardwareRoute,undefined,admin.cookie)).json()).sections.ledDisplay;
-  check(loadedHardware.version===savedHardwareRecord.version&&loadedHardware.fields.total_sqm==="12.7"&&loadedHardware.fields.height_mm==="2100","saved manual hardware measurements reload independently");
+  check(loadedHardware.version===savedHardwareRecord.version&&loadedHardware.fields.total_sqm==="12.7"&&loadedHardware.fields.height_mm==="2100"&&loadedHardware.fields.manufacturer===ledFields.manufacturer,"saved manual hardware measurements and valid Unicode reload independently");
+  check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:{...ledFields,manufacturer:"Invalid \udc00"},version:savedHardwareRecord.version},admin.cookie)).status===400,"hardware update rejects malformed Unicode");
+  assert.deepEqual((await (await request(hardwareRoute,undefined,admin.cookie)).json()).sections.ledDisplay,loadedHardware);
   check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:ledFields,version:null},admin.cookie)).status===409,"stale hardware edits cannot overwrite saved details");
   check((await put("/api/screen-hardware",{screenId:noteScreenId,section:"ledDisplay",fields:ledFields,version:savedHardwareRecord.version},controller.cookie)).status===403,"Controller cannot edit hardware details");
   const typedScreens = [[ids.old,"LCD","lcd",{resolution:"1920 x 1080"}],

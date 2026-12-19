@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import {spawn,execFileSync} from 'node:child_process';
+import {once} from 'node:events';
 import pg from 'pg';
 import { requireTestDatabaseUrl } from "./fixtures/test-database.mjs";
+import { closeTestPool } from './fixtures/postgres-pool.mjs';
 import sharp from 'sharp';
 import {migrate} from '../scripts/migrate-postgres.mjs';
 import { createTestMediaStorage } from './fixtures/media-storage.mjs';
@@ -99,7 +101,17 @@ print('PASS exported saved hardware, PPM, location, photo categories and optiona
 `,root],{stdio:'inherit'});
  console.log(checks+' screen details server checks passed.');
 }catch(error){console.error(logs.slice(-1500));throw error}finally{
- if(server){server.kill();if(server.exitCode===null)await new Promise(r=>server.once('exit',r));}
- await media?.dispose();
- await pool.end();if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);await admin.end();
+ if(server&&server.exitCode===null&&server.signalCode===null){
+  const exited=once(server,'exit');server.kill();await exited;
+ }
+ try {
+  await media?.dispose();
+ } finally {
+  try {
+   await closeTestPool(pool);
+   if(created)await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+  } finally {
+   await closeTestPool(admin);
+  }
+ }
 }

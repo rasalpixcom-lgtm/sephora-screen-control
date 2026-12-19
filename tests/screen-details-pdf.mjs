@@ -6,8 +6,8 @@ import {execFileSync} from 'node:child_process';
 import {build} from 'esbuild';
 import sharp from 'sharp';
 const out=path.resolve('.server-runtime/screen-details-pdf');fs.mkdirSync(out,{recursive:true});
-await build({entryPoints:['lib/screen-details-pdf.ts'],outfile:path.join(out,'renderer.cjs'),bundle:true,platform:'node',format:'cjs',external:['pdfkit','sharp']});
-const {renderScreenDetailsPdf}=createRequire(import.meta.url)(path.join(out,'renderer.cjs'));
+await build({stdin:{contents:'export {renderScreenDetailsPdf} from "./lib/screen-details-pdf"; export {runWithWorkspace} from "./lib/client-workspace";',resolveDir:process.cwd(),loader:'ts'},outfile:path.join(out,'renderer.cjs'),bundle:true,platform:'node',format:'cjs',external:['pdfkit','sharp']});
+const {renderScreenDetailsPdf,runWithWorkspace}=createRequire(import.meta.url)(path.join(out,'renderer.cjs'));
 const portrait=await sharp({create:{width:400,height:900,channels:3,background:'#eec795'}}).webp().toBuffer();
 const landscape=await sharp({create:{width:1200,height:400,channels:3,background:'#97badd'}}).png().toBuffer();
 const base={id:'00000000-0000-4000-8000-000000000001',name:'Example Mall - Animation Table',screenType:'LCD',location:'Example Mall',region:'Dubai',country:'United Arab Emirates',hardware:{mediaPlayer:{model:'LCD shared player',cmsSoftware:'Onsign'},lcd:{tv_model:'QM32R',tv_size:'32',manufactured_by:'Samsung',installed_by:'PIXCOM'},ledDisplay:{manufacturer:'HIDDEN-LED-FIELD',resolution:'9999 x 9999'}},ppm:{ppmDate:'2026-11-03',overallStatus:'Follow-up',brightness_colour:'Fail',final_playback:'Pass',findings:'Colour mismatch.\nInspect the upper display.',correctiveAction:'Review colour calibration.'},locationDetails:{address:'Unit 10',contact_name:'Demo Contact',working_hours:'10:00–22:00',access_notes:'Arrange access ahead of the visit.'},screenPhotos:[{label:'Screen front',bytes:portrait},{label:'Connection diagram',bytes:landscape}],locationPhotos:[{label:'Store entrance',bytes:landscape}],includeLocationPhotos:false};
@@ -22,15 +22,20 @@ const cases=[
  ['with-location',{...base,includeLocationPhotos:true}],
  ['missing',{...base,screenPhotos:[{label:'Missing file',bytes:null},{label:'Unreadable photo',bytes:Buffer.from('invalid')}],locationPhotos:[],includeLocationPhotos:true}],
  ['long',{...base,id:'long-'+ 'W'.repeat(220)+'-ID-END',name:'Long screen name '.repeat(10),ppm:{...base.ppm,findings:'Detail line\n'.repeat(300)+'FINDINGS-END',correctiveAction:'W'.repeat(3990)+'ACTION-END'},locationDetails:{access_notes:'Access detail\n'.repeat(140)+'ACCESS-END'}}],
+ ['multiline-heading',{...base,name:'NAME-START'+'\n'.repeat(58)+'NAME-END',location:'LOCATION-START'+'\n'.repeat(48)+'LOCATION-END',screenPhotos:[]}],
+ ['oversized-heading',{...base,name:'NAME-START '+'ក'.repeat(450)+' NAME-END',screenPhotos:[]}],
+ ['multiline-id',{...base,id:'ID'+'\n'.repeat(240)+'ID-END',screenPhotos:[]}],
+ ['wide-caption',{...base,screenPhotos:[],locationPhotos:[{label:'\u{10FFFD}'.repeat(40),bytes:landscape},{label:'Second location photo',bytes:portrait}],includeLocationPhotos:true}],
+ ['wide-footer',{...base,screenPhotos:[]},'ក'.repeat(116)+'END'],
  ['many-photos',{...base,screenPhotos:Array.from({length:8},(_,i)=>({label:'Screen photo '+(i+1),bytes:i%2?portrait:landscape})),locationPhotos:Array.from({length:5},(_,i)=>({label:'Store photo '+(i+1),bytes:portrait})),includeLocationPhotos:true}],
 ];
-for(const [name,data] of cases){const pdf=await renderScreenDetailsPdf(data,new Date('2026-11-03T12:00:00Z'));assert.ok(pdf.subarray(0,4).toString()==='%PDF');fs.writeFileSync(path.join(out,name+'.pdf'),pdf);}
+for(const [name,data,clientName] of cases){const pdf=await runWithWorkspace({id:'sephora',name:clientName||'Sephora'},()=>renderScreenDetailsPdf(data,new Date('2026-11-03T12:00:00Z')));assert.ok(pdf.subarray(0,4).toString()==='%PDF');fs.writeFileSync(path.join(out,name+'.pdf'),pdf);}
 execFileSync(process.env.PDF_TEST_PYTHON||'python',['-c',String.raw`import sys
 from pathlib import Path
 import pdfplumber
 from pypdf import PdfReader
 root=Path(sys.argv[1])
-for name in ['lcd','led','wall','legacy-wall','legacy-lcd','unknown','with-location','missing','long','many-photos']:
+for name in ['lcd','led','wall','legacy-wall','legacy-lcd','unknown','with-location','missing','long','multiline-heading','oversized-heading','multiline-id','wide-caption','wide-footer','many-photos']:
  reader=PdfReader(root/(name+'.pdf')); text='\n'.join(p.extract_text() or '' for p in reader.pages)
  assert 'SCREEN DETAILS REPORT' in text and 'PPM inspection' in text and 'Location details' in text
  assert 'HIDDEN-LED-FIELD' not in text and 'DO-NOT-EXPORT-DERIVED' not in text
@@ -66,19 +71,40 @@ for name in ['lcd','led','wall','legacy-wall','legacy-lcd','unknown','with-locat
  if name=='missing': assert text.count('Photo unavailable.')==2 and 'No location photos added.' in text
  if name=='long':
   for expected in ['ID-END','FINDINGS-END','ACTION-END','ACCESS-END','(continued)']: assert expected in text.replace('\n',''),expected
+ if name in ['multiline-heading','oversized-heading']:
+  for expected in ['NAME-START','NAME-END']: assert expected in text,expected
+  if name=='multiline-heading': assert 'LOCATION-STARTLOCATION-END' in ''.join(text.split())
+  else:
+   original = [str(operands[1]['/ActualText']) for page in reader.pages for operands,operator in page.get_contents().operations
+     if operator==b'BDC' and len(operands)==2 and isinstance(operands[1],dict) and '/ActualText' in operands[1]]
+   assert ''.join(original).count('ក')==450
+ if name=='multiline-id': assert 'ID-END' in text and 'Screen information (continued)' in text
+ if name=='wide-footer': assert str(reader.metadata['/Author'].get_object()).count('ក')==116
+ if name=='wide-caption':
+  original = [str(operands[1]['/ActualText']) for page in reader.pages for operands,operator in page.get_contents().operations
+    if operator==b'BDC' and len(operands)==2 and isinstance(operands[1],dict) and '/ActualText' in operands[1]]
+  assert ''.join(original).count(chr(0x10FFFD))==40
  if name=='many-photos':
   for i in range(1,9): assert 'Screen photo '+str(i) in text
   for i in range(1,6): assert 'Store photo '+str(i) in text
  with pdfplumber.open(root/(name+'.pdf')) as pdf:
-  first_words=pdf.pages[0].extract_words()
-  id_label=next(w for w in first_words if w['text']=='ID')
-  type_label=next(w for w in first_words if w['text']=='type')
-  assert abs(id_label['top']-type_label['top'])<1 and type_label['x0']-id_label['x0']>200,(name,'summary columns')
+  if name not in ['oversized-heading','multiline-id']:
+   first_words=pdf.pages[0].extract_words()
+   id_label=next(w for w in first_words if w['text']=='ID')
+   type_label=next(w for w in first_words if w['text']=='type')
+   assert abs(id_label['top']-type_label['top'])<1 and type_label['x0']-id_label['x0']>200,(name,'summary columns')
+  if name=='wide-caption':
+   photo_page=pdf.pages[-1]
+   caption_words=[w for w in photo_page.extract_words() if w['text'].startswith('[U+10FFFD]')]
+   boxes=[curve for curve in photo_page.curves if curve['width']>500 and curve['height']>100]
+   assert len(caption_words)>2 and len(boxes)==2 and len(photo_page.images)==2
+   assert max(w['bottom'] for w in caption_words)<boxes[0]['top'], 'caption and image box overlap'
   for i,page in enumerate(pdf.pages):
    assert 'Page '+str(i+1)+' of '+str(len(pdf.pages)) in (page.extract_text() or '')
    assert '16:00 GST' in (page.extract_text() or '')
    for word in page.extract_words():
     assert word['x0']>=41 and word['x1']<=page.width-41,(name,i,word)
+    assert word['bottom']<=page.height-10,(name,i,'out of page',word)
     if word['top']<page.height-45: assert word['bottom']<=page.height-65,(name,i,word)
    for image in page.images:
     if image['top']>90:

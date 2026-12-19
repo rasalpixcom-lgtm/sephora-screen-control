@@ -6,7 +6,7 @@ import { screenInventoryRows, screenReportDay, type ScreenInventoryFilters } fro
 import { renderScreenInventoryPdf } from "@/lib/screen-inventory-pdf";
 import { readInventoryEntities } from "@/lib/screen-inventory-server";
 import { onSignApi } from "@/lib/onsign-runtime";
-import { matchesOnSignScreen, validOnSignScreenFilters, type OnSignScreenFilters } from "@/lib/onsign-screen-filters";
+import { matchesOnSignScreen, needsOnSignScreenSnapshot, validOnSignScreenFilters, type OnSignScreenFilters } from "@/lib/onsign-screen-filters";
 import { requestFailure } from "@/lib/request";
 
 export const runtime = "nodejs";
@@ -28,8 +28,8 @@ async function GETHandler(request: NextRequest) {
     const entities = await readInventoryEntities(database(), filters.needsPlaybackResolution);
     let rows = screenInventoryRows(entities, filters);
     if (Object.values(onSignFilters).some(Boolean)) {
-      const snapshot = await onSignApi.filterValues();
-      const players = new Map(snapshot.players.map(player => [player.id, player]));
+      const needsSnapshot = needsOnSignScreenSnapshot(rows.map(row => row.screen), onSignFilters);
+      const players = new Map(needsSnapshot ? (await onSignApi.filterValues()).players.map(player => [player.id, player]) : []);
       rows = rows.filter(row => matchesOnSignScreen(row.screen, onSignFilters, players));
     }
     const name = (id: string) => entities.find(entity => entity.id === id)?.name;

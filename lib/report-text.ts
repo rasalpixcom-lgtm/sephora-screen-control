@@ -87,6 +87,14 @@ export function createReportText(doc: InstanceType<typeof PDFDocument>, primaryF
     return lines;
   }
 
+  function wrapFilterSummary(value: string, available: number, size: number, face: string) {
+    // Keep filter summaries on every page without letting multiline or very long
+    // legacy labels consume the space reserved for the report's rows.
+    const lines = wrap(value.replace(/\s+/g, " "), available, size, face);
+    const maxLines = 12;
+    return lines.length > maxLines ? [...lines.slice(0, maxLines - 1), "... (additional filter text omitted)"] : lines;
+  }
+
   function drawLine(value: string, x: number, y: number, size: number, color: string, face: string) {
     if (ascii.test(value)) {
       doc.font(face).fontSize(size).fillColor(color).text(value, x, y, { lineBreak: false });
@@ -108,5 +116,5 @@ export function createReportText(doc: InstanceType<typeof PDFDocument>, primaryF
     return lines.length * advance;
   }
 
-  return { draw, drawLine, measure, wrap };
+  return { draw, drawLine, measure, wrap, wrapFilterSummary };
 }

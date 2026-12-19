@@ -1,11 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
-import { cmsEmptyDetails, cmsId, cmsScreenLimit, parseCmsPayload, type CmsPayload } from "@/lib/cms-support";
+import { cmsEmptyDetails, cmsId, cmsPreparedByMax, cmsScreenLimit, cmsScreenPlaybackEnd, hasCmsPreparedBy, parseCmsPayload, type CmsPayload } from "@/lib/cms-support";
 import {
   automaticContentVideo, contentScreenSize, groupContentVideosBySize, matchContentVideo, reviewContentAssignments,
   type ContentAsset, type ContentGroup, type ContentProgress, type ContentRequest, type ContentRequestDraft, type ContentScreen, type ContentStatus,
 } from "@/lib/content-requests";
 import { recoverableContentDraft } from "@/lib/content-request-assignee";
-import { startsWithinWeek } from "@/lib/content-request-workflow";
+import { allRequestTargetsHistorical, startsWithinWeek } from "@/lib/content-request-workflow";
 import { requireAvailableContentVideo } from "@/lib/content-media";
 import { readContentFolderId, requireContentFolder } from "@/lib/content-media-folders";
 import type { ServerDatabase } from "@/lib/database";
@@ -21,7 +21,8 @@ type RequestPayload = Omit<ContentRequestDraft, "targets"> & {
 };
 type SavedStatus = "draft" | "submitted" | "in_review" | "changes_requested";
 type AssetRow = Pick<ContentAsset, "id" | "name" | "status" | "width" | "height" | "archiveState">;
-type Link = { requestId: string; screenId: string; cmsId: string; progress: ContentProgress; playbackVerified: boolean; releasable: boolean };
+type Link = { requestId: string; screenId: string; cmsId: string; progress: ContentProgress; playbackVerified: boolean; releasable: boolean; historical: boolean;
+  cmsCampaignPlaybackEnd: string | null; playbackEndOverride: string | null };
 type RequestRow = {
   id: string; version: string; status: SavedStatus; payload: RequestPayload; reviewNote: string;
   correctionDraft: ContentRequestDraft | null;
@@ -35,7 +36,10 @@ const cmsScreenResult = `LEFT JOIN LATERAL (
 ) result ON true`;
 const cmsDatesMatch = (requestPayload: string) => `(cms.payload->>'playbackStart' IS NOT DISTINCT FROM ${requestPayload}->>'playbackStart'
   AND cms.payload->>'playbackEnd' IS NOT DISTINCT FROM ${requestPayload}->>'playbackEnd')`;
+// Legacy cancelled CMS records are kept as read-only history and require attention.
+const historicalCms = "(jsonb_typeof(cms.payload->'cancellation') IS NOT DISTINCT FROM 'object')";
 const cmsProgress = (requestPayload: string) => `CASE
+  WHEN ${historicalCms} THEN 'failed'
   WHEN NOT ${cmsDatesMatch(requestPayload)} THEN 'pending'
   WHEN result.item->>'scheduling'='Failed' OR result.item->>'playback'='Issue' THEN 'failed'
   WHEN result.item->>'scheduling' IN ('Scheduled','Not required') AND result.item->>'playback'='Verified' THEN 'verified'
@@ -81,11 +85,17 @@ async function loadLinks(db: ServerDatabase, ids: string[], lockUpdates = false)
   if (!ids.length) return [];
   return (await db.prepare(`SELECT t.request_id AS "requestId",t.screen_id AS "screenId",t.cms_id AS "cmsId",
       ${cmsProgress("r.payload")} AS progress,
-      COALESCE(result.item->>'playback'='Verified' AND ${cmsDatesMatch("r.payload")}, false) AS "playbackVerified",
+      ${historicalCms} AS historical,
+      CASE WHEN result.item IS NOT NULL THEN COALESCE(cms.payload->>'playbackEnd','') END AS "cmsCampaignPlaybackEnd",
+      CASE WHEN jsonb_typeof(result.item->'playbackEndOverride')='string' THEN result.item->>'playbackEndOverride' END AS "playbackEndOverride",
+      COALESCE(result.item->>'playback'='Verified' AND ${cmsDatesMatch("r.payload")}
+        AND NOT ${historicalCms}, false) AS "playbackVerified",
       COALESCE(
         result.item->>'scheduling'='Pending' AND result.item->>'playback'='Not verified'
         AND result.item->>'network'='Not checked' AND result.item->>'checkedAt'='' AND result.item->>'remarks'=''
+        AND jsonb_typeof(result.item->'playbackEndOverride') IS DISTINCT FROM 'string'
         AND cms.payload->>'contentAssetId' IS NOT NULL AND cms.payload->>'withdrawn' IS DISTINCT FROM 'true'
+        AND NOT ${historicalCms}
         AND (cms.payload->>'scheduledAt'='' OR EXISTS (
           SELECT 1 FROM jsonb_array_elements(cms.payload->'screens') AS active_screen
           WHERE active_screen->>'scheduling'='Scheduled'
@@ -116,6 +126,8 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
       ? row.correctionDraft ?? (submittedNotes === undefined ? undefined : draftInput(row.payload))
       : undefined;
     const releasableCmsScreenIds: string[] = [];
+    const targetLinks = saved.map(({ screen }) => byTarget.get(row.id + "\0" + screen.id));
+    const historicalCmsOnly = targetLinks.length > 0 && targetLinks.every(link => link?.historical === true);
     const targets = saved.map(({ screen: snapshot, assetId, autoMatch }) => {
       const screen = byScreen.get(snapshot.id);
       const sameLocation = screen && screen.locationId === snapshot.locationId && screen.regionId === snapshot.regionId
@@ -131,11 +143,17 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
         ...(autoMatch !== undefined && { autoMatch }),
         match: sameLocation ? matchContentVideo(screen, asset) : "unavailable" as const,
         progress: link?.progress ?? "pending", playbackVerified: link?.playbackVerified ?? false, cmsId: link?.cmsId ?? null,
+        ...(link?.cmsCampaignPlaybackEnd != null && {
+          cmsPlaybackEnd: cmsScreenPlaybackEnd({ playbackEnd: link.cmsCampaignPlaybackEnd }, { playbackEndOverride: link.playbackEndOverride ?? undefined }),
+          cmsPlaybackEndOverridden: link.playbackEndOverride !== null,
+        }),
       };
     });
     let status: ContentStatus = row.status;
-    if (row.status !== "changes_requested" && targets.length) {
-      if (targets.every(target => target.progress === "verified" || target.progress === "skipped")) status = "complete";
+    if (historicalCmsOnly) status = "in_review";
+    else if (row.status !== "changes_requested" && targets.length) {
+      if (targetLinks.some(link => link?.historical)) status = "in_review";
+      else if (targets.every(target => target.progress === "verified" || target.progress === "skipped")) status = "complete";
       else if (targets.every(target => target.progress === "scheduled" || target.progress === "verified" || target.progress === "skipped")) status = "scheduled";
     }
     return {
@@ -144,27 +162,31 @@ async function showRequests(db: ServerDatabase, rows: RequestRow[], screens: Con
       createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
       editable: uploaderId === row.ownerId && (status === "draft" || status === "changes_requested"),
       ...(assignmentFingerprint && { assignmentFingerprint }),
-      ...(correctionDraft && { correctionDraft }),
+      ...(!historicalCmsOnly && correctionDraft && { correctionDraft }),
+      ...(historicalCmsOnly && { historicalCmsOnly: true }),
       ...(uploaderId === null && { releasableCmsScreenIds }),
       ...(row.orphanedDraft && { orphanedDraft: true }),
     };
   });
 }
 
-const effectiveStatus = `CASE WHEN content_requests.status='changes_requested' THEN content_requests.status ELSE (
+const effectiveStatus = `(
   SELECT CASE
+    WHEN bool_and(historical) THEN 'in_review'
+    WHEN content_requests.status='changes_requested' THEN content_requests.status
+    WHEN bool_or(historical) THEN 'in_review'
     WHEN bool_and(progress IN ('verified','skipped')) THEN 'complete'
     WHEN bool_and(progress IN ('scheduled','verified','skipped')) THEN 'scheduled'
     ELSE content_requests.status END
   FROM (
-    SELECT ${cmsProgress("content_requests.payload")} AS progress
+    SELECT ${cmsProgress("content_requests.payload")} AS progress, ${historicalCms} AS historical
     FROM jsonb_array_elements(content_requests.payload->'targets') AS target
     LEFT JOIN public.content_request_cms_targets t ON (t.client_id,t.request_id,t.screen_id)=
       (content_requests.client_id,content_requests.id,target->'screen'->>'id')
     LEFT JOIN public.cms_updates cms ON (cms.client_id,cms.id)=(t.client_id,t.cms_id)
     ${cmsScreenResult}
   ) screens
-) END`;
+)`;
 
 export async function listContentRequests(db: ServerDatabase, uploaderId: string | null, page: number, params: URLSearchParams) {
   const limit = 50;
@@ -208,7 +230,7 @@ export async function getContentRequest(db: ServerDatabase, uploaderId: string |
 
 function readText(value: unknown, label: string, max: number, required = false, multiline = false) {
   const text = typeof value === "string" ? value.replace(/\r\n/g, "\n").trim() : null;
-  if (text === null || text.length > max || (required && !text) || (multiline ? /[\u0000-\u0009\u000b-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/).test(text)) {
+  if (text === null || !text.isWellFormed() || text.length > max || (required && !text) || (multiline ? /[\u0000-\u0009\u000b-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/).test(text)) {
     throw new RequestError(`Enter ${label} using up to ${max} characters.`);
   }
   return text;
@@ -332,7 +354,19 @@ async function readPayload(
   return { ...payload, assignmentFingerprint: fingerprint } satisfies RequestPayload;
 }
 
-type Actor = { id: string; email: string; clientId: string; role: "admin" | "client_uploader" };
+type Actor = { id: string; name: string; email: string; clientId: string; role: "admin" | "client_uploader" };
+
+// Older accounts can have names that predate the CMS text restrictions.
+// Keep the authenticated display name when possible and retain the full actor
+// email in the existing audit fields.
+function cmsDraftPreparer(actor: Actor) {
+  for (const identity of [actor.name, actor.email]) {
+    const preparer = identity.toWellFormed().replace(/[\u0000-\u001f\u007f]/g, " ").trim()
+      .slice(0, cmsPreparedByMax).replace(/[\uD800-\uDBFF]$/u, "").trim();
+    if (hasCmsPreparedBy(preparer)) return preparer;
+  }
+  throw new RequestError("Your account needs a valid display name before creating a CMS draft.");
+}
 async function syncCmsRequestNotes(db: ServerDatabase, requestId: string, notes: string, previousNotes: string, actorEmail: string) {
   // Legacy drafts copied the submitted instructions into remarks. Move that copy
   // only when it still matches the previous submission exactly.
@@ -344,7 +378,8 @@ async function syncCmsRequestNotes(db: ServerDatabase, requestId: string, notes:
           THEN '{"remarks":""}'::jsonb ELSE '{}'::jsonb END,
         version = gen_random_uuid()::text, updated_at = now(), updated_by = ?
       FROM instructions
-      WHERE cms.payload->>'requestNotes' IS DISTINCT FROM instructions.notes AND EXISTS (
+      WHERE cms.payload->>'requestNotes' IS DISTINCT FROM instructions.notes
+        AND jsonb_typeof(cms.payload->'cancellation') IS DISTINCT FROM 'object' AND EXISTS (
         SELECT 1 FROM public.content_request_cms_targets t
         WHERE (t.client_id, t.cms_id) = (cms.client_id, cms.id) AND t.request_id = ?
       )
@@ -401,9 +436,11 @@ export async function changeContentRequest(db: ServerDatabase, body: Record<stri
   const clientAction = action === "save" || action === "submit";
   if (!clientAction && action !== "review" && action !== "cms" && action !== "releaseCms") throw new RequestError("Choose a valid request action.");
   if (actor.role !== (clientAction ? "client_uploader" : "admin")) throw new RequestError("You do not have access to this action.", 403);
-  const previous = await db.prepare(`SELECT ${requestColumns} FROM public.content_requests WHERE id = ? FOR UPDATE`).bind(id).first<RequestRow>();
+  const previous = await db.prepare(`SELECT ${requestColumns}, ${allRequestTargetsHistorical} AS "historicalCmsOnly"
+    FROM public.content_requests WHERE id = ? FOR UPDATE`).bind(id).first<RequestRow & { historicalCmsOnly: boolean }>();
   if (clientAction && previous && previous.ownerId !== actor.id) throw new RequestError("Request not found.", 404);
   if (!clientAction && (!previous || previous.status === "draft")) throw new RequestError("Request not found.", 404);
+  if (previous?.historicalCmsOnly) throw new RequestError("This request contains only historical CMS updates.", 409);
   if (action !== "cms" && previous && body.version !== previous.version) {
     if (action === "save" && body.version === undefined && previous.status === "draft") {
       if (isDeepStrictEqual(readRequestInput(body, false), draftInput(previous.payload))) {
@@ -487,6 +524,7 @@ export async function changeContentRequest(db: ServerDatabase, body: Record<stri
       const linkedUpdates = existing.size ? (await db.prepare(`SELECT id,payload FROM public.cms_updates
         WHERE id=ANY(?::text[]) AND payload->>'contentAssetId'=ANY(?::text[])
           AND payload->>'withdrawn' IS DISTINCT FROM 'true'
+          AND jsonb_typeof(payload->'cancellation') IS DISTINCT FROM 'object'
           AND payload->>'playbackStart'=? AND payload->>'playbackEnd'=?
         ORDER BY created_at,id FOR UPDATE`).bind([...existing], [...groups.keys()], request.playbackStart, request.playbackEnd)
         .all<{ id: string; payload: CmsPayload }>()).results : [];
@@ -508,7 +546,10 @@ export async function changeContentRequest(db: ServerDatabase, body: Record<stri
             playbackStart: request.playbackStart, playbackEnd: request.playbackEnd,
             internalNotes: request.mode === "replace" ? "Replace existing content." : "Add the video to the rotation.",
           };
-          const payload = parseCmsPayload({ ...details, screens: [...(previousPayload?.screens ?? []), ...addedScreens] }, inventory, previousPayload);
+          const payload = parseCmsPayload({
+            ...details, resizedBy: hasCmsPreparedBy(details.resizedBy) ? details.resizedBy : cmsDraftPreparer(actor),
+            screens: [...(previousPayload?.screens ?? []), ...addedScreens],
+          }, inventory, previousPayload);
           payload.contentAssetId = assetId;
           if (payload.requestNotes === undefined) {
             payload.requestNotes = request.notes;

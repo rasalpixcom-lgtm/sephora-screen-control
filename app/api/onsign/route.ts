@@ -3,7 +3,7 @@ import { currentUser } from "@/lib/auth";
 import { database } from "@/lib/database";
 import { OnSignApiError } from "@/lib/onsign-api";
 import { onSignApi } from "@/lib/onsign-runtime";
-import { requestFailure } from "@/lib/request";
+import { requestFailure, validInventoryReference } from "@/lib/request";
 import { onSignSections, onSignLoops, type OnSignSection, type OnSignLoop } from "@/lib/onsign-api-shared";
 
 export const runtime = "nodejs";
@@ -28,7 +28,7 @@ async function GETHandler(request: Request) {
       || (refresh !== null && (refresh !== "1" || !section || params.has("after")))
       || (params.has("loop") && !onSignLoops.includes(params.get("loop") as OnSignLoop))) return Response.json({ error: "Choose valid OnSign detail options." }, { status: 400, headers });
     if (screenId !== null) {
-      if (!screenId || screenId.length > 256) return Response.json({ error: "Choose a valid screen." }, { status: 400, headers });
+      if (!validInventoryReference(screenId)) return Response.json({ error: "Choose a valid screen." }, { status: 400, headers });
       const screen = await database().prepare("SELECT onsign_player_id AS \"playerId\" FROM entities WHERE id = ? AND type = 'screen'").bind(screenId).first<{ playerId: string | null }>();
       if (!screen) return Response.json({ error: "Screen not found." }, { status: 404, headers });
       if (!screen.playerId) return Response.json({ error: "Link an OnSign player in Edit screen to view its details." }, { status: 409, headers });

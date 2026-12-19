@@ -19,7 +19,7 @@ export function parseLocationDetails(value: unknown): LocationDetailFields {
     if (input[key] === undefined) continue;
     if (typeof input[key] !== "string") throw new Error(`${label} must be text.`);
     const text = (input[key] as string).trim();
-    if (text.length > limit || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) || (key !== "access_notes" && /[\r\n\t]/.test(text))) throw new Error(`Enter a valid ${label.toLowerCase()} (up to ${limit} characters).`);
+    if (!text.isWellFormed() || text.length > limit || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text) || (key !== "access_notes" && /[\r\n\t]/.test(text))) throw new Error(`Enter a valid ${label.toLowerCase()} (up to ${limit} characters).`);
     if (text) fields[key] = text;
   }
   for (const [key, limit] of [["gps_lat", 90], ["gps_lng", 180]] as const) {

@@ -39,6 +39,8 @@ export async function renderPreviewReportPdf(report:Report, filters:PreviewRepor
     filters.q ? `Search: ${filters.q}` : "",
     ...(report.filterNames || []),
   ].filter(Boolean);
+  const visibleFilterLines = reportText.wrapFilterSummary(filterParts.join("  |  "), width - 184, 9, regular);
+  const filterLineHeight = 9 * 1.4;
 
   const header = () => {
     // Clip the supplied square artwork's white margins without altering the logo asset.
@@ -48,7 +50,8 @@ export async function renderPreviewReportPdf(report:Report, filters:PreviewRepor
     doc.restore();
     doc.fillColor(colors.accent).rect(left, 34, 4, 28).fill();
     doc.font(bold).fontSize(19).fillColor(colors.ink).text("Preview availability report", left + 14, 34, {width:width-184});
-    const filterHeight = reportText.draw(filterParts.join("  |  "), left + 14, 58, width - 184, 9, colors.muted, regular);
+    visibleFilterLines.forEach((line, index) => reportText.drawLine(line, left + 14, 58 + index * filterLineHeight, 9, colors.muted, regular));
+    const filterHeight = visibleFilterLines.length * filterLineHeight;
     const metaY = Math.max(82, 58 + filterHeight + 8);
     doc.font(regular).fontSize(9).fillColor(colors.muted).text(`Generated ${dateText(report.generatedAt)} GST`, left + 14, metaY);
     const countLabel = filters.history ? report.total === 1 ? "incident" : "incidents" : report.total === 1 ? "screen" : "screens";

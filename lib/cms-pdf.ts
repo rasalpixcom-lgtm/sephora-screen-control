@@ -1,10 +1,16 @@
 import { activeClientName } from "./client-workspace";
 import PDFDocument from "pdfkit";
 import sharp from "sharp";
-import { cmsSchedulingTimeLabel, cmsVideoUrl, cmsTime, type CmsPayload } from "./cms-support";
+import { cmsLatestPlaybackEnd, cmsOpenEndedLabel, cmsPreparedByLabel, cmsSchedulingTimeLabel, cmsScreenPlaybackEnd, cmsScreenPeriodStatus, cmsVideoUrl, cmsTime, type CmsPayload } from "./cms-support";
+import { cmsPlaybackDay } from "./cms-playback-status";
 import { createReportText, reportBodyFont } from "./report-text";
 
-export type CmsPdfSelection = { description: string; total: number; schedulingTimeLabel: ReturnType<typeof cmsSchedulingTimeLabel> };
+export type CmsPdfSelection = {
+  description: string;
+  total: number;
+  schedulingTimeLabel: ReturnType<typeof cmsSchedulingTimeLabel>;
+  campaignPlaybackEnd?: { latestEnd: string; differingScreens: number };
+};
 
 export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, reference: string, generatedAt: string, draft = false, selection?: CmsPdfSelection): Promise<Buffer> {
   const jpeg = image ? await sharp(image).flatten({ background: "#ffffff" }).jpeg({ quality: 88 }).toBuffer() : null;
@@ -17,7 +23,13 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
   const reportText = createReportText(doc, { Report: font });
   const left = 36, width = doc.page.width - 72;
   const ink = "#222222", muted = "#606660", line = "#dce0dc";
-  const statusNote = '* Note: "Scheduled" means content is uploaded and scheduled in the CMS. Offline devices must reconnect and download new content before playback. "Playback verified" means playback was checked by our support team.';
+  const reportDay = cmsPlaybackDay(new Date(generatedAt));
+  const playbackEndSummary = selection?.campaignPlaybackEnd ?? {
+    latestEnd: cmsLatestPlaybackEnd(payload),
+    differingScreens: payload.screens.filter(row => cmsScreenPlaybackEnd(payload, row) !== (payload.playbackEnd ?? "")).length,
+  };
+  const differingScreenEnds = playbackEndSummary.differingScreens > 0;
+  const statusNote = '* Note: "Scheduled" means content is uploaded and scheduled in the CMS. Offline devices must reconnect and download new content before playback. "Playback verified" means playback was checked by our support team. Playback period status reflects the dates at report creation.';
   // Measure wrapped lines explicitly so long names cannot escape their cells.
   function lines(value: string, available: number, size: number, face = regular) {
     return reportText.wrap(value, available, size, face);
@@ -30,6 +42,7 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
   const noteTop = doc.page.height - 58 - height(statusNote, width, 7.5);
   const bottom = noteTop - 14;
   const date = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(value + "T00:00:00Z"));
+  const endDate = (value?: string | null) => value ? date(value) : cmsOpenEndedLabel;
   function pageHead(continued = false) {
     doc.rect(0, 0, doc.page.width, doc.page.height).fill("#f3f4f3");
     doc.rect(0, 0, doc.page.width, 60).fill("#111111");
@@ -55,7 +68,7 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     doc.save().lineWidth(.8).strokeColor("#444b46").fillColor("#444b46");
     if (label === "Screen category") {
       for (const dx of [0, 5]) for (const dy of [0, 5]) doc.rect(x + dx, at + dy, 3, 3).stroke();
-    } else if (label === "Playback period") {
+    } else if (label === "Playback period" || label === "Default playback period") {
       doc.circle(x + 4, at + 4, 4.5).stroke();
       doc.moveTo(x + 3, at + 2).lineTo(x + 6, at + 4).lineTo(x + 3, at + 6).closePath().fill();
     } else if (label === "Campaign") {
@@ -85,7 +98,7 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     y += 10;
   }
   const approvalWidth = (width - 20) / 2;
-  const approvals = [["Approved by", payload.approvedBy || "Not recorded"], ["Resized by", payload.resizedBy || "Not recorded"]];
+  const approvals = [["Approved by", payload.approvedBy || "Not recorded"], [cmsPreparedByLabel, payload.resizedBy || "Not recorded"]];
   const approvalLabelWidth = 68;
   const approvalHeight = Math.max(...approvals.map(([, value]) => height(value, approvalWidth - approvalLabelWidth - 12, 8.5))) + 14;
   if (y + approvalHeight > bottom) {
@@ -102,12 +115,22 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
   const padding = 16, imageWidth = jpeg ? 190 : 0, imageHeight = 140;
   const detailWidth = width - padding * 2 - (jpeg ? imageWidth + 18 : 0);
   const iconWidth = 16, labelWidth = jpeg ? 93 : 122, valueWidth = detailWidth - iconWidth - labelWidth - 8;
+  const schedulingLabel = selection?.schedulingTimeLabel ?? cmsSchedulingTimeLabel(payload.screens);
+  const periodLabel = differingScreenEnds ? "Default playback period" : "Playback period";
+  const endSummaryScope = selection && !selection.campaignPlaybackEnd ? "shown" : "campaign";
+  const endSummaryTotal = selection?.campaignPlaybackEnd ? selection.total : payload.screens.length;
+  const differingEndCount = playbackEndSummary.differingScreens;
+  const differingEndLabel = `${differingEndCount} of ${endSummaryTotal} ${endSummaryTotal === 1 ? "screen" : "screens"} ${differingEndCount === 1 ? "differs" : "differ"} from default.`;
   const fields = [
     ["Campaign", payload.campaignName], ["Screen category", payload.category],
     ["Received", cmsTime(payload.receivedAt)],
     ["Missing files received", payload.missingReceivedAt ? cmsTime(payload.missingReceivedAt) : ""],
-    [selection?.schedulingTimeLabel ?? cmsSchedulingTimeLabel(payload.screens), payload.scheduledAt ? cmsTime(payload.scheduledAt) : "Not recorded"],
-    ["Playback period", `${date(payload.playbackStart)} to ${date(payload.playbackEnd)}`],
+    [schedulingLabel, payload.scheduledAt ? cmsTime(payload.scheduledAt) : "Not recorded"],
+    [periodLabel, `${date(payload.playbackStart)} to ${endDate(payload.playbackEnd)}`],
+    ...(differingScreenEnds ? [[
+      `Latest ${endSummaryScope} screen end`,
+      `${endDate(playbackEndSummary.latestEnd)}. ${differingEndLabel}`,
+    ]] : []),
   ].filter(([, value]) => value);
   const titleHeight = height(payload.contentName, detailWidth - 10, 16);
   const fieldHeights = fields.map(([label, value]) => Math.max(height(label, labelWidth, 8), height(value, valueWidth, 9)) + 8);
@@ -202,13 +225,14 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
   }
   // Keep the core client columns readable in portrait. Row remarks use the full
   // table width below their screen instead of squeezing every column smaller.
-  const columns = [76, 112, 96, 69, 78, width - 431];
-  const headings = ["Country / region", "Store", "Screen", "Network", "Scheduling", "Playback"];
+  const columns = [66, 86, 81, 64, 64, 78, width - 439];
+  const headings = ["Country / region", "Store", "Screen", "Network", "Scheduling", "Playback", "Playback end"];
+  const headerHeight = Math.max(30, ...headings.map((label, i) => lines(label, columns[i] - 12, 8, "Helvetica-Bold").length * 8 * 1.4 + 14));
   function tableHead(at: number) {
-    doc.rect(left, at, width, 30).fill("#ecefec");
+    doc.rect(left, at, width, headerHeight).fill("#ecefec");
     let x = left;
-    headings.forEach((label, i) => { text(label, x + 6, at + 8, columns[i] - 12, 8, ink, "Helvetica-Bold"); x += columns[i]; if (i < columns.length - 1) doc.moveTo(x, at).lineTo(x, at + 30).strokeColor(line).lineWidth(.4).stroke(); });
-    return at + 30;
+    headings.forEach((label, i) => { text(label, x + 6, at + 8, columns[i] - 12, 8, ink, "Helvetica-Bold"); x += columns[i]; if (i < columns.length - 1) doc.moveTo(x, at).lineTo(x, at + headerHeight).strokeColor(line).lineWidth(.4).stroke(); });
+    return at + headerHeight;
   }
   const good = new Set(["Online", "Scheduled", "Verified"]), bad = new Set(["Offline", "Failed", "Issue"]);
   function badge(value: string, x: number, at: number, w: number) {
@@ -225,20 +249,23 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     const country = countryLabels.get(row.country.trim().toLowerCase()) ?? row.country;
     const values = [[country, row.region].filter(Boolean).join("\n"), row.location, row.screenName];
     const statusHeights = [row.network, row.scheduling, row.playback].map((value, j) => height(value, columns[j + 3] - 22, 8) + 8);
-    const mainHeight = Math.max(38, ...values.map((value, j) => height(value, columns[j] - 12, 8.5) + 16), ...statusHeights.map(h => h + 16));
+    const playbackEnd = endDate(cmsScreenPlaybackEnd(payload, row));
+    const periodStatus = cmsScreenPeriodStatus(payload, row, reportDay);
+    const endHeight = height(playbackEnd, columns[6] - 12, 8.5) + (periodStatus ? height(periodStatus, columns[6] - 12, 8) + 2 : 0) + 16;
+    const mainHeight = Math.max(38, ...values.map((value, j) => height(value, columns[j] - 12, 8.5) + 16), ...statusHeights.map(h => h + 16), endHeight);
     const remarkHeight = row.remarks ? height(`Remarks: ${row.remarks}`, width - 16, 8) + 12 : 0;
-    return { row, values, mainHeight, rowHeight: mainHeight + remarkHeight };
+    return { row, values, playbackEnd, periodStatus, mainHeight, rowHeight: mainHeight + remarkHeight };
   });
   let index = 0;
   while (index < rows.length) {
-    if (y + 30 + rows[index].rowHeight > bottom) { doc.addPage(); y = pageHead(true); }
+    if (y + headerHeight + rows[index].rowHeight > bottom) { doc.addPage(); y = pageHead(true); }
     const first = index;
-    let tableHeight = 30;
+    let tableHeight = headerHeight;
     while (index < rows.length && y + tableHeight + rows[index].rowHeight <= bottom) { tableHeight += rows[index].rowHeight; index++; }
     if (index === first) {
       // Give an exceptionally tall row the full page width and keep its text across breaks.
-      const { row, values } = rows[index++];
-      const fields = [...values, row.network, row.scheduling, row.playback, row.remarks];
+      const { row, values, playbackEnd, periodStatus } = rows[index++];
+      const fields = [...values, row.network, row.scheduling, row.playback, [playbackEnd, periodStatus].filter(Boolean).join("\n"), row.remarks];
       const labels = [...headings, "Remarks"];
       y = text("Screen result", left, y, width, 10, ink, "Helvetica-Bold") + 6;
       for (const [fieldIndex, value] of fields.entries()) {
@@ -260,7 +287,7 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
     doc.save().roundedRect(left, tableTop, width, tableHeight, 7).clip();
     y = tableHead(tableTop);
     for (let i = first; i < index; i++) {
-      const { row, values, mainHeight, rowHeight } = rows[i];
+      const { row, values, playbackEnd, periodStatus, mainHeight, rowHeight } = rows[i];
       doc.rect(left, y, width, rowHeight).fill(i % 2 ? "#f7f8f7" : "#ffffff");
       let x = left;
       values.forEach((value, j) => { text(value, x + 6, y + 8, columns[j] - 12, 8.5); x += columns[j]; });
@@ -268,6 +295,11 @@ export async function renderCmsPdf(payload: CmsPayload, image: Buffer | null, re
         badge(value, x + 6, y + 8, columns[j + 3] - 12);
         x += columns[j + 3];
       });
+      const endBottom = text(playbackEnd, x + 6, y + 8, columns[6] - 12, 8.5);
+      if (periodStatus) {
+        const color = periodStatus === "Active" ? "#216d46" : periodStatus === "Upcoming" ? "#1e40af" : "#475569";
+        text(periodStatus, x + 6, endBottom + 2, columns[6] - 12, 8, color);
+      }
       x = left;
       columns.slice(0, -1).forEach(w => { x += w; doc.moveTo(x, y).lineTo(x, y + mainHeight).strokeColor(line).lineWidth(.4).stroke(); });
       if (row.remarks) text(`Remarks: ${row.remarks}`, left + 8, y + mainHeight, width - 16, 8, muted);

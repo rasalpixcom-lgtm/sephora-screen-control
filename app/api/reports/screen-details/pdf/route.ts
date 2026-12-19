@@ -1,7 +1,7 @@
 import { withWorkspace } from "@/lib/client-workspace";
 import { currentUser } from "@/lib/auth";
 import { database } from "@/lib/database";
-import { RequestError, requestFailure } from "@/lib/request";
+import { RequestError, requestFailure, validInventoryReference } from "@/lib/request";
 import { renderScreenDetailsPdf, type ScreenDetailsReport, type ScreenReportPhoto } from "@/lib/screen-details-pdf";
 import { hardwareSectionsForType, type HardwareFields, type HardwareSection } from "@/lib/screen-hardware";
 import { photoCategoriesForScreen } from "@/lib/screen-gallery-shared";
@@ -17,7 +17,7 @@ async function GETHandler(request: Request) {
     if (!user) throw new RequestError("Sign in again.", 401);
     if (user.role !== "admin") throw new RequestError("Admin access required.", 403);
     const params = new URL(request.url).searchParams, screenId = params.get("screenId"), locationPhotos = params.get("locationPhotos");
-    if (!screenId || screenId.length > 256) throw new RequestError("Choose a screen.");
+    if (!validInventoryReference(screenId)) throw new RequestError("Choose a screen.");
     if (locationPhotos !== null && locationPhotos !== "0" && locationPhotos !== "1") throw new RequestError("Choose whether to include location photos.");
     const includeLocationPhotos = locationPhotos === "1";
     const snapshot = await database().transaction(async db => {

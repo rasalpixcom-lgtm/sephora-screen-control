@@ -3,7 +3,7 @@ import { privatePhotoStorage, validPhotoKey } from "./private-photo-storage";
 import { normalizePrivatePhoto } from "./screen-photo";
 import { screenPhotoLimit } from "./screen-photo-shared";
 import { locationPhotoLabelMax, locationPhotoMax } from "./location-photo-shared";
-import { readObject, RequestError } from "./request";
+import { parseUtf8FormData, readObject, RequestError } from "./request";
 
 const validKey = validPhotoKey;
 const storage = () => privatePhotoStorage("location", activeClientId());
@@ -27,7 +27,7 @@ export function parseLocationPhotos(value: unknown, files: Map<number, File>) {
   const entries: LocationPhotoInput[] = value.map(item => {
     if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).some(key => !["id", "uploadIndex", "label"].includes(key))) throw new RequestError("Invalid location photo details.");
     const entry = item as Record<string, unknown>;
-    if (typeof entry.label !== "string" || entry.label.trim().length > locationPhotoLabelMax || /[\u0000-\u001f\u007f]/.test(entry.label)) throw new RequestError("Photo labels must be 80 characters or fewer, without line breaks.");
+    if (typeof entry.label !== "string" || !entry.label.isWellFormed() || entry.label.trim().length > locationPhotoLabelMax || /[\u0000-\u001f\u007f]/.test(entry.label)) throw new RequestError("Photo labels must be 80 characters or fewer, without line breaks.");
     const label = entry.label.trim();
     if (typeof entry.id === "string" && validKey(entry.id) && entry.uploadIndex === undefined && !usedIds.has(entry.id)) { usedIds.add(entry.id); return { id: entry.id, label }; }
     if (Number.isInteger(entry.uploadIndex) && Number(entry.uploadIndex) >= 0 && Number(entry.uploadIndex) < locationPhotoMax && entry.id === undefined && files.has(Number(entry.uploadIndex)) && !usedUploads.has(Number(entry.uploadIndex))) { usedUploads.add(Number(entry.uploadIndex)); return { uploadIndex: Number(entry.uploadIndex), label }; }
@@ -51,7 +51,7 @@ export async function readLocationMutation(request: Request) {
     }
   } finally { reader.releaseLock(); }
   let form: FormData;
-  try { form = await new Response(Buffer.concat(chunks), { headers: { "Content-Type": request.headers.get("content-type")! } }).formData(); }
+  try { form = await parseUtf8FormData(Buffer.concat(chunks), request.headers.get("content-type")!); }
   catch { throw new RequestError("Invalid location photo upload."); }
   const keys = Array.from(form.keys());
   if (keys.some(key => key !== "metadata" && !/^locationPhoto[0-4]$/.test(key)) || form.getAll("metadata").length !== 1) throw new RequestError("Send up to five location photos.");
