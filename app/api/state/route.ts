@@ -16,9 +16,10 @@ import { discardPreparedLocationPhoto, parseLocationPhotos, prepareLocationPhoto
 
 import { parseLocationDetails } from "@/lib/location-details";
 import { isScreenType } from "@/lib/screen-type";
-import { resolveSharedScreenLocation } from "@/lib/screen-geography";
+import { locationNameKey, resolveSharedLocationRegion, resolveSharedScreenLocation } from "@/lib/screen-geography";
 import { isSharedPlaceId } from "@/lib/shared-geography";
 import { selectionAfterPlaceMove } from "@/lib/screens";
+import { readInventoryEntities } from "@/lib/screen-inventory-server";
 import { previewFingerprintForLink } from "@/lib/preview-source";
 
 export const runtime = "nodejs";
@@ -140,10 +141,15 @@ async function POSTHandler(request: NextRequest) {
   const body = parsed.body;
   if (bulkGroupSave && body.action !== "group-members") return bad("Choose a valid group membership change.");
   const sharedLocationId = body.sharedLocationId;
+  const sharedRegionId = body.sharedRegionId;
+  const hasSharedParent = sharedLocationId !== undefined || sharedRegionId !== undefined;
   if (sharedLocationId !== undefined && (
-    body.action !== "create" || body.type !== "screen" || body.parentId != null ||
+    !["create", "update"].includes(String(body.action)) || body.type !== "screen" || body.parentId != null || sharedRegionId !== undefined ||
     !isSharedPlaceId(sharedLocationId)
-  )) return bad("Choose a valid shared location for the new screen.");
+  )) return bad("Choose a valid shared location for the screen.");
+  if (sharedRegionId !== undefined && (
+    body.action !== "update" || body.type !== "store" || body.parentId != null || !isSharedPlaceId(sharedRegionId)
+  )) return bad("Choose a valid shared region for the location.");
   const file = locationUpload ? null : (parsed as Awaited<ReturnType<typeof readScreenMutation>>).file;
   const locationFiles = locationUpload ? (parsed as Awaited<ReturnType<typeof readLocationMutation>>).files : new Map<number, File>();
   if (!canMutate(user.role, body.action)) return bad("You do not have permission for this action.", 403);
@@ -208,10 +214,10 @@ async function POSTHandler(request: NextRequest) {
       const type = body.type as EntityType;
       if (!types.includes(type) || typeof body.name !== "string") return bad("Enter a valid name.");
       const existing = body.action === "update" ? entity(body.id) : undefined;
-      // Imported names can exceed the editor's limit. Keep an unchanged name exactly as saved.
-      const keepsLegacyName = existing?.name === body.name && body.name.length > inventoryNameLimit && !!body.name.trim();
-      if (!validName(body.name, keepsLegacyName)) return bad("Enter a valid name.");
-      const name = keepsLegacyName ? body.name : body.name.trim();
+      // Imports can have padded location names or names longer than the editor allows.
+      const keepStoredName = existing?.name === body.name && (type === "store" || body.name.length > inventoryNameLimit);
+      if (!validName(body.name, keepStoredName)) return bad("Enter a valid name.");
+      const name = keepStoredName ? body.name : body.name.trim();
       if (body.action === "update" && (!existing || existing.type !== type)) return bad("Item not found.", 404);
       if (existing && body.expectedVersion !== editVersion(existing)) return bad("This item changed. Close the form, refresh inventory, and reopen it before saving.", 409);
       const screenType = body.screenType === undefined ? existing?.screenType || null : body.screenType === "" ? null : body.screenType;
@@ -223,9 +229,9 @@ async function POSTHandler(request: NextRequest) {
       if (shortName && state.entities.some(item => item.type === "country" && item.shortName?.toLowerCase() === shortName.toLowerCase() && (body.action === "create" || item.id !== body.id))) return bad("A country with this abbreviation already exists.");
       if (body.parentId !== undefined && body.parentId !== null && typeof body.parentId !== "string") return bad("Choose a valid parent.");
       let parentId = typeof body.parentId === "string" && body.parentId ? body.parentId : null;
-      if (!sharedLocationId && parentType[type] && entity(parentId)?.type !== parentType[type]) return bad(`Select a ${parentType[type]} first.`);
+      if (!hasSharedParent && parentType[type] && entity(parentId)?.type !== parentType[type]) return bad(`Select a ${parentType[type]} first.`);
       if (!parentType[type] && parentId) return bad("This item cannot have a parent.");
-      const liveUrl = typeof body.liveUrl === "string" && body.liveUrl.trim() ? body.liveUrl.trim() : null;
+      const liveUrl = body.liveUrl === undefined ? existing?.liveUrl || null : typeof body.liveUrl === "string" && body.liveUrl.trim() ? body.liveUrl.trim() : null;
       if ((body.liveUrl !== undefined && body.liveUrl !== null && typeof body.liveUrl !== "string") ||
         (liveUrl && (liveUrl.length > 8192 || !liveUrl.isWellFormed() || /[\u0000-\u001f\u007f]/.test(liveUrl)))) return bad("Enter a valid live link.");
       if (type === "screen" && liveUrl) {
@@ -237,8 +243,18 @@ async function POSTHandler(request: NextRequest) {
       const onsignPlayerId = body.onsignPlayerId === undefined ? existing?.onsignPlayerId || null : body.onsignPlayerId || null;
       if (onsignPlayerId !== null && (!validOnSignPlayerId(onsignPlayerId) || type !== "screen")) return bad("Choose a valid OnSign player for this screen.");
       if (onsignPlayerId && onsignPlayerId !== existing?.onsignPlayerId && onsignPlayerId !== verifiedPlayerId) return bad("The player link changed. Please try saving again.", 409);
-      const duplicateName = () => state.entities.some((item) => item.type === type && item.parentId === parentId && item.name.toLowerCase() === name.toLowerCase() && (body.action === "create" || item.id !== body.id));
-      if (!sharedLocationId && duplicateName()) return bad("An item with this name already exists here.");
+      const duplicateName = () => {
+        // Match shared location spacing without rewriting names or blocking unrelated edits to legacy duplicates.
+        if (type === "store" && existing?.parentId === parentId && existing.name === name) return false;
+        const nameKey = type === "store" ? locationNameKey : (value: string) => value.toLowerCase();
+        const key = nameKey(name);
+        return state.entities.some(item => item.type === type && item.parentId === parentId &&
+          item.id !== existing?.id && nameKey(item.name) === key);
+      };
+      const duplicateMessage = () => existing && type === "store" && parentId !== existing.parentId
+        ? "A location with this name already exists in the destination region. Move the screens to the existing location instead."
+        : "An item with this name already exists here.";
+      if (!hasSharedParent && duplicateName()) return bad(duplicateMessage());
       if (photoAction !== "keep" && body.photoExpectedKey !== (existing?.photoKey || null)) return bad("This screen photo changed. Reopen Edit screen and try again.", 409);
       const currentLocationPhotos = type === "store" && existing ? state.locationPhotos.filter(photo => photo.locationId === existing.id) : [];
       if (locationPhotos) {
@@ -247,12 +263,13 @@ async function POSTHandler(request: NextRequest) {
       }
       if (locationDetails !== undefined && (body.locationDetailsExpected ?? null) !== (existing ? state.locationDetails[existing.id]?.version ?? null : null)) return bad("This location's details changed. Reopen Edit location and try again.", 409);
       const photoKey = photoAction === "replace" ? preparedPhoto : photoAction === "remove" ? null : existing?.photoKey || null;
+      // Resolving a shared destination can create missing client geography. Any
+      // conflict after this point must roll back that creation as well.
+      if (typeof sharedLocationId === "string") parentId = await resolveSharedScreenLocation(db, sharedLocationId, now);
+      if (typeof sharedRegionId === "string") parentId = await resolveSharedLocationRegion(db, sharedRegionId, now);
+      if (hasSharedParent && duplicateName()) throw new RequestError(duplicateMessage(), 409);
       let savedId: string;
       if (body.action === "create") {
-        if (typeof sharedLocationId === "string") {
-          parentId = await resolveSharedScreenLocation(db, sharedLocationId, now);
-          if (duplicateName()) throw new RequestError("An item with this name already exists here.", 409);
-        }
         const id = crypto.randomUUID();
         await db.prepare("INSERT INTO entities (id, type, name, short_name, parent_id, live_url, onsign_player_id, photo_key, screen_type, is_demo, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)")
           .bind(id, type, name, shortName, parentId, liveUrl, onsignPlayerId, photoKey, screenType, now).run();
@@ -262,7 +279,9 @@ async function POSTHandler(request: NextRequest) {
         if (!existing || existing.type !== type) return bad("Item not found.", 404);
         await db.prepare("UPDATE entities SET name = ?, short_name = ?, parent_id = ?, live_url = ?, onsign_player_id = ?, photo_key = ?, screen_type = ?, is_demo = 0 WHERE id = ?")
           .bind(name, shortName, parentId, liveUrl, onsignPlayerId, photoKey, screenType, existing.id).run();
-        const newParent = parentId !== existing.parentId ? entity(parentId) : undefined;
+        const newParent = parentId !== existing.parentId && parentId
+          ? entity(parentId) ?? (await readInventoryEntities(db)).find(item => item.id === parentId)
+          : undefined;
         if (newParent) {
           await updateInventorySelection(selectionAfterPlaceMove(state.display.selection, existing, newParent, state.entities));
         }
@@ -270,8 +289,11 @@ async function POSTHandler(request: NextRequest) {
         audit = { action: "updated", type, id: existing.id, name };
         savedId = existing.id;
       }
-      if (locationDetails !== undefined) await db.prepare("INSERT INTO location_details (location_id, fields, version, updated_at) VALUES (?, ?::jsonb, ?, ?::timestamptz) ON CONFLICT (location_id) DO UPDATE SET fields = EXCLUDED.fields, version = EXCLUDED.version, updated_at = EXCLUDED.updated_at").bind(savedId, JSON.stringify(locationDetails), crypto.randomUUID(), now).run();
-      if (locationPhotos) {
+      const savedLocationDetails = existing ? state.locationDetails[existing.id] : undefined;
+      if (locationDetails !== undefined && (!savedLocationDetails || JSON.stringify(Object.entries(locationDetails).sort()) !== JSON.stringify(Object.entries(savedLocationDetails.fields).sort()))) {
+        await db.prepare("INSERT INTO location_details (location_id, fields, version, updated_at) VALUES (?, ?::jsonb, ?, ?::timestamptz) ON CONFLICT (location_id) DO UPDATE SET fields = EXCLUDED.fields, version = EXCLUDED.version, updated_at = EXCLUDED.updated_at").bind(savedId, JSON.stringify(locationDetails), crypto.randomUUID(), now).run();
+      }
+      if (locationPhotos && (locationPhotos.length !== currentLocationPhotos.length || locationPhotos.some((photo, index) => photo.id !== currentLocationPhotos[index]?.id || photo.label !== currentLocationPhotos[index]?.label))) {
         for (const photo of currentLocationPhotos) if (!locationPhotos.some(next => next.id === photo.id)) obsoleteLocationPhotos.push(photo.id);
         await db.prepare("DELETE FROM location_photos WHERE location_id = ?").bind(savedId).run();
         for (const [position, photo] of locationPhotos.entries()) {
@@ -303,6 +325,9 @@ async function POSTHandler(request: NextRequest) {
       const { items, ids, preview } = inventoryDeletion(state, screenDeletionRecords)(existing);
       if (body.expectedDeleteVersion !== preview.version) {
         return bad("This item or its contents changed. Close the confirmation, refresh inventory, and review the deletion again.", 409);
+      }
+      if (preview.descendants > 0 && existing.type !== "screen" && existing.type !== "group") {
+        return bad("Move the child locations and screens before deleting this country, region or location.", 409);
       }
       screenDeletionRecords = screenDeletionRecords.filter(record => {
         if (!ids.has(record.screenId)) return true;

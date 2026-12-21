@@ -373,6 +373,41 @@ try {
   check((pdf.toString("latin1").match(/\/Type\s*\/Page\b/g)||[]).length>=3,"PDF export paginates a long report");
   check(!pdf.includes(Buffer.from(tokenFor(ids.old)))&&!pdf.includes(Buffer.from("https://")),"PDF does not expose preview URLs or tokens");
   fs.writeFileSync(path.join(root,".server-runtime","preview-report-sample.pdf"),pdf);
+  // Imported inventory may have opaque, maximum-length geography IDs that do not follow the UUID format.
+  const importedCountryId = ` ${"c".repeat(254)} `;
+  const importedRegionId = "r".repeat(256);
+  const importedLocationId = ` ${"l".repeat(254)} `;
+  const importedScreenId = "imported-geography-report-fixture";
+  await addEntity(importedCountryId,"country","Imported report country");
+  await addEntity(importedRegionId,"region","Imported report region",importedCountryId);
+  await addEntity(importedLocationId,"store","Imported report location",importedRegionId);
+  await addEntity(importedScreenId,"screen","Imported report screen",importedLocationId,liveUrl(importedScreenId));
+  await pool.query("INSERT INTO preview_incident (id,screen_id,source_fingerprint,started_at,last_checked_at) VALUES ($1,$2,$3,$4,$5)",[
+    "incident-imported-geography-report",importedScreenId,reportLib.previewSourceFingerprint(tokenFor(importedScreenId)),new Date(now-60*60000),new Date(now-60000)]);
+  try {
+    const importedFilters = { countryId:importedCountryId, regionId:importedRegionId, locationId:importedLocationId };
+    const importedQuery = new URLSearchParams(importedFilters).toString();
+    const importedParsed = reportLib.parsePreviewReportQuery(new URLSearchParams(importedQuery));
+    check(Object.entries(importedFilters).every(([key,value])=>importedParsed[key]===value),"report query preserves maximum-length and whitespace-bearing imported geography IDs");
+    for (const [key,value] of Object.entries(importedFilters)) {
+      const importedResponse = await request(`/api/reports/preview?${new URLSearchParams({[key]:value})}`,undefined,admin.cookie);
+      const importedReport = await importedResponse.json();
+      check(importedResponse.status===200&&importedReport.total===1&&importedReport.entries[0]?.screenId===importedScreenId,`preview report filters by exact imported ${key}`);
+    }
+    const importedPdf=await request(`/api/reports/preview/pdf?${importedQuery}`,undefined,admin.cookie);
+    check(importedPdf.status===200&&importedPdf.headers.get("content-type")==="application/pdf"&&Buffer.from(await importedPdf.arrayBuffer()).subarray(0,5).toString()==="%PDF-","preview PDF supports maximum-length and whitespace-bearing imported geography IDs");
+    const importedInventoryQuery=new URLSearchParams({countryId:importedCountryId,regionId:importedRegionId,storeId:importedLocationId});
+    const importedInventory=await request(`/api/reports/screens/pdf?${importedInventoryQuery}`,undefined,admin.cookie);
+    check(importedInventory.status===200&&importedInventory.headers.get("content-type")==="application/pdf"&&Buffer.from(await importedInventory.arrayBuffer()).subarray(0,5).toString()==="%PDF-","inventory PDF supports maximum-length and whitespace-bearing imported geography IDs");
+  } finally { await pool.query("DELETE FROM entities WHERE id=ANY($1::text[])",[[importedCountryId,importedRegionId,importedLocationId,importedScreenId]]); }
+  for (const [route,keys] of [
+    ["/api/reports/preview",["countryId","regionId","locationId"]],
+    ["/api/reports/preview/pdf",["countryId","regionId","locationId"]],
+    ["/api/reports/screens/pdf",["countryId","regionId","storeId"]],
+  ]) {
+    for (const key of keys) check((await request(`${route}?${key}=${"x".repeat(257)}`,undefined,admin.cookie)).status===400,`oversized ${key} query rejected by ${route}`);
+  }
+  for (const key of ["search","countryId","regionId","storeId"]) check((await request(`/api/reports/screens/pdf?${key}=a%00b`,undefined,admin.cookie)).status===400,`malformed ${key} query rejected by inventory PDF`);
   for(const table of ["preview_screen_state","preview_incident","screen_hardware_sections","screen_notes","screen_ppm_inspections","location_photos","screen_remote_access"]) {
     await pool.query(`ALTER TABLE ${table} RENAME TO ${table}_health_fixture`);
     try {check((await request("/api/health")).status===503,`health check detects missing ${table} migration`);}

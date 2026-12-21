@@ -4,18 +4,25 @@ import vm from "node:vm";
 import { transform } from "esbuild";
 
 const entities = [
-  { id: "country", type: "country", name: "Country" },
-  { id: "region", type: "region", name: "Region", parentId: "country" },
-  { id: "store", type: "store", name: "Store", parentId: "region" },
+  { id: "country", type: "country", name: "Country", deletePreview: { version: "country-delete", descendants: 5 } },
+  { id: "region", type: "region", name: "Region", parentId: "country", deletePreview: { version: "region-delete", descendants: 3 } },
+  { id: "store", type: "store", name: "Store", parentId: "region", deletePreview: { version: "store-delete", descendants: 2 } },
   { id: "screen", type: "screen", name: "Screen", parentId: "store", liveUrl: "https://example.test/screen", hasSavedPlaybackResolution: false, onsignPlayerId: "fixture-player" },
   { id: "ready-screen", type: "screen", name: "Ready Screen", parentId: "store", hasSavedPlaybackResolution: true },
+  { id: "empty-store", type: "store", name: "Empty Store", parentId: "region", deletePreview: { version: "empty-delete", descendants: 0 } },
 ];
-const inventory = { entities, display: { selection: {} }, locationDetails: {}, locationPhotos: [], members: [] };
+const inventory = { entities, display: { selection: {} }, locationDetails: { store: { fields: { address: "Existing address" }, version: "details-version" } }, locationPhotos: [{ id: "existing-photo", locationId: "store", position: 0, label: "Entrance" }], members: [] };
+const sharedPlaces = [
+  { id: "shared-country", type: "country", name: "Shared country", parentId: null },
+  { id: "shared-region", type: "region", name: "Shared region", parentId: "shared-country" },
+  { id: "shared-store", type: "store", name: "Shared store", parentId: "shared-region" },
+];
 
 const posts = [];
 let respond;
 function clientFetch(path, options) {
   if (path === "/api/state?activity=none" || path === "/api/state?activity=none&includePlaybackResolution=1") return Promise.resolve(Response.json(inventory));
+  if (path === "/api/geography") return Promise.resolve(Response.json({ places: sharedPlaces }));
   assert.ok(path === "/api/state" || path === "/api/state?includePlaybackResolution=1");
   assert.equal(options.method, "POST");
   posts.push(JSON.parse(options.body));
@@ -146,7 +153,7 @@ for (const [tab, path] of [["hardware", "screen-hardware-inventory"], ["ppm", "s
   onLeaveGuard(null);
 }
 
-for (const [section, name, fieldCount] of [["screens", "Screen", 3], ["countries", "Country", 2], ["regions", "Region", 2], ["locations", "Store", 2]]) {
+for (const [section, name, fieldCount] of [["screens", "Screen", 4], ["countries", "Country", 2], ["regions", "Region", 2], ["locations", "Store", 3]]) {
   const render = await mount("admin-dashboard", { section });
   render();
   await settle();
@@ -171,6 +178,53 @@ for (const [section, name, fieldCount] of [["screens", "Screen", 3], ["countries
   assert.equal(fields()[0].props.value, `Edited ${name}`);
   assert.ok(fields().every(node => !node.props.disabled));
 }
+
+for (const [section, name, sharedKey, target] of [["screens", "Screen", "sharedLocationId", "shared-store"], ["locations", "Store", "sharedRegionId", "shared-region"]]) {
+  const render = await mount("admin-dashboard", { section });
+  render(); await settle();
+  render().find(node => node.props["aria-label"] === `Edit ${name}`).props.onClick();
+  render(); await settle();
+  const form = () => component(render(), "form");
+  const formNodes = () => nodes(form().children);
+  const source = formNodes().find(node => node.type === "select" && node.props.value === "client");
+  assert.ok(source, "An existing item opens with its existing client destination");
+  source.props.onChange({ target: { value: "shared" } });
+  const picker = label => formNodes().find(node => node.type === "@/components/location-picker" && node.props.label === label).props;
+  assert.ok(formNodes().find(node => node.type === "button" && node.props.type === "submit").props.disabled, "Switching destinations requires a fresh selection");
+  picker("Country").onChange("shared-country");
+  picker("Region").onChange("shared-region");
+  if (section === "screens") picker("Location").onChange("shared-store");
+  const save = form().onSubmit({ preventDefault() {} });
+  const body = posts.at(-1);
+  assert.equal(body.action, "update");
+  assert.equal(body.id, section === "screens" ? "screen" : "store");
+  assert.equal(body[sharedKey], target);
+  assert.equal("parentId" in body, false, "A shared destination is never sent as a client inventory ID");
+  if (section === "screens") assert.equal(body.onsignPlayerId, "fixture-player", "Relocating a screen keeps its connection");
+  else {
+    assert.equal("locationDetails" in body, false, "Moving a location does not rewrite unchanged details");
+    assert.equal("locationPhotos" in body, false, "Moving a location does not rewrite unchanged reference photos");
+  }
+  respond(Response.json(inventory)); await save;
+}
+
+for (const [section, name] of [["countries", "Country"], ["regions", "Region"], ["locations", "Store"]]) {
+  const render = await mount("admin-dashboard", { section });
+  render(); await settle();
+  render().find(node => node.props["aria-label"] === `Delete ${name}`).props.onClick();
+  const dialog = render().find(node => node.type === "AlertDialog" && node.props.open);
+  const contents = nodes(dialog.props.children);
+  assert.equal(contents.find(node => node.type === "AlertDialogTitle").props.children, `Cannot delete ${name}`);
+  assert.ok(!contents.some(node => node.type === "AlertDialogAction"), "Non-empty geography has no destructive confirmation action");
+}
+const emptyLocation = await mount("admin-dashboard", { section: "locations" });
+emptyLocation(); await settle();
+emptyLocation().find(node => node.props["aria-label"] === "Delete Empty Store").props.onClick();
+const emptyDialog = emptyLocation().find(node => node.type === "AlertDialog" && node.props.open);
+const deleteEmpty = nodes(emptyDialog.props.children).find(node => node.type === "AlertDialogAction");
+const deletion = deleteEmpty.props.onClick({ preventDefault() {} });
+assert.deepEqual(posts.at(-1), { action: "delete", id: "empty-store", expectedDeleteVersion: "empty-delete" });
+respond(Response.json(inventory)); await deletion;
 
 const listUrl = "http://localhost/admin/screens";
 const scrolls = [];

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -8,6 +9,21 @@ import vm from "node:vm";
 import { build } from "esbuild";
 import pg from "pg";
 import { postgresConnectionOptions } from "../scripts/postgres-connection-options.mjs";
+
+const migrationEnv = { ...process.env, PGHOST: "127.0.0.1", PGPORT: "1", PGCONNECT_TIMEOUT: "1" };
+delete migrationEnv.DATABASE_URL;
+const migrationScript = path.resolve("scripts/migrate-postgres.mjs");
+for (const env of [migrationEnv, { ...migrationEnv, DATABASE_URL: "   " }]) {
+  const result = spawnSync(process.execPath, [migrationScript], { env, encoding: "utf8", timeout: 5000 });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Configure DATABASE_URL before applying PostgreSQL migrations/);
+}
+const migrationImport = spawnSync(process.execPath, ["--input-type=module", "-e", 'await import("./scripts/migrate-postgres.mjs")'], {
+  env: migrationEnv, encoding: "utf8", timeout: 5000,
+});
+assert.ifError(migrationImport.error);
+assert.equal(migrationImport.status, 0, migrationImport.stderr);
 
 const url = new URL("postgresql://fixture:encoded%40password@127.0.0.1:5432/disposable");
 const insecureUrl = new URL(url);

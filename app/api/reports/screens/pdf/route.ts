@@ -7,7 +7,7 @@ import { renderScreenInventoryPdf } from "@/lib/screen-inventory-pdf";
 import { readInventoryEntities } from "@/lib/screen-inventory-server";
 import { onSignApi } from "@/lib/onsign-runtime";
 import { matchesOnSignScreen, needsOnSignScreenSnapshot, validOnSignScreenFilters, type OnSignScreenFilters } from "@/lib/onsign-screen-filters";
-import { requestFailure } from "@/lib/request";
+import { requestFailure, validDatabaseText, validInventoryReference } from "@/lib/request";
 
 export const runtime = "nodejs";
 async function GETHandler(request: NextRequest) {
@@ -24,7 +24,7 @@ async function GETHandler(request: NextRequest) {
     const onSignFilters: OnSignScreenFilters = { connectivity: params.get("connectivity") || "", ssid: params.get("ssid") || "", os: params.get("os") || "" };
     Object.assign(filters, onSignFilters);
     if (!validOnSignScreenFilters(onSignFilters)) return NextResponse.json({ error: "Invalid OnSign filters." }, { status: 400, headers });
-    if (filters.search.length > 200 || [filters.countryId, filters.regionId, filters.storeId].some(value => value.length > 200)) return NextResponse.json({ error: "Invalid report filters." }, { status: 400, headers });
+    if (filters.search.length > 200 || !validDatabaseText(filters.search) || [filters.countryId, filters.regionId, filters.storeId].some(value => value !== "" && !validInventoryReference(value))) return NextResponse.json({ error: "Invalid report filters." }, { status: 400, headers });
     const entities = await readInventoryEntities(database(), filters.needsPlaybackResolution);
     let rows = screenInventoryRows(entities, filters);
     if (Object.values(onSignFilters).some(Boolean)) {

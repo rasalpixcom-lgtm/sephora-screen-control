@@ -154,10 +154,12 @@ try {
   check((await setDisplay({ groupId: "group-0", screenIds: [] })).ok && shown(await (await request("/api/monitor-state")).json()).length === 80, "a legacy empty array still means the entire group");
 
   check((await setDisplay({ countryId: "uae", regionId: "dubai", storeId: "deleted-store", screenIds: ["deleted-store-screen"] })).ok, "a location can display a specific screen");
+  check((await deleteInventory("deleted-store")).status === 409 && shown(await (await request("/api/monitor-state")).json()).join() === "deleted-store-screen", "deleting a populated location is blocked and preserves the monitor selection");
+  assert.ok((await deleteInventory("deleted-store-screen")).ok);
   const locationDeletion = await deleteInventory("deleted-store");
   const afterLocationDeletion = (await locationDeletion.json()).display.selection;
   check(locationDeletion.ok && afterLocationDeletion.storeId === undefined && afterLocationDeletion.regionId === "dubai" && afterLocationDeletion.screenIds === null, "a location deletion clears the missing scope and does not expand to the region");
-  check(shown(await (await request("/api/monitor-state")).json()).length === 0, "the monitor displays no screens after a scoped cascade");
+  check(shown(await (await request("/api/monitor-state")).json()).length === 0, "the monitor displays no screens after explicit screen deletion and empty location cleanup");
   check((await setDisplay({ screenIds: ["deleted-unscoped-screen"] })).ok, "an individual screen can be selected without a group or location");
   check((await deleteInventory("deleted-unscoped-screen")).ok && shown(await (await request("/api/monitor-state")).json()).length === 0, "deleting an unscoped screen does not expand to the entire inventory");
 
@@ -181,6 +183,8 @@ try {
   check((await deleteInventory("deleted-group-with-selection")).ok && shown(await (await request("/api/monitor-state")).json()).length === 0, "deleting the active group clears even surviving explicit screen selections");
 
   check((await setDisplay({ countryId: "uae", regionId: "dubai", storeId: "deleted-entire-store" })).ok && shown(await (await request("/api/monitor-state")).json()).join() === "deleted-entire-store-screen", "the wall shows the entire temporary location before deletion");
+  check((await deleteInventory("deleted-entire-store")).status === 409 && shown(await (await request("/api/monitor-state")).json()).join() === "deleted-entire-store-screen", "the whole-location view is preserved when populated location deletion is blocked");
+  assert.ok((await deleteInventory("deleted-entire-store-screen")).ok);
   const wholeLocationDeletion = await deleteInventory("deleted-entire-store");
   check(wholeLocationDeletion.ok, "the active whole location is deleted");
   const afterWholeLocationDeletion = (await wholeLocationDeletion.json()).display.selection;

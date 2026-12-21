@@ -40,6 +40,10 @@ async function GETHandler() {
     }
     await db.prepare("SELECT id, type, name, parent_id, archived_at FROM shared_geography_places LIMIT 0").all();
     await db.prepare("SELECT client_id, entity_id, place_id FROM client_geography_links LIMIT 0").all();
+    if (!await db.prepare(`SELECT name FROM server_migrations WHERE name='0068_shared_geography_usage.sql'
+      AND has_function_privilege(to_regprocedure('public.pixcom_shared_geography_usage(text,text)'), 'EXECUTE')`).first()) {
+      throw new HealthCheckFailure("Shared geography usage migration or runtime grant is missing");
+    }
     check = "content request migrations and tables";
     const contentMigrationNames = [
       "0044_client_uploader_role.sql", "0045_content_media.sql", "0046_content_requests.sql",

@@ -131,15 +131,18 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
 
   const [editor, setEditor] = useState<{ type: EntityType; item?: Entity } | null>(null);
   const addingScreen = editor?.type === "screen" && !editor.item;
+  const editingLocation = editor?.type === "store" && !!editor.item;
+  const sharedDestinationType = editor?.type === "screen" ? "store" : editingLocation ? "region" : null;
   const [sharedPlaces, setSharedPlaces] = useState<SharedGeographyPlace[] | null>(null);
   const [sharedPlacesUnavailable, setSharedPlacesUnavailable] = useState(false);
   const [locationSource, setLocationSource] = useState<"shared" | "client">("shared");
-  const hasSharedLocations = sharedPlaces?.some(place => place.type === "store");
-  const usingSharedLocations = addingScreen && locationSource === "shared" && hasSharedLocations;
-  const loadingSharedLocations = addingScreen && locationSource === "shared" && sharedPlaces === null;
+  const hasSharedDestinations = sharedPlaces?.some(place => place.type === sharedDestinationType);
+  const usingSharedLocations = !!sharedDestinationType && locationSource === "shared" && !!hasSharedDestinations;
+  const loadingSharedLocations = !!sharedDestinationType && locationSource === "shared" && sharedPlaces === null;
 
   const [photoDraft, setPhotoDraft] = useState<PhotoDraft>({ file: null, remove: false });
   const [locationDetailDraft, setLocationDetailDraft] = useState<LocationDetailFields>({});
+  const [locationDetailInitial, setLocationDetailInitial] = useState<LocationDetailFields>({});
   const [locationDetailVersion, setLocationDetailVersion] = useState<string | null>(null);
   const [viewLocation, setViewLocation] = useState<Entity | null>(null);
   const [locationPhotoDraft, setLocationPhotoDraft] = useState<LocationPhotoDraft[]>([]);
@@ -193,7 +196,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   useEffect(() => { if (!busy && error) duplicateNameInput.current?.focus(); }, [busy, error]);
 
   useEffect(() => {
-    if (!addingScreen) return;
+    if (!sharedDestinationType) return;
     const controller = new AbortController();
     void (async () => {
       try {
@@ -209,7 +212,7 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
       }
     })();
     return () => controller.abort();
-  }, [addingScreen]);
+  }, [sharedDestinationType]);
 
 
 
@@ -250,22 +253,24 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   function openEditor(type: EntityType, item?: Entity) {
 
     setError("");
-    if (type === "screen" && !item) {
-      setLocationSource("shared");
+    if (type === "screen" || (type === "store" && item)) {
+      setLocationSource(item ? "client" : "shared");
       setSharedPlaces(null);
       setSharedPlacesUnavailable(false);
     }
 
     setPhotoDraft({ file: null, remove: false });
     const savedLocationPhotos = item?.type === "store" ? state.locationPhotos.filter(photo => photo.locationId === item.id) : [];
-    setLocationDetailDraft(item ? state.locationDetails[item.id]?.fields || {} : {});
+    const savedLocationDetails = item ? state.locationDetails[item.id]?.fields || {} : {};
+    setLocationDetailDraft(savedLocationDetails);
+    setLocationDetailInitial(savedLocationDetails);
     setLocationDetailVersion(item ? state.locationDetails[item.id]?.version || null : null);
     setLocationPhotoInitial(savedLocationPhotos);
     setLocationPhotoDraft(savedLocationPhotos.map(({ id, label }) => ({ id, label })));
     setDraft({ name: item?.name || "", shortName: item?.shortName || "", parentId: item?.parentId || "", liveUrl: item?.liveUrl || "", onsignPlayerId: item?.onsignPlayerId || "", screenType: item?.screenType || "" });
 
     const store = entities.find(entity => entity.id === item?.parentId && entity.type === "store");
-    const region = entities.find(entity => entity.id === store?.parentId && entity.type === "region");
+    const region = entities.find(entity => entity.id === (type === "store" ? item?.parentId : store?.parentId) && entity.type === "region");
     setScreenPath({countryId: region?.parentId || "", regionId: region?.id || ""});
     setEditor({ type, item });
 
@@ -275,19 +280,25 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
 
     event.preventDefault();
 
-    if (!editor || busy) return;
+    if (!editor || busy || loadingSharedLocations) return;
     if (editor.type === "screen" && !screenLocationOptions("store", screenPath.regionId).some(place => place.id === draft.parentId)) {
       setError("Choose a country, region, and location for this screen."); return;
     }
+    if (editingLocation && usingSharedLocations && (!screenPath.countryId || !screenLocationOptions("region", screenPath.countryId).some(place => place.id === draft.parentId))) {
+      setError("Choose a country and region for this location."); return;
+    }
 
     const { screenType, ...details } = draft;
+    const saveLocationDetails = editor.type === "store" && (!editor.item || JSON.stringify(locationDetailDraft) !== JSON.stringify(locationDetailInitial));
+    const saveLocationPhotos = editor.type === "store" && (!editor.item || locationPhotoDraft.length !== locationPhotoInitial.length || locationPhotoDraft.some((photo, index) => photo.file || photo.id !== locationPhotoInitial[index]?.id || photo.label !== locationPhotoInitial[index]?.label));
     if (await mutate({ action: editor.item ? "update" : "create", type: editor.type, id: editor.item?.id, ...details,
-      ...(usingSharedLocations ? { parentId: undefined, sharedLocationId: draft.parentId } : {}),
+      ...(usingSharedLocations ? { parentId: undefined, ...(editingLocation ? { sharedRegionId: draft.parentId } : { sharedLocationId: draft.parentId }) } : {}),
       ...(editor.item ? { expectedVersion: editor.item.editVersion } : {}),
       ...(editor.type === "screen" ? { screenType: screenType || null } : {}),
       ...(editor.type === "screen" && (photoDraft.file || photoDraft.remove) ? { photoAction: photoDraft.file ? "replace" : "remove", photoExpectedKey: editor.item?.photoKey || null } : {}),
-      ...(editor.type === "store" ? { locationDetails: locationDetailDraft, locationDetailsExpected: locationDetailVersion, locationPhotos: locationPhotoDraft.map((item, index) => item.id ? { id: item.id, label: item.label } : { uploadIndex: index, label: item.label }), locationPhotoExpected: locationPhotoInitial.map(({ id, label }) => ({ id, label })) } : {}),
-    }, editor.type === "screen" ? photoDraft : undefined, editor.type === "store" ? locationPhotoDraft : undefined)) closeEditor();
+      ...(saveLocationDetails ? { locationDetails: locationDetailDraft, locationDetailsExpected: locationDetailVersion } : {}),
+      ...(saveLocationPhotos ? { locationPhotos: locationPhotoDraft.map((item, index) => item.id ? { id: item.id, label: item.label } : { uploadIndex: index, label: item.label }), locationPhotoExpected: locationPhotoInitial.map(({ id, label }) => ({ id, label })) } : {}),
+    }, editor.type === "screen" ? photoDraft : undefined, saveLocationPhotos ? locationPhotoDraft : undefined)) closeEditor();
 
   }
 
@@ -367,6 +378,22 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
   }
 
   const dialogError = error ? <div className="adm-error" role="alert">{error}</div> : null;
+  const deletionBlocked = !!deleteTarget && deleteTarget.descendants > 0 && deleteTarget.type !== "screen" && deleteTarget.type !== "group";
+
+  const sharedSourcePicker = sharedDestinationType && <>
+    {(sharedPlaces === null || hasSharedDestinations) && <label>{editingLocation ? "Region source" : "Location source"}
+      <select value={locationSource} disabled={busy} onChange={event => {
+        setLocationSource(event.target.value === "shared" ? "shared" : "client");
+        setScreenPath({ countryId: "", regionId: "" });
+        setDraft(current => ({ ...current, parentId: "" }));
+        setError("");
+      }}>
+        <option value="shared">{editingLocation ? "Shared regions" : "Shared locations"}</option>
+        <option value="client">{editingLocation ? "Existing client regions" : "Existing client locations"}</option>
+      </select>
+    </label>}
+    {sharedPlacesUnavailable && <p className="adm-picker-hint" role="status">Shared locations are unavailable. {byType(sharedDestinationType).length ? "Choose an existing client destination." : "Reopen the editor to try again."}</p>}
+  </>;
 
 
 
@@ -533,22 +560,11 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
                 <h3>Screen & location</h3>
                 <label>Name<input autoFocus required maxLength={80} value={draft.name} disabled={busy} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
                 <label>Screen type<select value={draft.screenType} disabled={busy} onChange={event => setDraft({ ...draft, screenType: event.target.value })}><option value="">Not specified</option>{screenTypes.map(type => <option key={type} value={type}>{type}</option>)}</select></label>
-      {addingScreen && (sharedPlaces === null || hasSharedLocations) && <label>Location source
-        <select value={locationSource} disabled={busy} onChange={event => {
-          setLocationSource(event.target.value === "shared" ? "shared" : "client");
-          setScreenPath({ countryId: "", regionId: "" });
-          setDraft(current => ({ ...current, parentId: "" }));
-          setError("");
-        }}>
-          <option value="shared">Shared locations</option>
-          <option value="client">Existing client locations</option>
-        </select>
-      </label>}
-      {addingScreen && sharedPlacesUnavailable && <p className="adm-picker-hint" role="status">Shared locations are unavailable. {byType("store").length ? "You can choose an existing client location." : "Reopen Add Screen to try again."}</p>}
+      {sharedSourcePicker}
       <LocationPicker label="Country" value={screenPath.countryId} placeholder={loadingSharedLocations ? "Loading shared locations…" : "Select country"} disabled={busy || loadingSharedLocations} options={screenLocationOptions("country")} onChange={countryId=>{setScreenPath({countryId,regionId:""});setDraft({...draft,parentId:""});}}/>
       <LocationPicker label="Region" value={screenPath.regionId} placeholder="Select region" disabled={busy || !screenPath.countryId} options={screenLocationOptions("region",screenPath.countryId)} onChange={regionId=>{setScreenPath({...screenPath,regionId});setDraft({...draft,parentId:""});}}/>
       <LocationPicker label="Location" value={draft.parentId} placeholder="Select location" disabled={busy || !screenPath.regionId} options={screenLocationOptions("store",screenPath.regionId)} onChange={parentId=>setDraft({...draft,parentId})}/>
-      {addingScreen && !sharedPlacesUnavailable && !usingSharedLocations && !loadingSharedLocations && !byType("store").length && <p className="adm-picker-hint">{hasSharedLocations ? "Choose Shared locations to select a place." : "Ask an All clients Admin to add the place in Shared Locations."}</p>}
+      {addingScreen && !sharedPlacesUnavailable && !usingSharedLocations && !loadingSharedLocations && !byType("store").length && <p className="adm-picker-hint">{hasSharedDestinations ? "Choose Shared locations to select a place." : "Ask an All clients Admin to add the place in Shared Locations."}</p>}
 
               </section>
               <section className="adm-screen-editor-column" aria-label="OnSign connection">
@@ -561,13 +577,17 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
           </div> : <div className={editor?.type === "store" ? "adm-location-editor-fields" : "adm-standard-editor-fields"}>
             <label>Name<input autoFocus required maxLength={80} value={draft.name} disabled={busy} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
             {editor?.type === "country" && <label>Abbreviation (optional)<input maxLength={12} value={draft.shortName} disabled={busy} onChange={(event) => setDraft({ ...draft, shortName: event.target.value })} placeholder="e.g. UAE, KSA"/></label>}
-            {editor && ["region","store"].includes(editor.type) && <label>{editor.type === "region" ? "Country" : editor.type === "store" ? "Region" : "Location"}<select required value={draft.parentId} disabled={busy} onChange={(event) => setDraft({ ...draft, parentId: event.target.value })}><option value="">Select {editor.type === "region" ? "country" : editor.type === "store" ? "region" : "location"}</option>{byType(editor.type === "region" ? "country" : editor.type === "store" ? "region" : "store").map((item) => <option key={item.id} value={item.id}>{item.name}{item.parentId ? ` · ${parentNames(item, entities)}` : ""}</option>)}</select></label>}
+            {editingLocation && sharedSourcePicker}
+            {editingLocation && (usingSharedLocations || loadingSharedLocations) ? <>
+              <LocationPicker label="Country" value={screenPath.countryId} placeholder={loadingSharedLocations ? "Loading shared regions…" : "Select country"} disabled={busy || loadingSharedLocations} options={screenLocationOptions("country")} onChange={countryId => { setScreenPath({ countryId, regionId: "" }); setDraft(current => ({ ...current, parentId: "" })); }}/>
+              <LocationPicker label="Region" value={draft.parentId} placeholder="Select region" disabled={busy || !screenPath.countryId || loadingSharedLocations} options={screenLocationOptions("region", screenPath.countryId)} onChange={parentId => setDraft(current => ({ ...current, parentId }))}/>
+            </> : editor && ["region","store"].includes(editor.type) && <label>{editor.type === "region" ? "Country" : "Region"}<select required value={draft.parentId} disabled={busy} onChange={(event) => setDraft({ ...draft, parentId: event.target.value })}><option value="">Select {editor.type === "region" ? "country" : "region"}</option>{byType(editor.type === "region" ? "country" : "region").map((item) => <option key={item.id} value={item.id}>{item.name}{item.parentId ? ` · ${parentNames(item, entities)}` : ""}</option>)}</select></label>}
             {editor?.type === "store" && <LocationDetailsInput value={locationDetailDraft} onChange={setLocationDetailDraft} disabled={busy}/>}
             {editor?.type === "store" && <LocationPhotosInput locationId={editor.item?.id} value={locationPhotoDraft} onChange={setLocationPhotoDraft} disabled={busy}/>}
           </div>}
           <div className="adm-form-actions">
             <button type="button" className="adm-secondary-btn" disabled={busy} onClick={() => closeEditor()}>Cancel</button>
-            <button type="submit" className="adm-primary-btn" disabled={busy || (editor?.type === "screen" && !draft.parentId)}>{busy ? "Saving..." : `Save ${editor ? typeNames[editor.type].toLowerCase() : ""}`}</button>
+            <button type="submit" className="adm-primary-btn" disabled={busy || loadingSharedLocations || ((editor?.type === "screen" || editingLocation) && !draft.parentId)}>{busy ? "Saving..." : `Save ${editor ? typeNames[editor.type].toLowerCase() : ""}`}</button>
           </div>
         </form>
       </DialogContent>
@@ -606,19 +626,19 @@ export default function AdminDashboard({ section, accountEmail, accountId, scree
     <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && !busy && setDeleteTarget(null)}>
       <AlertDialogContent className="adm-dialog">
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete {deleteTarget?.name}?</AlertDialogTitle>
+          <AlertDialogTitle>{deletionBlocked ? `Cannot delete ${deleteTarget?.name}` : `Delete ${deleteTarget?.name}?`}</AlertDialogTitle>
           <AlertDialogDescription>
-            {deleteTarget?.type === "group" ? "This removes the group. Its screens remain in your network." : deleteTarget?.type === "screen" ? "This removes the screen and its group assignments." : deleteTarget?.type === "region" ? "This also removes all locations and screens in this region. Its country remains in your network." : deleteTarget?.type === "store" ? "This also removes all screens in this location. Its region and country remain in your network." : "This also removes all regions, locations, and screens in this country."}
-            {deleteTarget && deleteTarget.descendants > 0 && ` ${deleteTarget.descendants} additional inventory ${deleteTarget.descendants === 1 ? "item" : "items"} will be deleted.`} This cannot be undone.
+            {deletionBlocked ? <>This {deleteTarget?.type === "store" ? "location" : deleteTarget?.type} still contains {deleteTarget?.descendants} inventory {deleteTarget?.descendants === 1 ? "item" : "items"}. Move its contents to the correct destination before deleting it.</>
+              : <>{deleteTarget?.type === "group" ? "This removes the group. Its screens remain in your network." : deleteTarget?.type === "screen" ? "This removes the screen and its group assignments." : deleteTarget?.type === "store" ? "This removes the empty location and its location details and reference photos." : `This removes the empty ${deleteTarget?.type}.`} This cannot be undone.</>}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {dialogError}
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={busy} onClick={async (event) => {
+          <AlertDialogCancel disabled={busy}>{deletionBlocked ? "Close" : "Cancel"}</AlertDialogCancel>
+          {!deletionBlocked && <AlertDialogAction disabled={busy} onClick={async (event) => {
             event.preventDefault();
-            if (deleteTarget && !busy && await mutate({ action: "delete", id: deleteTarget.id, expectedDeleteVersion: deleteTarget.version })) setDeleteTarget(null);
-          }}>{busy ? "Deleting..." : "Delete"}</AlertDialogAction>
+            if (deleteTarget && !busy && !deletionBlocked && await mutate({ action: "delete", id: deleteTarget.id, expectedDeleteVersion: deleteTarget.version })) setDeleteTarget(null);
+          }}>{busy ? "Deleting..." : "Delete"}</AlertDialogAction>}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

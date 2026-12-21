@@ -187,9 +187,161 @@ try{
  const storedNote = await (await get(`/api/screen-notes?screenId=${screenId}`)).json();
  check(storedNote.note.text === updatedNote, "stale deletion preserves the edited screen note");
 
- check((await deleteCountry(await inventory())).ok,"fresh parent deletion confirmation succeeds");
+ // Relocation must keep the actual private files, database records, groups and
+ // historical CMS snapshots. The catalog destinations are initially unlinked.
+ await pool.query("UPDATE entities SET live_url='https://example.test/relocation',onsign_player_id='fixture-player' WHERE id=$1 AND client_id='sephora'",[screenId]);
+ await pool.query("INSERT INTO screen_hardware_sections(client_id,screen_id,section,fields,version,updated_at) VALUES ('sephora',$1,'ledDisplay',$2,$3,now())",[screenId,{playback_resolution:"1920 x 1080"},crypto.randomUUID()]);
+ await pool.query("INSERT INTO screen_remote_access(client_id,screen_id,teamviewer_id,anydesk_id,version,updated_at) VALUES ('sephora',$1,'123456','fixture-desk',$2,now())",[screenId,crypto.randomUUID()]);
+ await pool.query("INSERT INTO location_details(client_id,location_id,fields,version,updated_at) VALUES ('sephora','sephora-store',$1,$2,now())",[{address:"Original address"},crypto.randomUUID()]);
+ await pool.query("INSERT INTO entities(client_id,id,type,name,is_demo,created_at) VALUES ('sephora','relocation-group','group','Relocation fixture group',0,now())");
+ await pool.query("INSERT INTO group_members(client_id,group_id,screen_id) VALUES ('sephora','relocation-group',$1)",[screenId]);
+ const cmsId=crypto.randomUUID(),cmsVersion=crypto.randomUUID(),cmsReportId=crypto.randomUUID();
+ const cmsPayload={contentName:"Relocation history fixture",campaignName:"Original campaign",category:"LED",receivedAt:"2026-12-08T09:00:00Z",playbackStart:"2026-12-10",playbackEnd:"2026-12-15",resizedBy:"Fixture preparer",screens:[{screenId,screenName:"sephora screen",locationName:"sephora store",network:"Offline",scheduling:"Scheduled",playback:"Not verified"}]};
+ await pool.query("INSERT INTO cms_updates(client_id,id,version,payload,updated_by) VALUES ('sephora',$1,$2,$3,'fixture@example.test')",[cmsId,cmsVersion,cmsPayload]);
+ await pool.query("INSERT INTO cms_reports(client_id,id,update_id,revision,source_version,pdf,created_by) VALUES ('sephora',$1,$2,1,$3,$4,'fixture@example.test')",[cmsReportId,cmsId,cmsVersion,Buffer.from("%PDF-1.7\nHistorical relocation fixture\n%%EOF")]);
+ async function relocationSnapshot() {
+  const saved={};
+  for(const id of [screenId,"sephora-store"]){
+   saved[id]=(await pool.query("SELECT to_jsonb(t)-'parent_id' AS row FROM entities t WHERE client_id='sephora' AND id=$1",[id])).rows;
+  }
+  for(const table of ["screen_reference_photos","screen_hardware_sections","screen_ppm_inspections","screen_notes","screen_remote_access","group_members"]){
+   saved[table]=(await pool.query(`SELECT to_jsonb(t)::text AS row FROM ${table} t WHERE client_id='sephora' AND screen_id=$1 ORDER BY row`,[screenId])).rows;
+  }
+  for(const table of ["location_details","location_photos"]){
+   saved[table]=(await pool.query(`SELECT to_jsonb(t)::text AS row FROM ${table} t WHERE client_id='sephora' AND location_id='sephora-store' ORDER BY row`)).rows;
+  }
+  saved.cms=(await pool.query("SELECT to_jsonb(t) AS row FROM cms_updates t WHERE client_id='sephora' AND id=$1",[cmsId])).rows;
+  saved.report=(await pool.query("SELECT to_jsonb(t) AS row FROM cms_reports t WHERE client_id='sephora' AND id=$1",[cmsReportId])).rows;
+  return saved;
+ }
+ const savedRelocation=await relocationSnapshot(), savedRelocationFiles=await diskSnapshot();
+ async function sharedPlace(type,name,parentId=null){
+  const response=await json("/api/geography",{action:"create",type,name,parentId});
+  const result=await response.json();assert.equal(response.status,201,result.error);return result.place;
+ }
+ async function editInventory(id,changes,session=cookie){
+  const {entities}=await inventory();const item=entities.find(entity=>entity.id===id);assert.ok(item);
+  return json("/api/state",{action:"update",id,type:item.type,name:item.name,parentId:item.parentId,expectedVersion:item.editVersion,...changes},session);
+ }
+ async function deleteInventory(id){
+  const target=(await inventory()).entities.find(entity=>entity.id===id);assert.ok(target);
+  return json("/api/state",{action:"delete",id,expectedDeleteVersion:target.deletePreview.version});
+ }
+ const sharedCountry=await sharedPlace("country","Relocation destination country");
+ const sharedRegion=await sharedPlace("region","Canonical Riyadh",sharedCountry.id);
+ const sharedStore=await sharedPlace("store","Canonical destination store",sharedRegion.id);
+ check((await editInventory(screenId,{parentId:null,sharedLocationId:sharedRegion.id})).status===409,"a region cannot be selected as a shared screen location");
+ check((await editInventory(screenId,{sharedLocationId:sharedStore.id})).status===400,"screen relocation rejects competing client and shared destinations");
+ check((await editInventory(screenId,{parentId:null,sharedLocationId:sharedStore.id},controller)).status===403,"Controller cannot relocate screens");
+ const movedScreenResponse=await editInventory(screenId,{parentId:null,sharedLocationId:sharedStore.id});
+ const movedScreenState=await movedScreenResponse.json();assert.ok(movedScreenResponse.ok,movedScreenState.error);
+ const movedScreen=movedScreenState.entities.find(item=>item.id===screenId);
+ const destinationStore=movedScreenState.entities.find(item=>item.id===movedScreen.parentId);
+ const destinationRegion=movedScreenState.entities.find(item=>item.id===destinationStore.parentId);
+ const destinationCountry=movedScreenState.entities.find(item=>item.id===destinationRegion.parentId);
+ check(destinationStore.name===sharedStore.name&&destinationRegion.name===sharedRegion.name&&destinationCountry.name===sharedCountry.name,"existing screen moves to a newly linked shared country, region and store");
+ check(movedScreen.liveUrl==='https://example.test/relocation'&&movedScreen.onsignPlayerId==='fixture-player',"relocation preserves omitted existing preview and player fields");
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.deepEqual(await diskSnapshot(),savedRelocationFiles);
+ check((await get(front(screenId,newFront))).ok&&(await get(pdf(screenId))).ok,"screen photo and detailed PDF remain accessible after shared relocation");
+ const sameDestination=await editInventory(screenId,{parentId:null,sharedLocationId:sharedStore.id});
+ check(sameDestination.ok&&(await sameDestination.json()).entities.find(item=>item.id===screenId).parentId===destinationStore.id,"reselecting a shared location reuses the same client inventory");
+ check((await editInventory(screenId,{parentId:"sephora-store"})).ok,"existing client location relocation remains available");
+ const duplicateLocationResponse=await json("/api/state",{action:"create",type:"store",name:"sephora store",parentId:destinationRegion.id});
+ assert.ok(duplicateLocationResponse.ok);
+ const duplicateLocation=(await duplicateLocationResponse.json()).entities.find(item=>item.type==="store"&&item.parentId===destinationRegion.id&&item.name==="sephora store");
+ check((await editInventory("sephora-store",{parentId:null,sharedRegionId:sharedRegion.id})).status===409,"location relocation refuses to overwrite another location with the same name");
+ assert.ok((await inventory()).entities.some(item=>item.id==="sephora-store"&&item.parentId==="sephora-region"));
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.ok((await deleteInventory(duplicateLocation.id)).ok);
+ // The shared catalog treats repeated whitespace as one space. Client moves
+ // must not leave two locations that would match the same shared destination.
+ const spacedName="SePhOrA   STORE";
+ const spacedResponse=await json("/api/state",{action:"create",type:"store",name:spacedName,parentId:destinationRegion.id});
+ assert.ok(spacedResponse.ok,"the same location name is allowed in a different region");
+ const spacedStore=(await spacedResponse.json()).entities.find(item=>item.type==="store"&&item.parentId===destinationRegion.id&&item.name===spacedName);
+ assert.ok(spacedStore,"comparison does not change the saved spelling or spacing");
+ check((await editInventory("sephora-store",{parentId:null,sharedRegionId:sharedRegion.id})).status===409,"shared region move rejects a location differing only by case and repeated spaces");
+ check((await editInventory("sephora-store",{parentId:destinationRegion.id})).status===400,"existing client region move rejects the same duplicate");
+ check((await json("/api/state",{action:"create",type:"store",name:"  sephora store  ",parentId:destinationRegion.id})).status===400,"creating a duplicate location ignores surrounding whitespace");
+ check((await editInventory(destinationStore.id,{name:"Sephora  Store"})).status===400,"renaming a location cannot introduce a whitespace duplicate");
+ assert.ok((await editInventory(spacedStore.id,{name:"Sephora Store"})).ok,"a location can correct its own spacing");
+ assert.ok((await editInventory(spacedStore.id,{name:spacedName})).ok);
+ // Simulate a pre-existing duplicate from before validation was tightened.
+ const importedName="  sephora store  ";
+ await pool.query("INSERT INTO entities(id,type,name,parent_id,client_id,is_demo,created_at) VALUES ('legacy-store','store',$2,$1,'sephora',0,now())",[destinationRegion.id,importedName]);
+ check((await editInventory(spacedStore.id,{locationDetails:{address:"Unit 1"}})).ok,"existing duplicate locations still allow unrelated detail edits");
+ const paddedEdit=await editInventory("legacy-store",{locationDetails:{address:"Unit 2"}});
+ check(paddedEdit.ok,"editing an imported address succeeds even with a matching sibling");
+ const paddedState=await paddedEdit.json();
+ assert.equal(paddedState.locationDetails["legacy-store"].fields.address,"Unit 2");
+ assert.equal(paddedState.entities.find(item=>item.id==="legacy-store").name,importedName);
+ check((await editInventory("legacy-store",{parentId:"sephora-region"})).status===400,"preserving an imported name does not bypass duplicate checks on a move");
+ check((await editInventory("legacy-store",{name:"sephora store"})).status===400,"explicitly trimming a legacy name still checks for duplicates");
+ assert.ok((await deleteInventory("legacy-store")).ok);
+ const afterConflict=(await inventory()).entities;
+ assert.equal(afterConflict.find(item=>item.id==="sephora-store").parentId,"sephora-region");
+ assert.equal(afterConflict.find(item=>item.id===spacedStore.id).name,spacedName);
+ assert.equal(afterConflict.find(item=>item.id===destinationStore.id).name,destinationStore.name);
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.deepEqual(await diskSnapshot(),savedRelocationFiles);
+ assert.ok((await deleteInventory(spacedStore.id)).ok);
+ // A pasted nonbreaking space must match the same location through either picker.
+ const pastedName="Nakheel\u00a0Mall";
+ const pastedResponse=await json("/api/state",{action:"create",type:"store",name:pastedName,parentId:destinationRegion.id});
+ assert.ok(pastedResponse.ok);
+ const pastedState=await pastedResponse.json();
+ const pastedStore=pastedState.entities.find(item=>item.parentId===destinationRegion.id&&item.name===pastedName);
+ assert.ok(pastedStore);
+ const catalogStore=await sharedPlace("store","Nakheel Mall",sharedRegion.id);
+ check((await json("/api/state",{action:"create",type:"store",name:catalogStore.name,parentId:destinationRegion.id})).status===400,"manual creation rejects a nonbreaking-space duplicate");
+ const selectCatalogStore=()=>editInventory(screenId,{parentId:null,sharedLocationId:catalogStore.id});
+ await pool.query("INSERT INTO entities(id,type,name,parent_id,client_id,is_demo,created_at) VALUES ('ambiguous-store','store','Nakheel Mall',$1,'sephora',0,now())",[destinationRegion.id]);
+ check((await selectCatalogStore()).status===409,"shared selection rejects ambiguous locations instead of guessing");
+ assert.equal((await inventory()).entities.find(item=>item.id===screenId).parentId,"sephora-store");
+ assert.ok((await deleteInventory("ambiguous-store")).ok);
+ const reused=await selectCatalogStore();
+ assert.ok(reused.ok);
+ const reusedState=await reused.json();
+ check(reusedState.entities.find(item=>item.id===screenId).parentId===pastedStore.id,"shared selection reuses the location with a nonbreaking space");
+ assert.equal(reusedState.entities.length,pastedState.entities.length);
+ assert.equal(reusedState.entities.find(item=>item.id===pastedStore.id).name,pastedName);
+ assert.ok((await editInventory(screenId,{parentId:"sephora-store"})).ok);
+ assert.ok((await deleteInventory(pastedStore.id)).ok);
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.deepEqual(await diskSnapshot(),savedRelocationFiles);
+ const newCountry=await sharedPlace("country","Whole location destination country");
+ const newRegion=await sharedPlace("region","Whole location destination region",newCountry.id);
+ check((await editInventory("sephora-store",{parentId:null,sharedRegionId:sharedStore.id})).status===409,"a shared store cannot be selected as a destination region");
+ check((await editInventory("sephora-store",{parentId:null,sharedRegionId:newRegion.id},controller)).status===403,"Controller cannot relocate entire locations");
+ const selected={countryId:"sephora-country",regionId:"sephora-region",storeId:"sephora-store",screenIds:[screenId]};
+ assert.ok((await json("/api/state",{action:"display",selection:selected,intervalSeconds:20})).ok);
+ // Even a client that includes unchanged detail and gallery fields must keep
+ // the original record versions and photo creation timestamps on relocation.
+ const currentLocation=await inventory();
+ const gallerySnapshot=currentLocation.locationPhotos.filter(p=>p.locationId==="sephora-store").map(({id,label})=>({id,label}));
+ const movedLocationResponse=await editInventory("sephora-store",{parentId:null,sharedRegionId:newRegion.id,locationDetails:currentLocation.locationDetails["sephora-store"].fields,locationDetailsExpected:currentLocation.locationDetails["sephora-store"].version,locationPhotos:gallerySnapshot,locationPhotoExpected:gallerySnapshot});
+ const movedLocationState=await movedLocationResponse.json();assert.ok(movedLocationResponse.ok,movedLocationState.error);
+ const movedLocation=movedLocationState.entities.find(item=>item.id==="sephora-store");
+ const movedRegion=movedLocationState.entities.find(item=>item.id===movedLocation.parentId);
+ const movedCountry=movedLocationState.entities.find(item=>item.id===movedRegion.parentId);
+ check(movedRegion.name===newRegion.name&&movedCountry.name===newCountry.name&&movedLocationState.entities.find(item=>item.id===screenId).parentId===movedLocation.id,"entire location moves under a newly linked region while its screen keeps the same location ID");
+ assert.deepEqual(movedLocationState.display.selection,{...selected,countryId:movedCountry.id,regionId:movedRegion.id});
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.deepEqual(await diskSnapshot(),savedRelocationFiles);
+ check((await get(location("sephora-store",newLocation))).ok&&(await get(front(screenId,newFront))).ok,"moving a location preserves access to its reference photos and the original screen");
+ for(const id of [movedCountry.id,movedRegion.id,movedLocation.id]) check((await deleteInventory(id)).status===409,"fresh deletion is blocked while the geography contains relocated inventory");
+ // The original region and country have become empty. Removing them must not
+ // remove the moved store, its screens, or private data.
+ for(const id of ["sephora-region","sephora-country",destinationStore.id,destinationRegion.id,destinationCountry.id]) assert.ok((await deleteInventory(id)).ok);
+ assert.deepEqual(await relocationSnapshot(),savedRelocation);
+ assert.deepEqual(await diskSnapshot(),savedRelocationFiles);
+ check((await inventory()).entities.some(item=>item.id===screenId),"empty duplicate geography cleanup preserves the relocated screen and all saved records");
+ // Explicitly delete the synthetic screen, then the empty location and its
+ // parents to continue the original private-photo cleanup regression.
+ for(const id of [screenId,"sephora-store",movedRegion.id,movedCountry.id,"relocation-group"]) assert.ok((await deleteInventory(id)).ok);
  check((await get(front("sephora-screen",newFront))).status===404,"deleted screen file URL revoked");
- const finalDisk=await diskSnapshot();check(!Object.keys(finalDisk).some(file=>file.includes("client-sephora")||/^screens\/[a-f0-9-]+(?:-thumb)?\.webp$/.test(file)||/^locations\/[a-f0-9-]+(?:-thumb)?\.webp$/.test(file)),"own cascade deletion cleans namespaced and legacy screen/location pairs");
+ const finalDisk=await diskSnapshot();check(!Object.keys(finalDisk).some(file=>file.includes("client-sephora")||/^screens\/[a-f0-9-]+(?:-thumb)?\.webp$/.test(file)||/^locations\/[a-f0-9-]+(?:-thumb)?\.webp$/.test(file)),"explicit screen and empty location deletion clean namespaced and legacy photo pairs");
  check(JSON.stringify(Object.fromEntries(Object.entries(finalDisk).filter(([file])=>file.includes("client-other"))))===JSON.stringify(foreignFiles),"foreign same-key full/thumbnail bytes unchanged after all mutations");
  check(await foreignRows()===beforeForeign,"foreign database ownership and photo references unchanged");
 

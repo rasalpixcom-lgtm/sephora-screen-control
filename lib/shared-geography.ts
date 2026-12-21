@@ -17,6 +17,33 @@ type SharedPlaceMutation =
   | { action: "archive"; id: string };
 type AdminSession = { user: { id: string }; sessionId: string };
 
+export type SharedPlaceUsage = {
+  placeId: string;
+  clientId: string;
+  clientName: string;
+  clientArchived: boolean;
+  screens: number;
+};
+export type UnlinkedLocationUsage = Omit<SharedPlaceUsage, "placeId"> & {
+  locationId: string | null;
+  locationName: string | null;
+  regionName: string | null;
+  countryName: string | null;
+};
+export type SharedGeographyUsage = {
+  places: SharedGeographyPlace[];
+  usage: SharedPlaceUsage[];
+  unlinked: UnlinkedLocationUsage[];
+  linkedScreens: number;
+};
+
+export async function getSharedGeographyUsage(db: ServerDatabase, admin: AdminSession) {
+  const row = await db.prepare("SELECT public.pixcom_shared_geography_usage(?, ?) AS report")
+    .bind(admin.user.id, admin.sessionId).first<{ report: SharedGeographyUsage }>();
+  if (!row) throw new Error("Shared geography usage returned no result.");
+  return row.report;
+}
+
 export function isSharedPlaceId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 }

@@ -1,7 +1,7 @@
 import { database, type ServerDatabase } from "./database";
 import { previewFingerprintForLink } from "./preview-source";
 import { REPORT_DURATION_OPTIONS, REPORT_THRESHOLDS, type PreviewReportRow, type ReportThreshold } from "./preview-report-shared";
-import { validDatabaseText } from "./request";
+import { validDatabaseText, validInventoryReference } from "./request";
 
 export const REPORT_PAGE_SIZE = 25;
 export type PreviewReportFilters = { threshold:ReportThreshold; upperThreshold?:number; history?:boolean; countryId:string; regionId:string; locationId:string; q:string; page:number };
@@ -21,8 +21,9 @@ export function parsePreviewReportQuery(params:URLSearchParams):PreviewReportFil
   const pageText = params.get("page") || "1";
   if (!/^\d+$/.test(pageText) || !Number.isSafeInteger(Number(pageText)) || Number(pageText) < 1) throw new PreviewReportQueryError("Choose a valid page.");
   const cleanId = (name:string) => {
-    const value = (params.get(name) || "").trim();
-    if (value.length > 100 || !validDatabaseText(value)) throw new PreviewReportQueryError("Choose a valid location filter.");
+    const value = params.get(name) || "";
+    // Imported inventory IDs remain opaque, including any surrounding whitespace.
+    if (value && !validInventoryReference(value)) throw new PreviewReportQueryError("Choose a valid location filter.");
     return value;
   };
   const q = (params.get("q") || "").trim();

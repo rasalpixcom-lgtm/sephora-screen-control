@@ -2,7 +2,7 @@ import { currentUser, lockFullAdmin, requireFullAdminSession, sameOrigin } from 
 import { withWorkspace } from "@/lib/client-workspace";
 import { database, getPool, ServerDatabase } from "@/lib/database";
 import { RequestError, readObject, requestFailure } from "@/lib/request";
-import { listSharedGeography, saveSharedPlace, sharedPlaceMutation } from "@/lib/shared-geography";
+import { getSharedGeographyUsage, listSharedGeography, saveSharedPlace, sharedPlaceMutation } from "@/lib/shared-geography";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,7 +23,7 @@ export const GET = withWorkspace(async (request: Request) => {
   try {
     if (new URL(request.url).searchParams.get("manage") === "1") {
       const admin = await requireFullAdminSession(request.headers);
-      return Response.json(await listSharedGeography(new ServerDatabase(getPool("sephora")), admin), { headers });
+      return Response.json(await getSharedGeographyUsage(new ServerDatabase(getPool("sephora")), admin), { headers });
     }
     const user = await currentUser(request.headers);
     if (!user) throw new RequestError("Sign in again.", 401);

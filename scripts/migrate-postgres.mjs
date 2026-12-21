@@ -24,6 +24,8 @@ export async function migrate(pool) {
   finally { client.release(); }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const pool = new pg.Pool(postgresConnectionOptions(process.env.DATABASE_URL, process.env.DATABASE_SSL === "true"));
+  const connectionString = process.env.DATABASE_URL?.trim();
+  if (!connectionString) throw new Error("Configure DATABASE_URL before applying PostgreSQL migrations.");
+  const pool = new pg.Pool(postgresConnectionOptions(connectionString, process.env.DATABASE_SSL === "true"));
   try { await migrate(pool); console.log("PostgreSQL migrations applied."); } finally { await pool.end(); }
 }

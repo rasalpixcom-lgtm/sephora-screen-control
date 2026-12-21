@@ -574,13 +574,17 @@ try {
     (await confirmDeletion(beforeMove, inventoryAdmin.cookie)).status === 409 &&
     (await currentEntity(replacementScreen.id)).parentId === deleteLocation.id,
   "a subtree change invalidates the confirmation even when the descendant count is unchanged");
-  const deletedSubtree = await confirmDeletion(freshDelete, inventoryAdmin.cookie);
-  assert.ok(deletedSubtree.ok);
-  const afterFreshDelete = (await deletedSubtree.json()).entities;
-  check(!afterFreshDelete.some(item => [deleteLocation.id, replacementScreen.id].includes(item.id)) &&
-    afterFreshDelete.some(item => item.id === addedScreen.id && item.parentId === location.id),
-  "confirming the current subtree deletes its exact contents and preserves the screen that moved out");
-  assert.ok((await confirmDeletion(await currentEntity(addedScreen.id))).ok);
+  check((await confirmDeletion(freshDelete, inventoryAdmin.cookie)).status === 409 &&
+    (await currentEntity(replacementScreen.id)).parentId === deleteLocation.id,
+  "even a current confirmation cannot delete a location containing a screen");
+  assert.ok((await editEntity(replacementScreen.id, { parentId: location.id })).ok);
+  const deletedEmptyLocation = await confirmDeletion(await currentEntity(deleteLocation.id, inventoryAdmin.cookie), inventoryAdmin.cookie);
+  assert.ok(deletedEmptyLocation.ok);
+  const afterFreshDelete = (await deletedEmptyLocation.json()).entities;
+  check(!afterFreshDelete.some(item => item.id === deleteLocation.id) &&
+    [addedScreen.id, replacementScreen.id].every(id => afterFreshDelete.some(item => item.id === id && item.parentId === location.id)),
+  "an emptied duplicate location can be deleted without deleting the relocated screens");
+  for (const id of [addedScreen.id, replacementScreen.id]) assert.ok((await confirmDeletion(await currentEntity(id))).ok);
 
   const { id: inventoryWriterId } = await db.prepare("SELECT id FROM auth_user WHERE email = ?").bind("admin2@example.test").first();
   const formBeforeRevocation = await currentEntity(screen.id, inventoryAdmin.cookie);
@@ -819,18 +823,35 @@ try {
   check(interrupted.rows.some(row => row.terminated), "recovery test interrupts real application database connections");
   await new Promise(resolve => setTimeout(resolve, 250));
   check((await request("/api/health")).status === 200 && (await request("/api/state", undefined, viewer.cookie)).status === 200, "server recovers after its idle database connections are interrupted");
-  const countryToDelete = await currentEntity(country.id);
+  for (const id of [country.id, region.id, location.id]) {
+    check((await confirmDeletion(await currentEntity(id))).status === 409, "non-empty geography cannot be deleted with a fresh confirmation");
+  }
+  check((await currentEntity(screen.id)).parentId === location.id &&
+    Number((await pool.query("SELECT count(*) FROM entities WHERE client_id='sephora' AND type='screen'")).rows[0].count) === 1001,
+    "blocked geography deletion preserves all existing screen records");
+  const emptyRacingCountry = await createEntity("country", "Empty racing country");
+  const countryToDelete = await currentEntity(emptyRacingCountry.id);
   const [racingCreate, racingDelete] = await Promise.all([
-    request("/api/state", { action: "create", type: "region", name: "Racing region", parentId: country.id }, admin.cookie),
+    request("/api/state", { action: "create", type: "region", name: "Racing region", parentId: emptyRacingCountry.id }, admin.cookie),
     confirmDeletion(countryToDelete),
   ]);
   check((racingCreate.status === 400 && racingDelete.status === 200) || (racingCreate.status === 200 && racingDelete.status === 409),
     "concurrent child creation either follows deletion or invalidates the stale deletion preview");
-  if (racingDelete.status === 409) assert.ok((await confirmDeletion(await currentEntity(country.id))).ok);
+  if (racingDelete.status === 409) {
+    const freshCountry = await currentEntity(emptyRacingCountry.id);
+    check((await confirmDeletion(freshCountry)).status === 409, "a newly added child prevents even fresh parent deletion");
+    const racingRegion = (await racingCreate.json()).entities.find(item => item.parentId === emptyRacingCountry.id);
+    assert.ok((await confirmDeletion(await currentEntity(racingRegion.id))).ok);
+    assert.ok((await confirmDeletion(await currentEntity(emptyRacingCountry.id))).ok);
+  }
   check(Number((await pool.query("SELECT COUNT(*) AS count FROM entities e LEFT JOIN entities p ON e.parent_id = p.id WHERE e.parent_id IS NOT NULL AND p.id IS NULL")).rows[0].count) === 0,
     "concurrent parent deletion and child creation cannot leave orphans");
+  // Dispose only of the synthetic load-test rows, then explicitly remove the
+  // fixture screen before the now-empty location, region and country.
+  await pool.query("DELETE FROM entities WHERE client_id='sephora' AND id LIKE 'load-%'");
+  for (const id of [screen.id, location.id, region.id, country.id]) assert.ok((await confirmDeletion(await currentEntity(id))).ok);
   const afterDelete = await (await request("/api/state", undefined, admin.cookie)).json();
-  check(!afterDelete.entities.some(item => [country.id,region.id,location.id,screen.id].includes(item.id)) && !afterDelete.members.length, "cascading inventory deletion clears group memberships atomically");
+  check(!afterDelete.entities.some(item => [country.id,region.id,location.id,screen.id].includes(item.id)) && !afterDelete.members.length, "explicit screen deletion and empty geography cleanup clear group memberships");
   check(!afterDelete.display.selection.countryId && !afterDelete.display.selection.regionId && !afterDelete.display.selection.storeId && (await request("/api/state", { action: "display", selection: afterDelete.display.selection, intervalSeconds: 10 }, controller.cookie)).status === 200, "deletion removes obsolete wall filters so Controller rotation remains editable");
   check((await request("/api/state", { action: "create", type: "country", name: "Spoof" }, controller.cookie, { "oai-authenticated-user-email": "admin@example.test", "x-role": "admin" })).status === 403, "client headers cannot elevate roles");
   check((await request("/api/users", { action: "create", name: "CSRF", email: "csrf@example.test", role: "admin", password }, admin.cookie, { Origin: "https://attacker.test" })).status === 403, "cross-origin Admin mutations are rejected");
