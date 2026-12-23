@@ -2,6 +2,7 @@
 import { useCallback, useState, useSyncExternalStore } from "react";
 import Workspace from "@/components/workspace";
 import MonitorComplaintAlerts, { type ComplaintAlertTarget } from "@/components/monitor-complaint-alerts";
+import { isChristmasWeek, subscribeChristmasWeek } from "@/lib/christmas-week";
 
 const subscribe = (callback: () => void) => { window.addEventListener("hashchange", callback); return () => window.removeEventListener("hashchange", callback); };
 const subscribeReady = () => () => {};
@@ -12,6 +13,7 @@ const validKey = (key: string | null): key is string => key !== null && /^[a-f0-
 export default function MonitorPage() {
   const ready = useSyncExternalStore(subscribeReady, () => true, () => false);
   const fragment = useSyncExternalStore(subscribe, readFragment, () => "");
+  const christmasWeek = useSyncExternalStore(subscribeChristmasWeek, isChristmasWeek, () => false);
   const [activeTarget, setActiveTarget] = useState<{ key: string; target: ComplaintAlertTarget } | null>(null);
   const params = new URLSearchParams(fragment);
   const monitorKey = params.get("key");
@@ -29,7 +31,7 @@ export default function MonitorPage() {
   }, [alertLinkKey]);
   if (!ready) return <div className="app-shell app-shell-monitor" data-wall-theme="dark"><div className="loading-panel">Starting monitor…</div></div>;
   return <>
-    <Workspace key={key} view="monitor" monitorKey={key} commonMonitor={commonMonitor}
+    <Workspace key={key} view="monitor" monitorKey={key} commonMonitor={commonMonitor} christmasWeek={christmasWeek}
       complaintTarget={activeTarget?.key === alertLinkKey ? activeTarget?.target : undefined}/>
     {alertLink && (
       <MonitorComplaintAlerts key={alertLink.key} monitorKey={alertLink.monitorKey} alertKey={alertLink.alertKey} onTargetChange={onTargetChange}/>

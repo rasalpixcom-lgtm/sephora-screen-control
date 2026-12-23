@@ -16,6 +16,7 @@ import { onSignToken, type PreviewFreshness } from "@/lib/onsign-stream";
 import OnSignPreview from "@/components/onsign-preview";
 import "@/components/screen-card.css";
 import MonitorPreviewStatus from "@/components/monitor-preview-summary";
+import MonitorChristmasDecorations from "@/components/monitor-christmas-decorations";
 import type { MonitorPreviewSummary } from "@/lib/monitor-preview-summary";
 import { unavailableMinutes } from "@/lib/preview-timing";
 import type { ComplaintAlertTarget } from "@/components/monitor-complaint-alerts";
@@ -48,7 +49,7 @@ function ScreenCard({ screen, entities, getFreshness, unavailableSince, observed
   </article>;
 }
 
-export default function Workspace({ view, account, monitorKey = "", commonMonitor = false, complaintTarget }: { view: View; account?: AuthUser; monitorKey?: string; commonMonitor?: boolean; complaintTarget?: ComplaintAlertTarget }) {
+export default function Workspace({ view, account, monitorKey = "", commonMonitor = false, complaintTarget, christmasWeek = false }: { view: View; account?: AuthUser; monitorKey?: string; commonMonitor?: boolean; complaintTarget?: ComplaintAlertTarget; christmasWeek?: boolean }) {
   const [state, setState] = useState<State>(empty);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -239,7 +240,8 @@ export default function Workspace({ view, account, monitorKey = "", commonMonito
     await mutate({ action: "delete", id: item.id, expectedDeleteVersion: preview.version });
   }
 
-  return <div className={`app-shell ${view === "monitor" ? "app-shell-monitor" : ""}`} data-client-workspace={account?.clientId} data-wall-theme={view === "monitor" ? "dark" : undefined}>
+  return <div className={`app-shell ${view === "monitor" ? "app-shell-monitor" : ""}`} data-client-workspace={account?.clientId} data-wall-theme={view === "monitor" ? "dark" : undefined} data-christmas-week={view === "monitor" && christmasWeek ? "true" : undefined}>
+    {view === "monitor" && christmasWeek && <MonitorChristmasDecorations/>}
     {view !== "monitor" && <header className="topbar"><Link href="/controller" className="brand" aria-label={`${account?.clientName || "Sephora"} Screen Control home`}><ClientLogo clientId={account?.clientId || "sephora"} version={account?.clientLogoKey} fallback={<span className="brand-mark">{(account?.clientName || "Sephora").slice(0,1).toUpperCase()}</span>}/><span className="brand-name">{(account?.clientName || "Sephora").toUpperCase()} <span>CONTROL</span></span></Link><div className="topbar-divider"/><nav className="topnav" aria-label="Main navigation"><Link className={view === "controller" ? "active" : ""} href="/controller"><SlidersHorizontal size={16}/> Controller</Link>{account?.role === "admin" && <Link className={view === "admin" ? "active" : ""} href="/admin"><Settings2 size={16}/> Admin</Link>}</nav><Link href={view === "controller" ? "/workspaces?next=/controller" : "/workspaces"}>Switch client</Link><Link href="/account" className="icon-button" aria-label="Your account" title="Your account"><UserRound size={17}/></Link><SignOut compact className="icon-button"/><ThemeToggle className="workspace-theme-toggle"/></header>}
     {error && <div role="alert" className="error-bar"><span>{error}</span><button onClick={() => void load()} aria-label="Retry"><X size={16}/></button></div>}
     {view === "monitor" ? <main className="monitor-main">
