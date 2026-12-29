@@ -12,7 +12,7 @@ import ControllerPanel from "@/components/controller-panel";
 import type { Display, Entity, EntityType, Member, Selection } from "@/lib/store";
 import { clientFetch } from "@/lib/client-fetch";
 import { screensFor as matchingScreens } from "@/lib/screens";
-import { screenPreviewUrl } from "@/lib/onsign-embed";
+import { onSignToken, screenPreviewUrl } from "@/lib/onsign-embed";
 import MonitorPreviewStatus from "@/components/monitor-preview-summary";
 import MonitorChristmasDecorations from "@/components/monitor-christmas-decorations";
 import type { MonitorPreviewSummary } from "@/lib/monitor-preview-summary";
@@ -35,7 +35,7 @@ function ScreenCard({ screen, entities, activeComplaint }: { screen: Entity; ent
   const preview = screenPreviewUrl(screen.liveUrl);
   return <article className="screen-card" data-active-complaint={activeComplaint || undefined}>
     <div className="screen-viewport">
-      {preview ? <iframe title={`${screen.name} live preview`} src={preview} loading="eager" referrerPolicy="no-referrer" allow="autoplay; fullscreen" /> : <div className="screen-placeholder"><Monitor size={30} strokeWidth={1.3} /><span>{screen.liveUrl ? "Unsupported preview link" : "No preview"}</span></div>}
+      {preview ? <iframe title={`${screen.name} live preview`} src={preview} loading="eager" referrerPolicy="no-referrer" allow="autoplay; fullscreen" data-onsign-embed={onSignToken(preview) ? true : undefined} /> : <div className="screen-placeholder"><Monitor size={30} strokeWidth={1.3} /><span>{screen.liveUrl ? "Unsupported preview link" : "No preview"}</span></div>}
     </div>
     <div className="screen-caption"><div className="screen-caption-identity"><strong>{screen.name}</strong><span>{placeName(screen, entities)}</span></div></div>
   </article>;

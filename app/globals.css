@@ -309,6 +309,13 @@ html:not(.dark) .screen-card { box-shadow: 0 10px 30px rgba(31,31,40,.065); }
 .screen-card { display: flex; flex-direction: column; min-height: 0; border: 1px solid #303034; border-radius: 12px; background: #18181a; box-shadow: none; }
 .screen-viewport { flex: none; min-height: 0; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #111113; }
 .screen-viewport iframe { display: block; pointer-events: none; }
+/* Keep the viewer at full width and clip the page around its screenshot. */
+.screen-viewport iframe[data-onsign-embed] {
+  position: absolute;
+  inset-block-start: -72px;
+  inset-inline-start: 0;
+  height: calc(100% + 104px);
+}
 .screen-placeholder { gap: 14px; color: #74747a; font-size: 13px; letter-spacing: 0; }
 .screen-placeholder svg { color: #5d5d63; }
 .screen-caption { height: 64px; min-height: 64px; padding: 11px 17px; }

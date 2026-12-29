@@ -69,7 +69,7 @@ async function monitor({ commonMonitor = false, monitorKey = "" } = {}) {
     previews() {
       return elements(render()).filter(node => node.props.screen).flatMap(card => {
         const preview = elements(card.type(card.props)).find(node => node.type === "iframe");
-        return preview ? [{ key: card.key, src: preview.props.src, referrerPolicy: preview.props.referrerPolicy }] : [];
+        return preview ? [{ key: card.key, src: preview.props.src, referrerPolicy: preview.props.referrerPolicy, cropped: preview.props["data-onsign-embed"] === true }] : [];
       });
     },
     async settle(status, body) {
@@ -127,7 +127,7 @@ const rotating = await monitor({ commonMonitor: true });
 await rotating.settle(200, sameSourceWall);
 const firstPage = rotating.previews();
 assert.equal(firstPage.length, 2);
-assert.ok(firstPage.every(preview => preview.src === sharedPreviewUrl && preview.referrerPolicy === "no-referrer"));
+assert.ok(firstPage.every(preview => preview.src === sharedPreviewUrl && preview.referrerPolicy === "no-referrer" && preview.cropped));
 rotating.poll();
 await rotating.settle(200, sameSourceWall);
 assert.deepEqual(rotating.previews(), firstPage, "Repeated wall polls preserve iframe keys and URLs");
@@ -141,4 +141,9 @@ assert.notEqual(rotating.previews()[1].key, firstPage[1].key, "Switching clients
 rotating.poll();
 await rotating.settle(200, { ...sameSourceWall, entities: sameSourceWall.entities.map((screen,index) => index < 2 ? { ...screen, liveUrl: "https://app.onsign.tv/internal" } : screen) });
 assert.deepEqual(rotating.previews(), [], "Non-embed OnSign URLs never load in an iframe");
-console.log("PASS public embed iframes, stable poll keys, selection, rotation and client isolation.");
+rotating.poll();
+const otherPreviewUrl = "https://other-provider.example/viewer";
+await rotating.settle(200, { ...sameSourceWall, entities: sameSourceWall.entities.map((screen, index) => index === 0 ? { ...screen, liveUrl: otherPreviewUrl } : screen) });
+const otherPreview = rotating.previews().find(preview => preview.src === otherPreviewUrl);
+assert.ok(otherPreview && !otherPreview.cropped, "Other providers retain their full iframe");
+console.log("PASS visual crop for public OnSign embeds, stable poll keys, selection, rotation and client isolation.");
