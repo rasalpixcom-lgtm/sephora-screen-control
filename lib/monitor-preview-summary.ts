@@ -1,12 +1,13 @@
 import type { Entity } from "./store";
 import type { PreviewHealth } from "./preview-health";
-import { onSignToken } from "./onsign-stream";
+import { onSignToken } from "./onsign-embed";
 
 export type PreviewCounts = { total: number; previewing: number; unavailable: number; checking: number; noLink: number; unsupported: number };
 export type MonitorPreviewSummary = {
   counts: PreviewCounts;
   countries: { id: string; name: string; shortName?: string | null; counts: PreviewCounts }[];
   historyStale?: boolean;
+  automaticChecksPaused?: boolean;
 };
 const emptyCounts = (): PreviewCounts => ({ total: 0, previewing: 0, unavailable: 0, checking: 0, noLink: 0, unsupported: 0 });
 

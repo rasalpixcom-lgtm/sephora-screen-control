@@ -59,7 +59,7 @@ export default function WhatsAppAlertPanel() {
     finally{finishRequest();}
   }
   return <section className="adm-panel adm-email-alerts adm-whatsapp-alerts" aria-labelledby="whatsapp-alert-title">
-    <div className="adm-panel-head"><div><h2 id="whatsapp-alert-title"><MessageCircle size={19}/> WhatsApp alerts</h2><p>Receive grouped PDF reports for unavailable previews.</p></div><span className={`adm-email-sender ${data?.sender.configured?"ready":""}`}>{data?.sender.configured?"API configured":"API not configured"}</span></div>
+    <div className="adm-panel-head"><div><h2 id="whatsapp-alert-title"><MessageCircle size={19}/> WhatsApp alerts</h2><p>Automatic screenshot outage and recovery alerts are paused.</p></div><span className={`adm-email-sender ${data?.sender.configured?"ready":""}`}>{data?.sender.configured?"API configured":"API not configured"}</span></div>
     <div className="adm-email-body">
       {error&&<div className="adm-error" role="alert">{error}</div>}{message&&<p className="adm-email-success" role="status">{message}</p>}
       {conflicted&&<div className="adm-error"><p role="alert">WhatsApp alert settings changed in another session. Reload saved settings to discard your draft and continue.</p><button className="adm-secondary-btn" type="button" disabled={busy} onClick={()=>void reloadSavedSettings()}>Reload saved settings</button></div>}

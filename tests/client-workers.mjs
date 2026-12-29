@@ -5,7 +5,7 @@ import { build } from "esbuild";
 
 const bundled = await build({
   stdin: {
-    contents: 'export { startClientWorkers } from "./lib/client-workers"; export { startPreviewHealthChecks } from "./lib/preview-health-server"; export { runWithWorkspace } from "./lib/client-workspace"; export { withAlertWorkerSlot } from "./lib/client-worker-scope";',
+    contents: 'export { startClientWorkers } from "./lib/client-workers"; export { withAlertWorkerSlot } from "./lib/client-worker-scope";',
     resolveDir: process.cwd(),
     loader: "ts",
   },
@@ -17,7 +17,7 @@ const bundled = await build({
   plugins: [{
     name: "worker-fixture",
     setup(builder) {
-      builder.onResolve({ filter: /^\.\/(database|preview-incidents|preview-probe)$/ }, args => ({
+      builder.onResolve({ filter: /^\.\/(database)$/ }, args => ({
         path: args.path,
         namespace: "worker-fixture",
       }));
@@ -55,26 +55,7 @@ const bundled = await build({
                 },
               };
             }
-            export const database = () => ({
-              prepare: () => ({
-                all: async () => ({ results: [{ id: "one", liveUrl: "https://app.onsign.tv/embed/test-worker" }] }),
-              }),
-            });
             export class ServerDatabase {}
-          `,
-          "./preview-incidents": `
-            export function reconcilePreviewInventory() {
-              workerFixture.reconciliations++;
-              return workerFixture.reconciliations === 1 ? workerFixture.blockedHistory : Promise.resolve();
-            }
-            export async function recordPreviewResult() {}
-            export function previewSourceFingerprint(token) { return token; }
-          `,
-          "./preview-probe": `
-            export function probePreview() {
-              workerFixture.probes++;
-              return { result: Promise.resolve({ received: true, at: Date.now() }), cancel() {} };
-            }
           `,
         };
         return { contents: modules[path], loader: "ts", resolveDir: process.cwd() };
@@ -88,15 +69,10 @@ const timers = new Map();
 const fixture = {
   active: true,
   workspace: { id: "fixture", name: "Fixture" },
-  probes: 0,
   lookups: 0,
   alertTicks: 0,
   closedAlertConnections: 0,
-  reconciliations: 0,
-  blockedHistory: null,
 };
-let rejectHistory;
-fixture.blockedHistory = new Promise((_, reject) => { rejectHistory = reject; });
 const bundledModule = { exports: {} };
 const context = vm.createContext({
   module: bundledModule,
@@ -118,7 +94,7 @@ const context = vm.createContext({
   clearTimeout(timer) { timers.delete(timer); },
 });
 vm.runInContext(bundled.outputFiles[0].text, context);
-const { startClientWorkers, startPreviewHealthChecks, runWithWorkspace, withAlertWorkerSlot } = bundledModule.exports;
+const { startClientWorkers, withAlertWorkerSlot } = bundledModule.exports;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function advance(milliseconds) {
   const end = now + milliseconds;
@@ -137,38 +113,18 @@ async function advance(milliseconds) {
 
 startClientWorkers();
 await flush();
-const preview = runWithWorkspace(fixture.workspace, startPreviewHealthChecks);
-assert.equal(preview.checker.snapshot()[0].status, "available");
-assert.equal(fixture.alertTicks, 2, "discovery starts both alert workers");
-assert.equal(fixture.closedAlertConnections, 2, "automatic alerts do not keep per-workspace connections open between ticks");
-assert.equal(fixture.reconciliations, 1);
-await advance(185000);
-assert.equal(fixture.reconciliations, 1, "a pending history rebuild cannot overlap itself");
-assert.ok(fixture.probes >= 4, "preview probes continue even when history remains pending past freshness");
-assert.equal(preview.checker.snapshot()[0].status, "available");
-rejectHistory(new Error("fixture history failure"));
-await flush();
-assert.equal(preview.inventoryError, false, "history errors are separate from loading inventory");
-assert.equal(preview.persistenceError, true);
-await advance(16000);
-assert.ok(fixture.reconciliations > 1, "a failed reconciliation can retry");
-assert.equal(preview.persistenceError, false);
-
+assert.equal(fixture.alertTicks, 1, "only the WhatsApp manual delivery worker starts");
+assert.equal(fixture.closedAlertConnections, 1, "the manual delivery worker releases its connection");
 fixture.active = false;
 await advance(16000);
-assert.equal(preview.timer, undefined);
-assert.equal(preview.checker.snapshot().length, 0);
-const archived = { lookups: fixture.lookups, alertTicks: fixture.alertTicks, probes: fixture.probes };
+const archived = { lookups: fixture.lookups, alertTicks: fixture.alertTicks };
 await advance(30000);
-assert.equal(fixture.lookups, archived.lookups, "archived workspaces lose all three worker timers");
+assert.equal(fixture.lookups, archived.lookups);
 assert.equal(fixture.alertTicks, archived.alertTicks);
-assert.equal(fixture.probes, archived.probes);
-
 fixture.active = true;
 await advance(60000);
-assert.ok(fixture.alertTicks > archived.alertTicks, "discovery restarts the notification workers after reactivation");
-assert.ok(fixture.probes > archived.probes, "discovery restarts preview probes after reactivation");
-console.log("PASS preview cadence survives slow reconciliation and all three workers stop and resume with workspace lifecycle");
+assert.ok(fixture.alertTicks > archived.alertTicks, "discovery restarts the manual delivery worker after reactivation");
+console.log("PASS manual delivery worker stops and resumes with workspace lifecycle");
 
 let releaseAlerts;
 const heldAlerts = new Promise(resolve => { releaseAlerts = resolve; });

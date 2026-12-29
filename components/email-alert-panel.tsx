@@ -56,7 +56,7 @@ export default function EmailAlertPanel() {
     finally{finishRequest();}
   }
   return <section className="adm-panel adm-email-alerts" aria-labelledby="email-alert-title">
-    <div className="adm-panel-head"><div><h2 id="email-alert-title"><Mail size={19}/> Email alerts</h2><p>Group previews that remain unavailable into one email.</p></div><span className={`adm-email-sender ${data?.sender.configured?"ready":""}`}>{data?.sender.configured?"Sender configured":"Sender not configured"}</span></div>
+    <div className="adm-panel-head"><div><h2 id="email-alert-title"><Mail size={19}/> Email alerts</h2><p>Automatic screenshot outage and recovery alerts are paused.</p></div><span className={`adm-email-sender ${data?.sender.configured?"ready":""}`}>{data?.sender.configured?"Sender configured":"Sender not configured"}</span></div>
     <div className="adm-email-body">
       {error&&<div className="adm-error" role="alert">{error}</div>}{message&&<p className="adm-email-success" role="status">{message}</p>}
       {conflicted&&<div className="adm-error"><p role="alert">Email alert settings changed in another session. Reload saved settings to discard your draft and continue.</p><button className="adm-secondary-btn" type="button" disabled={busy} onClick={()=>void reloadSavedSettings()}>Reload saved settings</button></div>}

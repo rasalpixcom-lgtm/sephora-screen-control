@@ -11,11 +11,13 @@ function Counts({ counts }: { counts: PreviewCounts }) {
 }
 
 export default function MonitorPreviewStatus({ summary, byCountry }: { summary?: MonitorPreviewSummary; byCountry: boolean }) {
-  if (!summary) return <div className="monitor-preview-summary"><span className="monitor-preview-count monitor-preview-count-checking" role="img" aria-label="Checking previews" title="Checking previews"/></div>;
+  if (!summary) return null;
   return <div className="monitor-preview-summary" aria-label="Selected screens preview status">
     {byCountry && summary.countries.length ? summary.countries.map(country => <div className="monitor-preview-country" key={country.id} aria-label={`${country.name}: ${country.counts.total} ${country.counts.total === 1 ? "screen" : "screens"}`}>
-      <strong className="monitor-preview-country-name" title={country.name}>{country.shortName || country.name}</strong><Counts counts={country.counts}/>
-    </div>) : <div className="monitor-preview-country"><Counts counts={summary.counts}/></div>}
+      <strong className="monitor-preview-country-name" title={country.name}>{country.shortName || country.name}</strong>
+      {summary.automaticChecksPaused ? <span>{country.counts.total}</span> : <Counts counts={country.counts}/>}
+    </div>) : !summary.automaticChecksPaused && <div className="monitor-preview-country"><Counts counts={summary.counts}/></div>}
+    {summary.automaticChecksPaused && <span className="monitor-preview-count monitor-preview-count-other">Automatic preview checks paused</span>}
     {summary.historyStale && <span className="monitor-preview-count monitor-preview-count-checking" role="status">Preview history may be out of date</span>}
   </div>;
 }

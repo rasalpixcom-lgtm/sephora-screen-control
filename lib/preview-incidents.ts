@@ -1,7 +1,7 @@
 import { activeClientId } from "./client-workspace";
 import crypto from "node:crypto";
 import { getPool } from "./database";
-import { onSignToken } from "./onsign-stream";
+import { onSignToken } from "./onsign-embed";
 import { previewSourceFingerprint } from "./preview-source";
 export { previewSourceFingerprint } from "./preview-source";
 

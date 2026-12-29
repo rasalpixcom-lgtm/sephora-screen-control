@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { build } from "esbuild";
-import { startOnSignStream, WARNING_DELAY_MS } from "../lib/onsign-stream.ts";
 
 const mocks = {
   react: "export const useState=h=>testHooks.state(h),useRef=h=>testHooks.ref(h),useEffect=fn=>testHooks.effect(fn),useCallback=fn=>fn,useMemo=fn=>fn();",
@@ -14,7 +13,6 @@ const mocks = {
   "@/components/client-logo": "export default 'client-logo';",
   "@/components/sign-out": "export default 'sign-out';",
   "@/components/controller-panel": "export default 'controller';",
-  "@/components/onsign-preview": "export default 'onsign-preview';",
   "@/components/monitor-preview-summary": "export default 'preview-summary';",
   "@/lib/client-fetch": "export const clientFetch=(...args)=>testFetch(...args);",
 };
@@ -70,10 +68,8 @@ async function monitor({ commonMonitor = false, monitorKey = "" } = {}) {
     },
     previews() {
       return elements(render()).filter(node => node.props.screen).flatMap(card => {
-        const preview = elements(card.type(card.props)).find(node => node.type === "onsign-preview");
-        if (!preview) return [];
-        const { screenId, token, getFreshness } = preview.props;
-        return [{ key: card.key, screenId, token, freshness: getFreshness(screenId, token) }];
+        const preview = elements(card.type(card.props)).find(node => node.type === "iframe");
+        return preview ? [{ key: card.key, src: preview.props.src, referrerPolicy: preview.props.referrerPolicy }] : [];
       });
     },
     async settle(status, body) {
@@ -129,59 +125,20 @@ const sameSourceWall = {
 };
 const rotating = await monitor({ commonMonitor: true });
 await rotating.settle(200, sameSourceWall);
-let now = 0, nextTimer = 0;
-const timers = new Map(), warnings = [];
-const environment = {
-  createSocket: () => ({ binaryType: "", readyState: 0, close() {}, send() {} }),
-  now: () => now,
-  setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, { callback, at: now + delay }); return id; },
-  clearTimeout(id) { timers.delete(id); },
-};
-function advance(ms) {
-  const end = now + ms;
-  for (;;) {
-    const next = [...timers].filter(([, task]) => task.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
-    if (!next) break;
-    const [id, task] = next;
-    now = task.at;
-    timers.delete(id);
-    task.callback();
-  }
-  now = end;
-}
-const mountPreviews = previews => previews.map(({ screenId, token, freshness }) => startOnSignStream(token, {
-  freshness, onStatus() {}, async onFrame() {}, onStale(stale) { if (stale) warnings.push(screenId); },
-}, environment));
 const firstPage = rotating.previews();
-const firstVisit = mountPreviews(firstPage);
-advance(20000);
-rotating.goToPage("Next set");
-firstVisit.forEach(stream => stream.dispose());
-assert.deepEqual(rotating.previews(), []);
-assert.deepEqual(firstPage.map(preview => preview.freshness.missingMs), [20000, 20000]);
-advance(10000);
-rotating.goToPage("Previous set");
-const nextPage = rotating.previews();
-assert.deepEqual(nextPage.map(preview => preview.screenId), ["screen-0", "screen-1"]);
-for (const [index, preview] of nextPage.entries()) assert.equal(preview.freshness, firstPage[index].freshness);
-const nextVisit = mountPreviews(nextPage);
-advance(WARNING_DELAY_MS - 20000 - 1);
-assert.deepEqual(warnings, [], "Two cards sharing a preview source still wait 60 visible seconds each");
-advance(1);
-assert.deepEqual(warnings, ["screen-0", "screen-1"]);
-nextVisit.forEach(stream => stream.dispose());
-
+assert.equal(firstPage.length, 2);
+assert.ok(firstPage.every(preview => preview.src === sharedPreviewUrl && preview.referrerPolicy === "no-referrer"));
 rotating.poll();
-await rotating.settle(200, {
-  ...sameSourceWall, entities: [{ ...sameSourceWall.entities[0], liveUrl: "https://app.onsign.tv/embed/replacement" }, ...sameSourceWall.entities.slice(1)],
-});
-const changedSource = rotating.previews();
-assert.equal(changedSource[0].freshness.missingMs, 0, "Replacing one preview resets only that screen's timer");
-assert.equal(changedSource[1].freshness, firstPage[1].freshness);
-
+await rotating.settle(200, sameSourceWall);
+assert.deepEqual(rotating.previews(), firstPage, "Repeated wall polls preserve iframe keys and URLs");
+rotating.goToPage("Next set");
+assert.deepEqual(rotating.previews(), [], "The wall only mounts frames for the visible page");
+rotating.goToPage("Previous set");
+assert.deepEqual(rotating.previews(), firstPage);
 rotating.poll();
 await rotating.settle(200, { ...sameSourceWall, clientId: "next-client" });
-const switchedClient = rotating.previews();
-assert.notEqual(switchedClient[1].key, changedSource[1].key, "A client switch remounts a screen with the same ID and token");
-assert.deepEqual(switchedClient.map(preview => preview.freshness.missingMs), [0, 0]);
-console.log("Monitoring wall timers stay independent across shared sources, rotation, source changes, and client switches.");
+assert.notEqual(rotating.previews()[1].key, firstPage[1].key, "Switching clients remounts the iframe even when a screen ID is shared");
+rotating.poll();
+await rotating.settle(200, { ...sameSourceWall, entities: sameSourceWall.entities.map((screen,index) => index < 2 ? { ...screen, liveUrl: "https://app.onsign.tv/internal" } : screen) });
+assert.deepEqual(rotating.previews(), [], "Non-embed OnSign URLs never load in an iframe");
+console.log("PASS public embed iframes, stable poll keys, selection, rotation and client isolation.");

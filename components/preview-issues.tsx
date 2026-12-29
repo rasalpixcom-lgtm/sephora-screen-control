@@ -3,10 +3,8 @@
 import { useState } from "react";
 import { AlertTriangle, ArrowRight, Search } from "lucide-react";
 import type { Entity, Selection } from "@/lib/store";
-import type { PreviewHealth, PreviewHealthStatus } from "@/lib/preview-health";
+import type { HealthSnapshot, PreviewHealth, PreviewHealthStatus } from "@/lib/preview-health";
 import { validLocationFilters } from "@/lib/location-filters";
-
-export type HealthSnapshot = { clientId: string; checks: PreviewHealth[]; inventoryAt: string | null; inventoryError: boolean; persistenceError: boolean; checkedAt: string };
 
 export function previewChecksForInventory(entities: Entity[], snapshot: HealthSnapshot | null, clientId?: string) {
   if (!snapshot || snapshot.clientId !== clientId) return null;
@@ -14,7 +12,7 @@ export function previewChecksForInventory(entities: Entity[], snapshot: HealthSn
     .map(item => [item.id, item.previewSourceFingerprint]));
   const checks = new Map<string, PreviewHealth>();
   for (const check of snapshot.checks) {
-    if (check.sourceFingerprint && sources.get(check.screenId) === check.sourceFingerprint) {
+    if (!snapshot.automaticChecksPaused && check.sourceFingerprint && sources.get(check.screenId) === check.sourceFingerprint) {
       checks.set(check.screenId, check);
     }
   }
@@ -43,6 +41,8 @@ export default function PreviewIssues({ clientId, entities, health: snapshot, er
   }
   const byId = new Map(entities.map(item => [item.id, item]));
   const health = previewChecksForInventory(entities, snapshot, clientId);
+  const checksPaused = health?.automaticChecksPaused === true;
+  const uncheckedLabel = checksPaused ? "Unchecked" : "Awaiting checks";
   const countries = entities.filter(item => item.type === "country");
   const regions = entities.filter(item => item.type === "region" && (!filters.country || item.parentId === filters.country));
   const locations = entities.filter(item => item.type === "store" && (!filters.region || item.parentId === filters.region) && (!filters.country || byId.get(item.parentId || "")?.parentId === filters.country));
@@ -65,26 +65,26 @@ export default function PreviewIssues({ clientId, entities, health: snapshot, er
   const otherStatus = !["unavailable", "no_link", "unchecked"].includes(filters.status);
 
   return <section className="ctrl-panel ctrl-issues" aria-label="Preview issues">
-    <div className="ctrl-panel-head"><div><h2>Preview issues</h2><p>Screens with unavailable previews.</p></div><button className="ctrl-open-wall" disabled={busy || !!error || !!health?.inventoryError || !issueIds.length} onClick={() => onDisplayChange({ screenIds: issueIds.slice(0, 500) })}><AlertTriangle size={17}/> Show issues on wall <ArrowRight size={16}/></button></div>
+    <div className="ctrl-panel-head"><div><h2>Preview issues</h2><p>{checksPaused ? "Automatic preview checks are paused. View live previews on the monitoring wall." : "Screens with unavailable previews."}</p></div><button className="ctrl-open-wall" disabled={busy || !!error || !!health?.inventoryError || !issueIds.length} onClick={() => onDisplayChange({ screenIds: issueIds.slice(0, 500) })}><AlertTriangle size={17}/> Show issues on wall <ArrowRight size={16}/></button></div>
     <div className="ctrl-issue-summary">
       <div className="ctrl-issue-status-filters" role="group" aria-label="Filter by preview status">
         <button className={`ctrl-all ${filters.status === "unavailable" ? "active" : ""}`} aria-pressed={filters.status === "unavailable"} onClick={() => update({ status: "unavailable" })}>Unavailable · {rows.filter(row => row.check.status === "unavailable").length}</button>
         <button className={`ctrl-all ${filters.status === "no_link" ? "active" : ""}`} aria-pressed={filters.status === "no_link"} onClick={() => update({ status: "no_link" })}>No link · {rows.filter(row => row.check.status === "no_link").length}</button>
-        {(awaiting > 0 || filters.status === "unchecked") && <button className={`ctrl-all ${filters.status === "unchecked" ? "active" : ""}`} aria-pressed={filters.status === "unchecked"} onClick={() => update({ status: "unchecked" })}>Awaiting checks · {awaiting}</button>}
+        {(awaiting > 0 || filters.status === "unchecked") && <button className={`ctrl-all ${filters.status === "unchecked" ? "active" : ""}`} aria-pressed={filters.status === "unchecked"} onClick={() => update({ status: "unchecked" })}>{uncheckedLabel} · {awaiting}</button>}
       </div>
       <button className={`ctrl-all ${otherStatus ? "active" : ""}`} aria-expanded={moreFilters} aria-controls="preview-more-filters" onClick={() => setMoreFilters(old => !old)}>{otherStatus ? `More filters · ${filters.status === "all" ? "All screens" : filters.status === "available" ? "Preview received" : "Other links"}` : "More filters"}</button>
     </div>
     {(error || health?.inventoryError) && <p className="ctrl-issue-notice" role="alert">{error || "The checker cannot refresh the screen inventory. Results may be out of date."}</p>}
     {health?.persistenceError && <p className="ctrl-issue-notice" role="alert">The checker cannot save preview history. Incident reports and recovery alerts may be out of date.</p>}
     {!health && !error && <p className="ctrl-issue-notice" role="status">Loading preview checks…</p>}
-    {health && !health.inventoryAt && <p className="ctrl-issue-notice">The checker is starting. Screens are not yet confirmed available.</p>}
-    {initialChecks > 0 && <p className="ctrl-issue-notice">Checking {initialChecks} {initialChecks === 1 ? "screen" : "screens"} for the first time…</p>}
+    {health && !checksPaused && !health.inventoryAt && <p className="ctrl-issue-notice">The checker is starting. Screens are not yet confirmed available.</p>}
+    {health && !checksPaused && initialChecks > 0 && <p className="ctrl-issue-notice">Checking {initialChecks} {initialChecks === 1 ? "screen" : "screens"} for the first time…</p>}
     <div className="ctrl-issue-filters">
       <label>Country<select aria-label="Country" value={filters.country} onChange={event => update({ country: event.target.value, region: "", location: "" })}><option value="">All countries</option>{countries.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <label>Region<select aria-label="Region" value={filters.region} onChange={event => update({ region: event.target.value, location: "" })}><option value="">All regions</option>{regions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <label>Location<select aria-label="Location" value={filters.location} onChange={event => update({ location: event.target.value })}><option value="">All locations</option>{locations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
     </div>
-    <div id="preview-more-filters" hidden={!moreFilters} className="ctrl-issue-more"><label>Preview status<select aria-label="Preview status" value={filters.status} onChange={event => update({ status: event.target.value })}><option value="unavailable">Preview unavailable</option><option value="no_link">No preview link</option><option value="unchecked">Awaiting checks</option><option value="unsupported">Other preview links</option><option value="available">Preview received</option><option value="all">All screens</option></select></label></div>
+    <div id="preview-more-filters" hidden={!moreFilters} className="ctrl-issue-more"><label>Preview status<select aria-label="Preview status" value={filters.status} onChange={event => update({ status: event.target.value })}><option value="unavailable">Preview unavailable</option><option value="no_link">No preview link</option><option value="unchecked">{uncheckedLabel}</option><option value="unsupported">Other preview links</option><option value="available">Preview received</option><option value="all">All screens</option></select></label></div>
     <div className="ctrl-screen-tools"><label className="ctrl-search"><Search size={18}/><input aria-label="Search preview issues" placeholder="Search screens or locations" value={filters.query} onChange={event => update({ query: event.target.value })}/></label>{hasFilters && <button className="ctrl-all" onClick={() => update({ country: "", region: "", location: "", query: "", status: "unavailable" })}>Clear filters</button>}</div>
     <div className="ctrl-issue-list">
       {filtered.slice((page - 1) * 20, page * 20).map(({ screen, location, region, country, check }) => <article className="ctrl-issue-row" key={screen.id}>
@@ -92,8 +92,8 @@ export default function PreviewIssues({ clientId, entities, health: snapshot, er
         <span className={`ctrl-issue-status ${check.status}`}>{check.status === "unknown" && !check.checkedAt ? "Not checked yet" : labels[check.status]}</span>
         <button className="ctrl-all" disabled={busy || !!error || !!health?.inventoryError} onClick={() => onDisplayChange({ screenIds: [screen.id] })}>Show on wall</button>
       </article>)}
-      {!filtered.length && <div className="ctrl-empty">{!health ? "Waiting for preview check results." : "No screens match these filters."}</div>}
+      {!filtered.length && <div className="ctrl-empty">{checksPaused && filters.status === "unavailable" ? "Automatic availability results are paused." : !health ? "Waiting for preview check results." : "No screens match these filters."}</div>}
     </div>
-    <div className="ctrl-issue-footer"><span>{filtered.length ? `${(page - 1) * 20 + 1}–${Math.min(page * 20, filtered.length)} of ${filtered.length}` : "0 screens"}{issueIds.length > 500 ? " · Show issues displays the first 500 matches" : ""}</span>{pages > 1 && <nav aria-label="Preview issues pagination"><button className="ctrl-all" disabled={page <= 1} onClick={() => setFilters(old => ({ ...old, page: page - 1 }))}>Previous</button><span>{page} / {pages}</span><button className="ctrl-all" disabled={page >= pages} onClick={() => setFilters(old => ({ ...old, page: page + 1 }))}>Next</button></nav>}<details className="ctrl-issue-help"><summary>How checks work</summary><p>Each check waits up to 30 seconds for a preview image. Completed checks are queued again after 60 seconds; larger lists may take longer. Preview issues do not confirm that a player is offline.</p></details></div>
+    <div className="ctrl-issue-footer"><span>{filtered.length ? `${(page - 1) * 20 + 1}–${Math.min(page * 20, filtered.length)} of ${filtered.length}` : "0 screens"}{issueIds.length > 500 ? " · Show issues displays the first 500 matches" : ""}</span>{pages > 1 && <nav aria-label="Preview issues pagination"><button className="ctrl-all" disabled={page <= 1} onClick={() => setFilters(old => ({ ...old, page: page - 1 }))}>Previous</button><span>{page} / {pages}</span><button className="ctrl-all" disabled={page >= pages} onClick={() => setFilters(old => ({ ...old, page: page + 1 }))}>Next</button></nav>}{!checksPaused && <details className="ctrl-issue-help"><summary>How checks work</summary><p>Each check waits up to 30 seconds for a preview image. Completed checks are queued again after 60 seconds; larger lists may take longer. Preview issues do not confirm that a player is offline.</p></details>}</div>
   </section>;
 }

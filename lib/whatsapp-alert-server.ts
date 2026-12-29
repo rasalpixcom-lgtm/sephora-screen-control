@@ -4,7 +4,7 @@ import { withAlertWorkerSlot, withCurrentWorkerWorkspace } from "./client-worker
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { getPool, ServerDatabase } from "./database";
-import { onSignToken } from "./onsign-stream";
+import { onSignToken } from "./onsign-embed";
 import { previewSourceFingerprint } from "./preview-incidents";
 import { RESULT_MAX_AGE_MS } from "./preview-health";
 import type { AlertMailRow } from "./alert-mail";
@@ -283,19 +283,23 @@ async function deliverJob(client:PoolClient,job:Job,requestedAt:Date|undefined,s
     await client.query("COMMIT");
   }catch(error){await client.query("ROLLBACK");throw error;}
 }
-export async function processWhatsAppAlerts(options:{now?:Date;send?:Sender}={}){
+export async function processWhatsAppAlerts(options:{now?:Date;send?:Sender;manualOnly?:boolean}={}){
   const client=await getPool(activeClientId(),"alert-delivery").connect();let locked=false;
   try{
     locked=(await client.query(`SELECT pg_try_advisory_lock(724022,hashtext('${activeClientId()}')) AS locked`)).rows[0].locked;if(!locked)return;
-    await client.query("UPDATE whatsapp_alert_delivery SET status='uncertain',error_code='uncertain',finished_at=now() WHERE status='sending'");
-    await client.query("UPDATE whatsapp_alert_queue q SET status='uncertain' FROM whatsapp_alert_delivery d WHERE q.delivery_id=d.id AND q.status IN ('scheduled','cancelled') AND d.status='uncertain'");
+    await client.query("UPDATE whatsapp_alert_delivery SET status='uncertain',error_code='uncertain',finished_at=now() WHERE status='sending' AND (NOT $1::boolean OR kind IN ('test','manual'))",[options.manualOnly ?? false]);
+    if (!options.manualOnly) {
+      await client.query("UPDATE whatsapp_alert_queue q SET status='uncertain' FROM whatsapp_alert_delivery d WHERE q.delivery_id=d.id AND q.status IN ('scheduled','cancelled') AND d.status='uncertain'");
+    }
     if(!whatsAppSender().configured)return;
-    await client.query("BEGIN");
-    try{
-      await scheduleAutomatic(client,await settingsFor(client,true),options.now);
-      await client.query("COMMIT");
-    }catch(error){await client.query("ROLLBACK");throw error;}
-    const jobs=(await client.query<Job>("SELECT id,recipient,kind,incident_ids FROM whatsapp_alert_delivery WHERE status='pending' ORDER BY queued_at,id LIMIT 3")).rows;
+    if (!options.manualOnly) {
+      await client.query("BEGIN");
+      try{
+        await scheduleAutomatic(client,await settingsFor(client,true),options.now);
+        await client.query("COMMIT");
+      }catch(error){await client.query("ROLLBACK");throw error;}
+    }
+    const jobs=(await client.query<Job>("SELECT id,recipient,kind,incident_ids FROM whatsapp_alert_delivery WHERE status='pending' AND (NOT $1::boolean OR kind IN ('test','manual')) ORDER BY queued_at,id LIMIT 3",[options.manualOnly ?? false])).rows;
     // Three independent recipients per tick; each DB transaction stays sequential.
     for(const job of jobs)await deliverJob(client,job,options.now,options.send||sendWhatsAppMessage);
   }finally{try{if(locked)await client.query(`SELECT pg_advisory_unlock(724022,hashtext('${activeClientId()}'))`);}finally{client.release(true);}}
@@ -312,7 +316,7 @@ function startWhatsAppAlertWorkerInScope(){
       const ran = await withAlertWorkerSlot(async () => {
         if (process.env.WHATSAPP_ALERT_WORKER_DISABLED === "true") return;
         return withCurrentWorkerWorkspace(async () => {
-          await processWhatsAppAlerts();
+          await processWhatsAppAlerts({manualOnly:true});
           return true;
         });
       });

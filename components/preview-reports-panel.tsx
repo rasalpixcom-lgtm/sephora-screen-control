@@ -95,6 +95,7 @@ export default function PreviewReportsPanel({entities,refreshKey=0}:{entities:En
   const busy = loading || (!error && !matchesQuery);
   return <section ref={panel} className="adm-panel adm-report-panel" aria-label="Preview availability report">
     <div className="adm-report-intro"><div><h2>{draft.period ? "Preview history" : "Unavailable previews"}</h2></div><button className="adm-primary-btn" disabled={busy||downloading||!report} onClick={()=>void download()}><Download size={16}/>{downloading?"Creating PDF...":"Download PDF"}</button></div>
+    <p className="adm-report-meta">Automatic preview checks are paused. These reports show saved observations.</p>
     <form className="adm-report-filters" onSubmit={event=>event.preventDefault()}>
       <label className="adm-report-duration">Period<select aria-label="Period" value={draft.period || ""} onChange={event => changeDropdown({ period: event.target.value === "7d" ? "7d" : undefined })}><option value="">Currently unavailable</option><option value="7d">Last 7 days</option></select></label>
       <label className="adm-report-duration">Unavailable for<select aria-label="Unavailable for" value={draft.duration} onChange={event=>changeDropdown({duration:event.target.value})}>{REPORT_DURATION_OPTIONS.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}</select></label>

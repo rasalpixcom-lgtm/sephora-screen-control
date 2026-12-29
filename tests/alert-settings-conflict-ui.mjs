@@ -72,6 +72,7 @@ function mount(channel) {
       await tick();
     },
     button: label => render().find(node => node.type === "button" && node.props.children === label)?.props,
+    hasParagraph: text => render().some(node => node.type === "p" && node.props.children === text),
     input: label => render().find(node => node.props["aria-label"] === label)?.props,
     dialog: () => render().find(node => node.type === "dialog").props,
     alerts: () => render().filter(node => node.props.role === "alert").map(node => node.props.children).join(" "),
@@ -94,6 +95,8 @@ for (const channel of ["email", "whatsapp"]) {
   const replyLatest = (status, body) => panel.reply(panel.requests.at(-1), status, body);
   assert.equal(panel.requests[0].url, endpoint);
   await replyLatest(200, snapshot("revision-1", 30));
+  assert.ok(panel.hasParagraph("Automatic screenshot outage and recovery alerts are paused."), `${channel} shows the pause even when saved alerts are enabled`);
+  assert.equal(panel.button(testLabel).disabled, false);
   assert.equal(panel.input("Alert after").value, 30);
   assert.equal(panel.button("Save settings").disabled, true);
   panel.input("Recipient 1").onChange({ target: { value: editedRecipient } });

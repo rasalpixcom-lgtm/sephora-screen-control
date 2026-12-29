@@ -8,7 +8,8 @@ import type { Display, Entity, Member, Selection } from "@/lib/store";
 import "./controller-panel.css";
 import { screensFor, toggleSelectedScreen } from "@/lib/screens";
 import { clientFetch } from "@/lib/client-fetch";
-import PreviewIssues, { previewChecksForInventory, type HealthSnapshot } from "@/components/preview-issues";
+import PreviewIssues, { previewChecksForInventory } from "@/components/preview-issues";
+import type { HealthSnapshot } from "@/lib/preview-health";
 import ControllerGroupScreens from "@/components/controller-group-screens";
 
 type State = { clientId?: string; entities: Entity[]; members: Member[]; display: Display };
@@ -123,17 +124,19 @@ export default function ControllerPanel({ state, busy, canManageInventory, onDis
   useEffect(() => {
     let disposed = false, timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      let checksPaused = false;
       try {
         const response = await clientFetch("/api/preview-health", { cache: "no-store" });
         if (!response.ok) throw new Error(response.status === 401 ? "Your session expired. Sign in again to view preview checks." : "Preview checks could not be loaded. Retrying automatically.");
         const snapshot: HealthSnapshot = await response.json();
+        checksPaused = snapshot.automaticChecksPaused === true;
         if (!disposed) { setHealth(snapshot); setHealthError(""); }
       } catch (error) { if (!disposed) setHealthError(error instanceof Error ? error.message : "Preview checks could not be loaded."); }
-      finally { if (!disposed) timer = setTimeout(poll, 5000); }
+      finally { if (!disposed && !checksPaused) timer = setTimeout(poll, 5000); }
     };
     void poll();
     return () => { disposed = true; clearTimeout(timer); };
-  }, []);
+  }, [state.clientId]);
 
   const currentHealth = previewChecksForInventory(entities, health, state.clientId);
   const issueCount = healthError || currentHealth?.inventoryError || !currentHealth?.inventoryAt

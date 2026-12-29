@@ -104,6 +104,9 @@ try{
  await observe("a",21); await processAt(21);
  const remainingJob = (await pool.query("SELECT id,recipient FROM whatsapp_alert_delivery WHERE status='pending'")).rows[0];
  check(sent.length===3&&!!remainingJob,"a fourth automatic recipient remains queued for the next dispatch tick");
+  await lib.processWhatsAppAlerts({now:at(21),send,manualOnly:true});
+  check(sent.length===3&&(await pool.query("SELECT status FROM whatsapp_alert_delivery WHERE id=$1",[remainingJob.id])).rows[0]?.status==="pending",
+    "manual-only dispatch leaves an existing automatic outage delivery queued");
  const beforeGroupingChange = (await lib.whatsappSnapshot()).settings;
  await lib.saveWhatsAppSettings({ ...beforeGroupingChange, groupingMinutes:30 }, "Test admin");
  await observe("a",21.1); await processAt(21.1);

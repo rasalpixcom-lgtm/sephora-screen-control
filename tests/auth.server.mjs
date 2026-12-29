@@ -619,26 +619,15 @@ try {
   check(controller.response.status === 200 && viewer.response.status === 200, "staff credentials work without email verification");
   check(!Object.keys((await (await request("/api/state",undefined,controller.cookie)).json()).locationDetails).length,"Controller inventory excludes store contacts and access notes");
   check((await request("/api/state",{action:"update",type:"store",id:location.id,name:location.name,parentId:region.id,locationDetails:{address:"forbidden"}},controller.cookie)).status === 403,"Controller cannot modify shared location details");
-  // Exercise background discovery before inserting the OnSign-shaped history fixtures.
-  const { rows: previewSources } = await pool.query("SELECT live_url AS url FROM entities WHERE live_url IS NOT NULL");
-  assert.ok(previewSources.every(({url}) => new URL(url).hostname.endsWith(".test")),
-    "Background discovery must run only against reserved test hostnames");
+  // Legacy configuration flags cannot restart the retired screenshot worker.
   await restartServer({ PREVIEW_WORKER_DISABLED: "false", PREVIEW_HEALTH_DISABLED: "false" });
   const healthResponse = await request("/api/preview-health", undefined, controller.cookie);
   const healthSnapshot = await healthResponse.json();
-  check(healthResponse.status === 200 && Array.isArray(healthSnapshot.checks), "Controller can read background preview checks");
+  check(healthResponse.status === 200 && healthSnapshot.automaticChecksPaused === true && healthSnapshot.checks.length === 0, "Controller receives a paused state with the legacy disable flags off");
   check(healthResponse.headers.get("cache-control") === "no-store", "preview observations are never cached");
   check(!JSON.stringify(healthSnapshot).includes("liveUrl") && !JSON.stringify(healthSnapshot).includes("token"), "preview health does not expose preview URLs or tokens");
   check((await request("/api/preview-health", undefined, admin.cookie)).status === 200, "Admin can read preview checks");
   check((await request("/api/preview-health", {}, controller.cookie)).status === 405, "preview health endpoint cannot mutate wall state");
-  let checkedScreen;
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const snapshot = await (await request("/api/preview-health", undefined, controller.cookie)).json();
-    checkedScreen = snapshot.checks.find(item => item.screenId === screen.id);
-    if (checkedScreen?.status === "unsupported") break;
-    await new Promise(resolve => setTimeout(resolve, 1000));
-  }
-  check(checkedScreen?.status === "unsupported", "background checker discovers saved screens and distinguishes unsupported links");
   await restartServer();
   const durations = (await db.prepare("SELECT u.role, EXTRACT(EPOCH FROM (s.expires_at - s.created_at)) * 1000 AS duration FROM auth_session s JOIN auth_user u ON s.user_id = u.id").all()).results;
   check(durations.length > 0 && durations.every((s) => s.duration > 100 * 365 * 24 * 3600 * 1000), "staff sessions have no practical application expiry");
@@ -722,6 +711,7 @@ try {
   check(viewData.previewSummary.countries[0].shortName === "TST" && viewData.previewSummary.countries[0].name === country.name,"monitor country badges receive short and full names without changing selection labels");
   check(!JSON.stringify(viewData.previewSummary).includes("source_fingerprint") && !JSON.stringify(viewData.previewSummary).includes("screenId"), "monitor header exposes aggregate counts without source tokens or individual health records");
   check(Object.keys(viewData.previewIncidents).every(id => viewData.entities.some(entity => entity.id === id && entity.type === "screen")), "monitor incident dates are restricted to selected screens");
+  check(viewData.previewSummary.automaticChecksPaused === true, "the wall reports that automatic checks are paused");
   check(viewData.previewSummary.historyStale === false, "monitor shows current incident history when reads work");
   const historyLock = await pool.connect();
   try {
@@ -749,6 +739,9 @@ try {
   const outageStart = new Date(Date.now() - 17 * 3600000 - 15 * 60000).toISOString();
   const footerToken = "footer-test-" + crypto.randomBytes(12).toString("hex");
   await pool.query("UPDATE entities SET live_url=$2 WHERE id=$1", [screen.id, "https://app.onsign.tv/embed/" + footerToken]);
+  const withEmbed = await (await monitorRead(key)).json();
+  check(withEmbed.entities.find(entity => entity.id === screen.id)?.liveUrl === "https://app.onsign.tv/embed/" + footerToken,
+    "the existing monitor capability returns the saved public embed URL unchanged");
   const footerFingerprint = crypto.createHash("sha256").update(footerToken).digest("hex");
   const controllerInventory = await (await request("/api/state",undefined,controller.cookie)).json();
   check(controllerInventory.clientId === healthSnapshot.clientId && controllerInventory.entities.find(entity => entity.id === screen.id)?.previewSourceFingerprint === footerFingerprint,

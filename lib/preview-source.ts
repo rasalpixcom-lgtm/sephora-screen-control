@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { onSignToken } from "./onsign-stream";
+import { onSignToken } from "./onsign-embed";
 
 export function previewSourceFingerprint(token: string) {
   return createHash("sha256").update(token).digest("hex");

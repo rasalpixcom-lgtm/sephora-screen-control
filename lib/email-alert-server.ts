@@ -1,9 +1,8 @@
-import { activeClientId, activeWorkspace, runWithWorkspace } from "./client-workspace";
-import { withAlertWorkerSlot, withCurrentWorkerWorkspace } from "./client-worker-scope";
+import { activeClientId } from "./client-workspace";
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import { getPool, ServerDatabase } from "./database";
-import { onSignToken } from "./onsign-stream";
+import { onSignToken } from "./onsign-embed";
 import { previewSourceFingerprint } from "./preview-incidents";
 import { RESULT_MAX_AGE_MS } from "./preview-health";
 import { alertSender, AlertMailError, sendAlertMail, type AlertMail, type AlertMailRow, type MailResult } from "./alert-mail";
@@ -309,30 +308,3 @@ export async function sendManualAlert(confirmationToken:string,options:{now?:Dat
   if(result.status==="failed"||result.status==="uncertain")throw new EmailAlertServiceError(result.code==="authentication"?"Gmail authentication failed. Check the server credentials.":result.status==="uncertain"?"Delivery could not be confirmed. Check your inbox before resending.":"The manual email could not be sent. Check delivery status.",503);
   return result;
 }
-
-const shared=globalThis as typeof globalThis & {pixcomEmailAlerts?:Map<string,{timer?:ReturnType<typeof setTimeout>;error:boolean}>};
-function startEmailAlertWorkerInScope() {
-  const workers=shared.pixcomEmailAlerts??=new Map();
-  const clientId = activeClientId();
-  if(workers.has(clientId)||process.env.EMAIL_ALERT_WORKER_DISABLED==="true") return;
-  const service={error:false,timer:undefined as ReturnType<typeof setTimeout>|undefined};workers.set(clientId,service);
-  const tick=async()=>{
-    if (process.env.EMAIL_ALERT_WORKER_DISABLED === "true") { workers.delete(clientId); return; }
-    try {
-      const ran = await withAlertWorkerSlot(async () => {
-        if (process.env.EMAIL_ALERT_WORKER_DISABLED === "true") return;
-        return withCurrentWorkerWorkspace(async () => {
-          await processEmailAlerts();
-          return true;
-        });
-      });
-      if (!ran) { workers.delete(clientId); return; }
-      service.error=false;
-    }
-    catch {if(!service.error) console.error("Email alert worker unavailable");service.error=true;}
-    service.timer=setTimeout(tick,10000);service.timer.unref();
-  };
-  void tick();
-}
-
-export function startEmailAlertWorker() { return runWithWorkspace(activeWorkspace(), startEmailAlertWorkerInScope); }

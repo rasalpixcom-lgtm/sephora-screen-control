@@ -9,9 +9,8 @@ import { readState } from "@/lib/store";
 import { screensFor } from "@/lib/screens";
 import { requestFailure } from "@/lib/request";
 import { getPool } from "@/lib/database";
-import { onSignToken } from "@/lib/onsign-stream";
-import { previewSourceFingerprint } from "@/lib/preview-incidents";
-import { startPreviewHealthChecks } from "@/lib/preview-health-server";
+import { onSignToken } from "@/lib/onsign-embed";
+import { previewSourceFingerprint } from "@/lib/preview-source";
 import { monitorPreviewSummary } from "@/lib/monitor-preview-summary";
 
 export const runtime = "nodejs";
@@ -44,7 +43,6 @@ async function GETHandler(request: Request) {
     const state = await readState(undefined, false, false);
     // Expose only the current screens and their labels, without audit or accounts.
     const selected = screensFor(state, state.display.selection);
-    const health = startPreviewHealthChecks();
     let historyStale = false;
     const incidents = selected.length ? (await getPool(activeClientId(), "monitor-history").query<{ screen_id: string; source_fingerprint: string; started_at: Date }>(
       "SELECT screen_id, source_fingerprint, started_at FROM preview_incident WHERE resolved_at IS NULL AND screen_id = ANY($1::text[])",
@@ -54,8 +52,9 @@ async function GETHandler(request: Request) {
       return [];
     })) : [];
     const previewSummary = {
-      ...monitorPreviewSummary(selected, state.entities, health.checker.snapshotFor(selected), health.inventoryError),
-      historyStale: historyStale || health.persistenceError,
+      ...monitorPreviewSummary(selected, state.entities, [], true),
+      automaticChecksPaused: true,
+      historyStale,
     };
     const previewIncidents: Record<string, string> = {};
     for (const incident of incidents) {
